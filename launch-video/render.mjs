@@ -83,25 +83,25 @@ const hasAudio = !skipAudio && fs.existsSync(audioMasterPath);
 
 const STILL_TIMES = [
   0.55,  // falling ruby blood drop
-  1.28,  // drop impact + crown + lightning
+  1.28,  // drop impact + crown + radial lightning
   1.80,  // ScreenFast serif over obsidian ripples
-  3.85,  // UI reveal (editor-native)
-  7.45,  // 340-cell grid: OpenScreen 335.6 MB!
-  8.85,  // grid drained to Recordly 256.5 MB!
-  9.38,  // horizontal lightning slash!
-  9.95,  // grid nearly EMPTY: only 3 glowing cells (2.8 MB, 120x smaller!)
-  11.35, // accelerating PORTAL ZOOM straight into the glowing cell!
-  13.55, // clean RAM bars (zero trash labels!)
-  15.10, // Feature 1: Record
-  16.72, // Feature 2: Smooth Auto-zoom click
-  17.95, // Feature 3: Phone LAN camera (QR + wireless beam!)
-  19.05, // Feature 4: Keystrokes
-  20.28, // Feature 5: Local Hex captions
-  20.88, // Feature 6: Studio frames (browser morph)
-  22.25, // Feature 7: Export vein
-  23.45, // Progress dot detaching & swelling upward!
-  25.85, // Zero-G floating ScreenFast SVG logos + URL ONLY!
-  28.45, // Refined dark-glass crack seams fading to black (NO black stickers!)
+  3.80,  // UI reveal (editor-native)
+  6.85,  // TRUE 3D VECTOR 340-tile grid: OpenScreen 335.6 MB!
+  8.25,  // 3D grid drained to Recordly 256.5 MB!
+  9.45,  // SINGLE glowing 3D hero rectangle left! (2.8 MB, 120x smaller!)
+  10.55, // crisp razor-sharp single tile flying straight AT camera (ZERO pixelation!)
+  11.65, // AE full-screen hero title: "Barely touches your RAM."
+  13.15, // smooth AE zoom-out -> sleek horizontal RAM bars!
+  14.85, // Feature 1: Record
+  16.30, // Feature 2: Auto-zoom click
+  17.50, // Feature 3: Phone LAN camera
+  18.68, // Feature 4: Import from YouTube!
+  19.45, // Feature 5: Cam transitions (fullscreen -> corner PIP morph!)
+  20.15, // Feature 6: Keystrokes
+  21.18, // Feature 7: Local Hex captions
+  22.15, // Feature 8: Export vein
+  25.85, // Zero-G floating ScreenFast logos + URL ONLY!
+  28.45, // Refined dark-glass crack seams fading smoothly to black!
 ];
 
 async function main() {
@@ -118,8 +118,7 @@ async function main() {
     '--enable-webgl',
     '--ignore-gpu-blocklist',
     '--use-gl=angle',
-    '--use-angle=vulkan',
-    '--enable-features=Vulkan',
+    '--use-angle=gl-egl',
     `--window-size=${width},${height}`,
   ];
 

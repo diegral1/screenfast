@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=1920, height=1080, initial-scale=1" />
-  <title>ScreenFast — Launch Film v3</title>
+  <title>ScreenFast — Launch Film v4</title>
   <link rel="stylesheet" href="./src/styles.css" />
 </head>
 <body>
@@ -16,7 +16,7 @@
       <div id="stage">
         <div id="horizon-line"></div>
 
-        <!-- Scene 1: Hook (0.00 - 3.33s) -->
+        <!-- Scene 1: Hook (0.00 - 3.20s) -->
         <section id="s-hook" class="scene">
           <div id="hook-frame">
             <div class="hook-corner tl"></div>
@@ -30,7 +30,7 @@
           </div>
         </section>
 
-        <!-- Scene 2: Real ScreenFast UI Reveal (3.33 - 6.25s) -->
+        <!-- Scene 2: Real ScreenFast UI Reveal (3.20 - 5.85s) -->
         <section id="s-ui" class="scene">
           <div id="ui-card-wrap">
             <div id="ui-card" class="glass-bezel">
@@ -51,74 +51,66 @@
           </div>
         </section>
 
-        <!-- Scene 3: 340-Cell Size Grid (OpenScreen -> Recordly -> Lightning -> 2.8 MB -> Portal Zoom!) -->
+        <!-- Scene 3: TRUE 3D VECTOR SIZE GRID (drawn crisp on Canvas2D!) — Labels Only in DOM -->
         <section id="s-grid" class="scene">
-          <div id="grid-world">
-            <div id="grid-top-label">
-              <span id="grid-brand" class="serif-it red-glow">OpenScreen</span>
-              <span class="grid-num-wrap"><span id="grid-val">335.6</span><span class="grid-unit">MB</span></span>
-            </div>
-            <div id="mb-grid"></div>
-            <div id="grid-ratio" class="serif-it">120× smaller</div>
+          <div id="grid-top-label">
+            <span id="grid-brand" class="serif-it red-glow">OpenScreen</span>
+            <span class="grid-num-wrap"><span id="grid-val">335.6</span><span class="grid-unit">MB</span></span>
           </div>
+          <div id="grid-ratio" class="serif-it">120× smaller</div>
         </section>
 
-        <!-- Scene 4: Clean RAM Bars (11.88 - 14.58s) -->
+        <!-- Scene 4: After Effects Kinetic RAM Title -> Smooth Zoom-Out -> Bars (11.20 - 14.30s) -->
         <section id="s-ram" class="scene">
-          <div class="ram-shell">
-            <div class="ram-headline">
-              <span class="serif-reg">A fraction of the </span><span class="serif-it red-glow">memory.</span>
+          <div id="ram-title-hero">
+            <span class="serif-reg">Barely touches your </span><span class="serif-it red-glow">RAM.</span>
+          </div>
+
+          <div id="ram-bars-wrap">
+            <div class="ram-row" id="ram-row-os">
+              <div class="ram-label">
+                <span class="ram-name">OpenScreen</span>
+                <span class="ram-num"><span id="ram-os-val">0</span><span class="ram-unit">MB</span></span>
+              </div>
+              <div class="ram-track"><div class="ram-fill muted" id="ram-os-bar"></div></div>
             </div>
-            <div class="ram-rows">
-              <div class="ram-row" id="ram-row-os">
-                <div class="ram-label">
-                  <span class="ram-name">OpenScreen</span>
-                  <span class="ram-num"><span id="ram-os-val">0</span><span class="ram-unit">MB</span></span>
-                </div>
-                <div class="ram-track"><div class="ram-fill muted" id="ram-os-bar"></div></div>
+            <div class="ram-row" id="ram-row-rec">
+              <div class="ram-label">
+                <span class="ram-name">Recordly</span>
+                <span class="ram-num"><span id="ram-rec-val">0</span><span class="ram-unit">MB</span></span>
               </div>
-              <div class="ram-row" id="ram-row-rec">
-                <div class="ram-label">
-                  <span class="ram-name">Recordly</span>
-                  <span class="ram-num"><span id="ram-rec-val">0</span><span class="ram-unit">MB</span></span>
-                </div>
-                <div class="ram-track"><div class="ram-fill muted" id="ram-rec-bar"></div></div>
+              <div class="ram-track"><div class="ram-fill muted" id="ram-rec-bar"></div></div>
+            </div>
+            <div class="ram-row highlight" id="ram-row-sf">
+              <div class="ram-label">
+                <span class="ram-name sf-name"><span class="serif-it red-glow">ScreenFast</span></span>
+                <span class="ram-num sf-num"><span id="ram-sf-val">0</span><span class="ram-unit">MB</span></span>
               </div>
-              <div class="ram-row highlight" id="ram-row-sf">
-                <div class="ram-label">
-                  <span class="ram-name sf-name"><span class="serif-it red-glow">ScreenFast</span></span>
-                  <span class="ram-num sf-num"><span id="ram-sf-val">0</span><span class="ram-unit">MB</span></span>
-                </div>
-                <div class="ram-track sf-track">
-                  <div class="ram-fill crimson" id="ram-sf-bar"><div class="ram-tip"></div></div>
-                </div>
+              <div class="ram-track sf-track">
+                <div class="ram-fill crimson" id="ram-sf-bar"><div class="ram-tip"></div></div>
+                <div id="ram-laser-sweep"></div>
               </div>
             </div>
           </div>
         </section>
 
-        <!-- Scene 5: Accelerating 7-Feature Montage (14.58 - 22.65s) -->
+        <!-- Scene 5: Accelerating 8-Feature Montage (EXCLUSIVE horizontal lightning!) -->
         <section id="s-features" class="scene">
           <div id="feat-card-wrap">
             <div id="feat-card" class="glass-bezel">
               <div class="bezel-rim"></div>
-              <div id="feat-chrome">
-                <span class="chrome-dot"></span><span class="chrome-dot"></span><span class="chrome-dot"></span>
-              </div>
 
               <div id="feat-world">
                 <img id="feat-img" src="./assets/ui/editor-native.png" alt="" draggable="false" />
                 <div class="feat-grade"></div>
 
-                <!-- Feature 1: Record -->
+                <!-- 1. Record -->
                 <div id="ov-record" class="feat-ov">
                   <div class="rec-beacon"></div>
-                  <div class="rec-waves">
-                    <span></span><span></span><span></span><span></span><span></span><span></span><span></span>
-                  </div>
+                  <div class="rec-waves"><span></span><span></span><span></span><span></span><span></span><span></span><span></span></div>
                 </div>
 
-                <!-- Feature 3: Phone LAN Camera (QR + wireless beam into editor!) -->
+                <!-- 3. Phone LAN Camera -->
                 <div id="ov-phone" class="feat-ov">
                   <div class="lan-phone">
                     <div class="lan-notch"></div>
@@ -126,8 +118,8 @@
                     <div class="lan-lens"></div>
                   </div>
                   <svg class="lan-arcs" viewBox="0 0 360 220" width="360" height="220" fill="none">
-                    <path id="lan-arc-1" d="M 30 150 Q 110 80, 190 120" stroke="#ff2c3b" stroke-width="3" stroke-linecap="round"/>
-                    <path id="lan-arc-2" d="M 55 170 Q 130 112, 210 144" stroke="#ff9aa0" stroke-width="2" stroke-linecap="round" opacity="0.75"/>
+                    <path d="M 30 150 Q 110 80, 190 120" stroke="#ff2c3b" stroke-width="3" stroke-linecap="round"/>
+                    <path d="M 55 170 Q 130 112, 210 144" stroke="#ff9aa0" stroke-width="2" stroke-linecap="round" opacity="0.75"/>
                     <circle id="lan-pulse-dot" cx="30" cy="150" r="8" fill="#fff2f2"/>
                   </svg>
                   <div class="lan-cam-pip">
@@ -145,9 +137,45 @@
                     </svg>
                   </div>
                 </div>
+
+                <!-- 4. Import from YouTube -->
+                <div id="ov-youtube" class="feat-ov">
+                  <div class="yt-box">
+                    <div class="yt-bar">
+                      <svg class="yt-icon" viewBox="0 0 24 24" width="36" height="36" fill="none">
+                        <rect x="2" y="5" width="20" height="14" rx="4" fill="#ff2332"/>
+                        <path d="M10 9L15.5 12L10 15V9Z" fill="#fff6f6"/>
+                      </svg>
+                      <span id="yt-url-text"></span><span class="yt-caret"></span>
+                    </div>
+                    <div class="yt-clip-card" id="yt-clip-card">
+                      <div class="yt-thumb-play">
+                        <svg viewBox="0 0 24 24" width="28" height="28"><path d="M8 5L19 12L8 19V5Z" fill="#fff6f6"/></svg>
+                      </div>
+                      <div class="yt-wave-bar"></div>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- 5. Cam Transitions (fullscreen webcam <-> circular corner PIP!) -->
+                <div id="ov-camtrans" class="feat-ov">
+                  <div id="cam-morph-box">
+                    <div class="cam-morph-ring"></div>
+                    <svg class="cam-morph-svg" viewBox="0 0 240 240">
+                      <defs>
+                        <linearGradient id="camRim" x1="0%" y1="0%" x2="100%" y2="100%">
+                          <stop offset="0%" stop-color="#fff4f4"/>
+                          <stop offset="55%" stop-color="#d4c2c2"/>
+                          <stop offset="100%" stop-color="#ff2c3b"/>
+                        </linearGradient>
+                      </defs>
+                      <circle cx="120" cy="96" r="38" fill="url(#camRim)"/>
+                      <path d="M 42 238 C 48 176, 78 152, 120 152 C 162 152, 192 176, 198 238 Z" fill="url(#camRim)"/>
+                    </svg>
+                  </div>
+                </div>
               </div>
 
-              <!-- Smooth mouse cursor for Feature 2: Auto-zoom -->
               <div id="feat-cursor">
                 <svg width="42" height="42" viewBox="0 0 36 36" fill="none">
                   <path d="M8 5L29 16.2L19.4 19.2L15.4 29L8 5Z" fill="#f4f1ee" stroke="#000" stroke-width="2.2" stroke-linejoin="round"/>
@@ -156,13 +184,13 @@
             </div>
           </div>
 
-          <!-- Feature 4: Keystrokes -->
+          <!-- 6. Keystrokes -->
           <div id="ov-keys" class="feat-center-ov">
             <div class="key-combo" id="kc-1"><kbd>Ctrl</kbd><span class="kplus">+</span><kbd>Shift</kbd><span class="kplus">+</span><kbd class="k-hot">R</kbd></div>
             <div class="key-combo" id="kc-2"><kbd>⌘</kbd><span class="kplus">+</span><kbd class="k-hot">K</kbd></div>
           </div>
 
-          <!-- Feature 5: Local Hex Captions -->
+          <!-- 7. Local Hex Captions -->
           <div id="ov-captions" class="feat-center-ov">
             <div class="caption-line">
               <span class="cap-w" id="cw-0">Zero</span>
@@ -172,7 +200,7 @@
             </div>
           </div>
 
-          <!-- Feature 7: Export Vein -> Retracts cleanly into glowing dot! -->
+          <!-- 8. Export Vein -->
           <div id="ov-export" class="feat-center-ov">
             <div class="export-top" id="export-top">
               <span class="serif-it red-glow export-title">Export.</span>
@@ -186,12 +214,12 @@
           <div id="feat-title" class="serif-it red-glow">Record.</div>
         </section>
 
-        <!-- Scene 6: Export Progress Dot Zooms Up & Drops to Floor (22.65 - 24.50s) -->
+        <!-- Scene 6: Export Progress Dot Detaches & Slams Floor (22.55 - 24.50s) -->
         <section id="s-dot" class="scene">
           <div id="hero-dot"></div>
         </section>
 
-        <!-- Scene 7: Impulse Zero-G Floating Logo Constellation + URL ONLY (24.50 - 29.42s) -->
+        <!-- Scene 7: Zero-G Floating Logo Constellation + URL ONLY (24.50 - 29.45s) -->
         <section id="s-end" class="scene">
           <div id="logo-field"></div>
           <div id="end-wrap">
@@ -209,16 +237,14 @@
         </section>
       </div>
 
-      <!-- Layer 2: Canvas2D FX (Lightning, Fine Dark Crack Seams, Embers) -->
+      <!-- Layer 2: Razor-Sharp Canvas2D VECTOR 3D Grid + FX (Lightning ONLY on features, cracks at end!) -->
       <canvas id="fx-canvas" width="1920" height="1080"></canvas>
 
-      <!-- Layer 3: Optical Flash, Vignette, Smooth Darkness Dim -->
       <div id="flash-overlay"></div>
       <div id="vignette-overlay"></div>
       <div id="fade-overlay"></div>
     </div>
   </div>
-
   <script type="module" src="./src/film.js"></script>
 </body>
 </html>

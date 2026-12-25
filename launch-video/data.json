@@ -2,7 +2,7 @@
   "brand": {
     "name": "ScreenFast",
     "url": "screenfast.gotors.dev",
-    "repo": "github.com/diegraldev/screenfast"
+    "repo": "github.com/diegral1/screenfast"
   },
   "palette": {
     "black": "#000000",
@@ -32,8 +32,9 @@
     "record": "./assets/ui/editor-04.png",
     "autoZoom": "./assets/ui/editor-native.png",
     "phoneLan": "./assets/ui/editor-04.png",
+    "youtube": "./assets/ui/editor-native.png",
+    "camTrans": "./assets/ui/editor-native.png",
     "keystrokes": "./assets/ui/editor-native.png",
-    "captions": "./assets/ui/editor-native.png",
-    "studioFrames": "./assets/ui/editor-native.png"
+    "captions": "./assets/ui/editor-native.png"
   }
 }

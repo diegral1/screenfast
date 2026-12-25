@@ -11,68 +11,170 @@
   "framesPerBar": 100,
   "totalBars": 18,
   "scenes": [
-    { "id": "hook_drop",     "start": 0.00,  "end": 3.3333, "title": "Blood drop -> ripple -> lightning -> ScreenFast" },
-    { "id": "ui_reveal",     "start": 3.3333,"end": 6.25,   "title": "Real ScreenFast UI morph reveal" },
-    { "id": "size_grid",     "start": 6.25,  "end": 11.88,  "title": "340-cell MB grid: OpenScreen -> Recordly -> lightning -> 2.8 MB -> portal zoom" },
-    { "id": "ram_compare",   "start": 11.88, "end": 14.58,  "title": "Clean RAM comparison bars" },
-    { "id": "feat_montage",  "start": 14.58, "end": 22.65,  "title": "Accelerating 7-feature montage (with Phone LAN camera + Local Hex captions)" },
-    { "id": "dot_drop",      "start": 22.65, "end": 24.50,  "title": "Export progress dot zoom -> rises & slams floor" },
-    { "id": "end_card",      "start": 24.50, "end": 30.00,  "title": "Zero-G floating logos + URL -> refined dark crack fade to black" }
+    {
+      "id": "hook_drop",
+      "start": 0.0,
+      "end": 3.2,
+      "title": "Blood drop -> ripple -> radial lightning -> ScreenFast"
+    },
+    {
+      "id": "ui_reveal",
+      "start": 3.2,
+      "end": 5.85,
+      "title": "Real ScreenFast UI morph reveal"
+    },
+    {
+      "id": "size_grid_3d",
+      "start": 5.85,
+      "end": 11.2,
+      "title": "True 3D MB grid -> single tile flies into & swallows camera"
+    },
+    {
+      "id": "ram_ae",
+      "start": 11.2,
+      "end": 14.3,
+      "title": "AE full-screen RAM title -> smooth zoom-out -> bars"
+    },
+    {
+      "id": "feat_montage",
+      "start": 14.3,
+      "end": 22.55,
+      "title": "Accelerating 8-feature montage (exclusive horizontal lightning!)"
+    },
+    {
+      "id": "dot_drop",
+      "start": 22.55,
+      "end": 24.5,
+      "title": "Export progress dot detaches -> slams floor"
+    },
+    {
+      "id": "end_card",
+      "start": 24.5,
+      "end": 30.0,
+      "title": "Zero-G floating logos + URL -> refined dark crack blackout"
+    }
   ],
   "events": {
     "dropRelease": 0.0,
     "dropImpact": 1.25,
     "frameDrawStart": 1.45,
     "titleFlash": 1.6667,
-
-    "uiDropHit": 3.3333,
-    "uiSwap": 4.7917,
-
-    "gridEnter": 6.25,
-    "gridOpenScreen": 6.45,
-    "gridRecordly": 8.05,
-    "gridLightning": 9.30,
-    "gridZoomStart": 10.75,
-    "gridZoomEnd": 11.88,
-
-    "ramReveal": 11.88,
-    "ramSlashHit": 13.45,
-
-    "featRecord": 14.58,
-    "featZoom": 16.08,
-    "zoomClick": 16.58,
-    "featPhone": 17.43,
-    "featKeys": 18.63,
-    "featCaptions": 19.63,
-    "featFrames": 20.53,
-    "frameMorph2": 20.79,
-    "frameMorph3": 21.05,
-    "featExport": 21.31,
-    "exportComplete": 22.42,
-
-    "dotZoomStart": 22.65,
-    "dotFallStart": 23.62,
-    "dotImpact": 24.30,
-
-    "endImpulse": 24.50,
+    "uiDropHit": 3.2,
+    "uiSwap": 4.55,
+    "gridEnter": 5.85,
+    "gridOpenScreen": 6.0,
+    "gridRecordly": 7.55,
+    "gridCollapse": 8.65,
+    "gridSingleHold": 9.3,
+    "gridEatStart": 9.85,
+    "gridEatEnd": 11.2,
+    "ramTitleSlam": 11.2,
+    "ramZoomOutStart": 12.22,
+    "ramBarsReveal": 12.5,
+    "ramLaserHit": 13.5,
+    "featRecord": 14.3,
+    "featZoom": 15.75,
+    "zoomClick": 16.18,
+    "featPhone": 17.0,
+    "featYouTube": 18.1,
+    "featCamTrans": 19.08,
+    "featKeys": 19.96,
+    "featCaptions": 20.74,
+    "featExport": 21.46,
+    "exportComplete": 22.34,
+    "dotZoomStart": 22.55,
+    "dotFallStart": 23.6,
+    "dotImpact": 24.3,
+    "endImpulse": 24.5,
     "endCrackStart": 27.85,
-    "endDimStart": 28.20,
-    "endBlack": 29.42,
+    "endDimStart": 28.22,
+    "endBlack": 29.45,
     "endSilence": 30.0
   },
   "vo": [
-    { "id": "vo_01", "at": 1.45,  "maxDur": 1.70, "text": "Meet ScreenFast." },
-    { "id": "vo_02", "at": 3.45,  "maxDur": 2.65, "text": "A native recorder and editor built for speed." },
-    { "id": "vo_03", "at": 6.45,  "maxDur": 2.35, "text": "Others take hundreds of megabytes." },
-    { "id": "vo_04", "at": 9.38,  "maxDur": 1.95, "text": "ScreenFast takes two point eight." },
-    { "id": "vo_05", "at": 12.10, "maxDur": 2.10, "text": "A fraction of the memory." },
-    { "id": "vo_06", "at": 14.66, "maxDur": 1.32, "text": "Record everything." },
-    { "id": "vo_07", "at": 16.16, "maxDur": 1.20, "text": "Smooth auto-zoom." },
-    { "id": "vo_08", "at": 17.50, "maxDur": 1.08, "text": "Phone camera over LAN." },
-    { "id": "vo_09", "at": 18.68, "maxDur": 0.90, "text": "Keystrokes." },
-    { "id": "vo_10", "at": 19.68, "maxDur": 0.85, "text": "Local Hex captions." },
-    { "id": "vo_11", "at": 20.58, "maxDur": 0.72, "text": "Studio frames." },
-    { "id": "vo_12", "at": 21.38, "maxDur": 0.95, "text": "Instant export." },
-    { "id": "vo_13", "at": 24.75, "maxDur": 2.60, "text": "ScreenFast. Built for demos." }
+    {
+      "id": "vo_01",
+      "at": 1.42,
+      "maxDur": 1.55,
+      "text": "Meet ScreenFast."
+    },
+    {
+      "id": "vo_02",
+      "at": 3.3,
+      "maxDur": 2.4,
+      "text": "A native recorder and editor built for speed."
+    },
+    {
+      "id": "vo_03",
+      "at": 6.05,
+      "maxDur": 2.3,
+      "text": "Others take hundreds of megabytes."
+    },
+    {
+      "id": "vo_04",
+      "at": 8.78,
+      "maxDur": 2.0,
+      "text": "ScreenFast takes two point eight."
+    },
+    {
+      "id": "vo_05",
+      "at": 11.35,
+      "maxDur": 1.95,
+      "text": "Barely touches your RAM."
+    },
+    {
+      "id": "vo_06",
+      "at": 14.38,
+      "maxDur": 1.25,
+      "text": "Record everything."
+    },
+    {
+      "id": "vo_07",
+      "at": 15.82,
+      "maxDur": 1.08,
+      "text": "Auto-zoom."
+    },
+    {
+      "id": "vo_08",
+      "at": 17.06,
+      "maxDur": 0.96,
+      "text": "Phone LAN camera."
+    },
+    {
+      "id": "vo_09",
+      "at": 18.16,
+      "maxDur": 0.86,
+      "text": "Import from YouTube."
+    },
+    {
+      "id": "vo_10",
+      "at": 19.1,
+      "maxDur": 0.85,
+      "text": "Cam transitions."
+    },
+    {
+      "id": "vo_11",
+      "at": 19.98,
+      "maxDur": 0.66,
+      "text": "Keystrokes."
+    },
+    {
+      "id": "vo_12",
+      "at": 20.68,
+      "maxDur": 0.9,
+      "text": "Local Hex captions."
+    },
+    {
+      "id": "vo_13",
+      "at": 21.62,
+      "maxDur": 0.86,
+      "text": "Fast export."
+    },
+    {
+      "id": "vo_14",
+      "at": 24.72,
+      "maxDur": 2.4,
+      "text": "ScreenFast. Built for demos."
+    }
   ]
 }
