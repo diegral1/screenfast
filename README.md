@@ -11,14 +11,7 @@
 
 <p align="center"><strong>v0.6.0 (Blood)</strong></p>
 
-<p align="center">
-  <a href="assets/launch-video.mp4">
-    <img src="assets/launch-video-poster.jpg" width="840" alt="Watch the ScreenFast 30s launch video (1080p60)" />
-  </a>
-</p>
-<p align="center">
-  <a href="assets/launch-video.mp4"><strong>▶ Watch the 30s launch video (1080p60)</strong></a>
-</p>
+https://github.com/user-attachments/assets/8da63762-6e7c-4e20-89a5-8a218e433953
 
 ## Performance
 
