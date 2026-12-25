@@ -1,19 +1,32 @@
 namespace sf_app.ui
 
-// -- Multi-Track Timeline (Graphite & Bone port of v0.5.0 timeline) -----------------------------
+// -- Multi-Track Timeline (1:1 v0.5.0 timeline port) -------------------------------------------
 
-priv const TL_ZOOM_MIN_PPS: f64 = 10.0
-priv const TL_ZOOM_MAX_PPS: f64 = 400.0
+priv const TL_ZOOM_MIN_PPS: f64 = 8.0
+priv const TL_ZOOM_MAX_PPS: f64 = 480.0
+priv const TL_DEFAULT_PPS: f64 = 70.0
 priv const TL_SNAP_THRESHOLD_PX: f64 = 8.0
-priv const TL_EFFECTS_H: f32 = 32.0
-priv const TL_VIDEO_TRACK_H: f32 = 38.0
-priv const TL_AUDIO_TRACK_H: f32 = 36.0
-priv const TL_TEXT_LANE_H: f32 = 32.0
-priv const TL_SECTION_STRIP_H: f32 = 16.0
+
+priv const TL_EFFECTS_H: f32 = 28.0
+priv const TL_ADD_STRIP_H: f32 = 24.0
+priv const TL_VIDEO_STRIP_H: f32 = 18.0
+priv const TL_AUDIO_STRIP_H: f32 = 20.0
+priv const TL_VIDEO_TRACK_H: f32 = 42.0
+priv const TL_AUDIO_TRACK_H: f32 = 34.0
+priv const TL_TEXT_LANE_H: f32 = 30.0
 priv const TL_COLLAPSED_H: f32 = 30.0
-priv const TL_ADD_ITEM_COUNT: i32 = 5
+
+priv const TL_TEXT_PAD_Y: f32 = 3.0
+priv const TL_TEXT_PILL_H: f32 = 20.0
+priv const TL_TEXT_PILL_GAP: f32 = 4.0
+priv const TL_TEXT_PILL_W: f32 = 20.0
+
+priv const TL_FADE_PIN_SIZE: f32 = 12.0
+priv const TL_FADE_PIN_TOP: f32 = 2.0
+
 priv const TL_ADD_ROW_H: f32 = 30.0
 priv const TL_ADD_MENU_W: f32 = 220.0
+priv const TL_MARQUEE_SENTINEL: str = "__tl_marquee__"
 
 // -- Small math & layout helpers ----------------------------------------------------------------
 
@@ -26,7 +39,22 @@ priv fn tl_clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
 }
 
 priv fn tl_safe_pps(pps: f64) -> f64 {
-    if pps.is_finite() && pps > 0.0 { pps } else { 100.0 }
+    if pps.is_finite() && pps > 0.0 { pps } else { TL_DEFAULT_PPS }
+}
+
+priv fn tl_normalize_default_pps(mut app: EditorApp) {
+    if app.timeline_px_per_sec == 100.0
+        && app.timeline_scroll_x == 0.0
+        && app.timeline_scroll_y == 0.0
+        && app.drag is .None
+        && !app.gesture_active
+        && app.context is .None
+        && app.store.selected_clip().is_none()
+        && app.selected_clips.len() == 0
+        && app.selected_segments.len() == 0
+    {
+        app.timeline_px_per_sec = TL_DEFAULT_PPS
+    }
 }
 
 priv fn tl_text_y(y: f32, h: f32, size_px: f32) -> f32 {
@@ -40,6 +68,44 @@ priv fn tl_fill_border(gfx: GfxCanvas, x: f32, y: f32, w: f32, h: f32, r: f32, f
     if (border & 0xffu32) != 0u32 {
         gfx_stroke_rect(gfx, x, y, w, h, r, 1.0, border)
     }
+}
+
+priv fn tl_mix_color(a: u32, b: u32, t: f32) -> u32 {
+    let ar = ((a >> 24) & 0xffu32).to_f32()
+    let ag = ((a >> 16) & 0xffu32).to_f32()
+    let ab = ((a >> 8) & 0xffu32).to_f32()
+    let aa = (a & 0xffu32).to_f32()
+    let br = ((b >> 24) & 0xffu32).to_f32()
+    let bg = ((b >> 16) & 0xffu32).to_f32()
+    let bb = ((b >> 8) & 0xffu32).to_f32()
+    let tf = tl_clamp_f32(t, 0.0, 1.0)
+    let r = (ar + (br - ar) * tf).round().to_u64().to_u32()
+    let g = (ag + (bg - ag) * tf).round().to_u64().to_u32()
+    let bl = (ab + (bb - ab) * tf).round().to_u64().to_u32()
+    let al = aa.round().to_u64().to_u32()
+    (r << 24) | (g << 16) | (bl << 8) | al
+}
+
+priv fn tl_smoothstep(t: f32) -> f32 {
+    let x = tl_clamp_f32(t, 0.0, 1.0)
+    x * x * (3.0 - 2.0 * x)
+}
+
+priv fn tl_after(hit_id: str, prefix: str) -> str {
+    if hit_id.starts_with(prefix) {
+        hit_id[prefix.len()..hit_id.len()].clone()
+    } else {
+        ""
+    }
+}
+
+priv fn tl_has_str(items: [str], value: str) -> bool {
+    for item in items {
+        if item == value {
+            return true
+        }
+    }
+    false
 }
 
 priv fn tl_add_zone(
@@ -101,14 +167,44 @@ priv fn tl_pps_at_fraction(frac: f32) -> f64 {
 priv fn tl_zoom_slider_geom(app: EditorApp) -> (f32, f32) {
     match app.slider_rects.lookup("sl/tl/zoom") {
         .Some(r) => (r.x, r.w),
-        .None => (0.0, 96.0),
+        .None => (0.0, 92.0),
     }
 }
 
-priv fn tl_time_at_screen_x(app: EditorApp, mx: f32) -> f64 {
+priv fn tl_max_scroll_x(duration: f64, pps: f64, visible_w: f64) -> f64 {
+    if !duration.is_finite() || duration <= 0.0 || !pps.is_finite() || pps <= 0.0 {
+        return 0.0
+    }
+    let content_w = duration * pps
+    let vis = visible_w.max(1.0)
+    if content_w <= vis {
+        0.0
+    } else {
+        (content_w - vis + 16.0).max(0.0)
+    }
+}
+
+priv fn tl_clamp_scroll_y(value: f32, content_h: f32, viewport_h: f32) -> f32 {
+    let max = (content_h - viewport_h).max(0.0)
+    if !value.is_finite() {
+        return 0.0
+    }
+    tl_clamp_f32(value, 0.0, max)
+}
+
+priv fn tl_screen_x_for_time(app: EditorApp, t: f64) -> f32 {
+    let pps = tl_safe_pps(app.timeline_px_per_sec)
+    app.timeline_canvas_rect.x + (t * pps - app.timeline_scroll_x).to_f32()
+}
+
+priv fn tl_raw_time_at_screen_x(app: EditorApp, mx: f32) -> f64 {
     let pps = tl_safe_pps(app.timeline_px_per_sec)
     let rel_px = (mx - app.timeline_canvas_rect.x).to_f64() + app.timeline_scroll_x
-    let raw_t = if rel_px > 0.0 { rel_px / pps } else { 0.0 }
+    if rel_px > 0.0 { rel_px / pps } else { 0.0 }
+}
+
+priv fn tl_time_at_screen_x(app: EditorApp, mx: f32) -> f64 {
+    let raw_t = tl_raw_time_at_screen_x(app, mx)
     let dur = app.store.project().duration()
     if dur.is_finite() && dur > 0.0 {
         tl_clamp_f64(raw_t, 0.0, dur)
@@ -138,9 +234,13 @@ priv fn tl_commit_at(mut app: EditorApp, label: str, next: sf_core.Project, now_
     }
 }
 
-priv fn tl_screen_x_for_time(app: EditorApp, t: f64) -> f32 {
-    let pps = tl_safe_pps(app.timeline_px_per_sec)
-    app.timeline_canvas_rect.x + (t * pps - app.timeline_scroll_x).to_f32()
+/// Starts a gesture transaction, clearing any stale `gesture_active` flag when the shell has
+/// already committed the previous transaction directly.
+priv fn tl_begin_gesture(mut app: EditorApp) {
+    if app.gesture_active && !app.store.in_transaction() {
+        app.gesture_active = false
+    }
+    app.begin_gesture()
 }
 
 priv fn tl_is_sfx_track(track: sf_core.Track) -> bool {
@@ -148,7 +248,11 @@ priv fn tl_is_sfx_track(track: sf_core.Track) -> bool {
 }
 
 priv fn tl_is_webcam_track(track: sf_core.Track) -> bool {
-    track.kind == sf_core.TrackKind.Video && (track.name.trim() == "Webcam" || track.name.trim() == "webcam")
+    if track.kind != sf_core.TrackKind.Video {
+        return false
+    }
+    let n = track.name.trim().clone()
+    n == "Webcam" || n == "webcam" || n == "WEBCAM"
 }
 
 priv fn tl_clip_fades(clip: sf_core.Clip) -> (f64, f64) {
@@ -159,18 +263,104 @@ priv fn tl_clip_fades(clip: sf_core.Clip) -> (f64, f64) {
     }
 }
 
-priv fn tl_seg_selected(ctx: Option<ContextPanel>, tag: i32, id: str) -> bool {
+priv fn tl_clip_icon(kind: sf_core.ClipKind) -> i32 {
+    match kind {
+        .Screen => ICON_MONITOR,
+        .Webcam => ICON_VIDEO,
+        .Video => ICON_FILM,
+        .Image => ICON_IMAGE,
+        .Audio => ICON_MUSIC,
+    }
+}
+
+priv fn tl_seg_colors(tag: str) -> (u32, u32) {
+    if tag == "z" { (PAL_LANE_ZOOM, PAL_ACCENT_ZOOM) }
+    else if tag == "b" { (PAL_LANE_BLUR, PAL_ACCENT_BLUR) }
+    else if tag == "c" { (PAL_LANE_WEBCAM, PAL_ACCENT_WEBCAM) }
+    else if tag == "t" { (PAL_LANE_CAPTION, PAL_ACCENT_CAPTION) }
+    else { (PAL_LANE_KEYS, PAL_ACCENT_KEYS) }
+}
+
+priv fn tl_seg_context(tag: str, id: str) -> ContextPanel {
+    if tag == "z" { .Zoom(id.clone()) }
+    else if tag == "b" { .Blur(id.clone()) }
+    else if tag == "c" { .CameraFocus(id.clone()) }
+    else if tag == "t" { .Caption(id.clone()) }
+    else { .Keystroke(id.clone()) }
+}
+
+priv fn tl_context_for_segment(proj: sf_core.Project, id: str) -> Option<ContextPanel> {
+    if proj.zooms is .Some(zs) {
+        for z in zs {
+            if z.id == id {
+                return .Some(.Zoom(id.clone()))
+            }
+        }
+    }
+    if proj.blurs is .Some(bs) {
+        for b in bs {
+            if b.id == id {
+                return .Some(.Blur(id.clone()))
+            }
+        }
+    }
+    for c in proj.camera_focus {
+        if c.id == id {
+            return .Some(.CameraFocus(id.clone()))
+        }
+    }
+    for cap in proj.captions {
+        if cap.id == id {
+            return .Some(.Caption(id.clone()))
+        }
+    }
+    if proj.keystrokes is .Some(ks) {
+        for k in ks {
+            if k.id == id {
+                return .Some(.Keystroke(id.clone()))
+            }
+        }
+    }
+    .None
+}
+
+priv fn tl_seg_selected(ctx: Option<ContextPanel>, tag: str, id: str) -> bool {
     match ctx {
         .Some(panel) => match panel {
-            .Zoom(cid) => tag == 1 && cid == id,
-            .Blur(cid) => tag == 2 && cid == id,
-            .CameraFocus(cid) => tag == 3 && cid == id,
-            .Caption(cid) => tag == 4 && cid == id,
-            .Keystroke(cid) => tag == 5 && cid == id,
+            .Zoom(cid) => tag == "z" && cid == id,
+            .Blur(cid) => tag == "b" && cid == id,
+            .CameraFocus(cid) => tag == "c" && cid == id,
+            .Caption(cid) => tag == "t" && cid == id,
+            .Keystroke(cid) => tag == "k" && cid == id,
             .Clip(_) => false,
         },
         .None => false,
     }
+}
+
+priv fn tl_segment_is_selected(app: EditorApp, tag: str, id: str) -> bool {
+    if tl_has_str(app.selected_segments.view_of(), id) {
+        return true
+    }
+    tl_seg_selected(app.context, tag, id)
+}
+
+priv fn tl_clip_is_selected(app: EditorApp, id: str) -> bool {
+    if tl_has_str(app.selected_clips.view_of(), id) {
+        return true
+    }
+    if app.store.selected_clip() is .Some(cid) {
+        if cid == id {
+            return true
+        }
+    }
+    if app.context is .Some(ctx) {
+        match ctx {
+            .Clip(cid) => return cid == id,
+            _ => (),
+        }
+    }
+    false
 }
 
 priv fn tl_find_clip_duration(proj: sf_core.Project, clip_id: str) -> f64 {
@@ -180,74 +370,809 @@ priv fn tl_find_clip_duration(proj: sf_core.Project, clip_id: str) -> f64 {
     }
 }
 
-// -- Small widgets -----------------------------------------------------------------------------
+priv fn tl_find_track(proj: sf_core.Project, track_id: str) -> Option<sf_core.Track> {
+    for t in proj.tracks {
+        if t.id == track_id {
+            return .Some(t.clone())
+        }
+    }
+    .None
+}
+
+// -- Track colours & layout ---------------------------------------------------------------------
+
+priv fn tl_track_colors(proj: sf_core.Project, track: sf_core.Track) -> (u32, u32) {
+    if tl_is_sfx_track(track) {
+        return (PAL_LANE_SFX, PAL_ACCENT_SFX)
+    }
+    let idx: u64 = 0
+    for t in proj.tracks {
+        if t.id == track.id {
+            break
+        }
+        if t.kind == track.kind && !tl_is_sfx_track(t) {
+            idx += 1
+        }
+    }
+    if track.kind == sf_core.TrackKind.Audio {
+        (audio_lane_color(idx), audio_accent_color(idx))
+    } else {
+        (video_lane_color(idx), video_accent_color(idx))
+    }
+}
+
+priv struct TlRow {
+    pub track_id: str = ""
+    pub kind: sf_core.TrackKind = sf_core.TrackKind.Video
+    pub top: f32 = 0.0
+    pub height: f32 = 0.0
+    pub is_sfx: bool = false
+}
+
+priv struct TlLayout {
+    pub rows: Vec<TlRow> = []
+    pub effects_height: f32 = 0.0
+    pub effects_collapsed: bool = false
+    pub video_strip_top: f32 = 0.0
+    pub video_top: f32 = 0.0
+    pub audio_strip_top: f32 = 0.0
+    pub audio_top: f32 = 0.0
+    pub text_top: f32 = 0.0
+    pub text_height: f32 = 0.0
+    pub text_collapsed: bool = false
+    pub total_height: f32 = 0.0
+}
+
+priv fn tl_effects_collapsed(items: Vec<str>) -> bool {
+    for s in items {
+        if s == "effects" || s == "Effects" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn tl_text_collapsed(items: Vec<str>) -> bool {
+    for s in items {
+        if s == "text" || s == "Text" || s == "captions" || s == "Captions" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn tl_lane_collapsed(items: Vec<str>, key: str) -> bool {
+    if key == "effects" {
+        return tl_effects_collapsed(items)
+    }
+    tl_text_collapsed(items)
+}
+
+priv fn tl_pack_text_rows(proj: sf_core.Project) -> (Vec<u64>, u64) {
+    let starts: Vec<f64> = []
+    let ends: Vec<f64> = []
+    for c in proj.captions {
+        starts.push(c.start)
+        ends.push(c.end)
+    }
+    if proj.keystrokes is .Some(ks) {
+        for k in ks {
+            starts.push(k.start)
+            ends.push(k.end)
+        }
+    }
+    let n = starts.len()
+    let rows: Vec<u64> = Vec.with_capacity(n)
+    for _ in 0..n {
+        rows.push(0)
+    }
+    let order: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        order.push(i)
+    }
+    // Insertion sort by start, then end, then original index.
+    if n > 1 {
+        for i in 1..n {
+            let cur = order[i]
+            let j = i
+            while j > 0 {
+                let prev = order[j - 1]
+                let ps = starts[prev]
+                let cs = starts[cur]
+                let pe = ends[prev]
+                let ce = ends[cur]
+                let swap = cs < ps || (cs == ps && (ce < pe || (ce == pe && cur < prev)))
+                if !swap {
+                    break
+                }
+                order[j - 1] = cur
+                order[j] = prev
+                j -= 1
+            }
+        }
+    }
+    let row_ends: Vec<f64> = []
+    for idx in order {
+        let s = starts[idx]
+        let e = ends[idx]
+        let chosen: Option<u64> = .None
+        for r in 0..row_ends.len() {
+            if row_ends[r] <= s + 1e-9 {
+                chosen = .Some(r)
+                break
+            }
+        }
+        if chosen is .None {
+            row_ends.push(e)
+            chosen = .Some(row_ends.len() - 1)
+        }
+        let r = chosen ?? 0
+        if row_ends[r] < e {
+            row_ends[r] = e
+        }
+        rows[idx] = r
+    }
+    let count: u64 = if row_ends.len() == 0 { 1 } else { row_ends.len() }
+    (rows, count)
+}
+
+priv fn tl_text_lane_height(proj: sf_core.Project, collapsed: bool) -> f32 {
+    if collapsed {
+        return TL_ADD_STRIP_H
+    }
+    let (_, rows) = tl_pack_text_rows(proj)
+    if rows <= 1 {
+        TL_TEXT_LANE_H
+    } else {
+        TL_TEXT_PAD_Y * 2.0
+            + rows.to_f32() * TL_TEXT_PILL_H
+            + (rows - 1).to_f32() * TL_TEXT_PILL_GAP
+    }
+}
+
+priv fn tl_text_pill_rect(row: u64, rows: u64, lane_height: f32) -> (f32, f32) {
+    if rows <= 1 {
+        (TL_TEXT_PAD_Y, (lane_height - 2.0 * TL_TEXT_PAD_Y).max(1.0))
+    } else {
+        (TL_TEXT_PAD_Y + row.to_f32() * (TL_TEXT_PILL_H + TL_TEXT_PILL_GAP), TL_TEXT_PILL_H)
+    }
+}
+
+priv fn tl_compute_layout(proj: sf_core.Project, collapsed: Vec<str>) -> TlLayout {
+    let effects_collapsed = tl_lane_collapsed(collapsed.clone(), "effects")
+    let text_collapsed = tl_lane_collapsed(collapsed.clone(), "text")
+    let effects_height = if effects_collapsed { TL_ADD_STRIP_H } else { TL_EFFECTS_H }
+    let y: f32 = effects_height
+    let video_strip_top = y
+    y += TL_VIDEO_STRIP_H
+    let video_top = y
+    let rows: Vec<TlRow> = []
+
+    for track in proj.tracks {
+        if track.kind == sf_core.TrackKind.Video {
+            rows.push(TlRow {
+                track_id: track.id.clone(),
+                kind: sf_core.TrackKind.Video,
+                top: y,
+                height: TL_VIDEO_TRACK_H,
+                is_sfx: false,
+            })
+            y += TL_VIDEO_TRACK_H
+        }
+    }
+    let audio_strip_top = y
+    y += TL_AUDIO_STRIP_H
+    let audio_top = y
+    let sfx_seen = false
+    for track in proj.tracks {
+        if track.kind != sf_core.TrackKind.Audio {
+            continue
+        }
+        if tl_is_sfx_track(track) {
+            if sfx_seen {
+                continue
+            }
+            sfx_seen = true
+            rows.push(TlRow {
+                track_id: track.id.clone(),
+                kind: sf_core.TrackKind.Audio,
+                top: y,
+                height: TL_AUDIO_TRACK_H,
+                is_sfx: true,
+            })
+            y += TL_AUDIO_TRACK_H
+        } else {
+            rows.push(TlRow {
+                track_id: track.id.clone(),
+                kind: sf_core.TrackKind.Audio,
+                top: y,
+                height: TL_AUDIO_TRACK_H,
+                is_sfx: false,
+            })
+            y += TL_AUDIO_TRACK_H
+        }
+    }
+    let text_top = y
+    let text_height = tl_text_lane_height(proj, text_collapsed)
+    y += text_height
+    TlLayout {
+        rows,
+        effects_height,
+        effects_collapsed,
+        video_strip_top,
+        video_top,
+        audio_strip_top,
+        audio_top,
+        text_top,
+        text_height,
+        text_collapsed,
+        total_height: y,
+    }
+}
+
+priv fn tl_row_for_track(layout: TlLayout, track: sf_core.Track) -> Option<TlRow> {
+    if tl_is_sfx_track(track) {
+        for row in layout.rows {
+            if row.is_sfx {
+                return .Some(row.clone())
+            }
+        }
+        return .None
+    }
+    for row in layout.rows {
+        if row.track_id == track.id && !row.is_sfx {
+            return .Some(row.clone())
+        }
+    }
+    .None
+}
+
+// -- Selection helpers --------------------------------------------------------------------------
+
+priv fn tl_clear_selection(mut app: EditorApp) {
+    app.selected_clips.clear()
+    app.selected_segments.clear()
+    app.marquee_active = false
+    app.context = .None
+    app.store.select_clip(.None)
+}
+
+priv fn tl_select_clip_only(mut app: EditorApp, id: str) {
+    app.selected_clips.clear()
+    app.selected_clips.push(id.clone())
+    app.selected_segments.clear()
+    app.context = .Some(.Clip(id.clone()))
+    app.store.select_clip(.Some(id.clone()))
+}
+
+priv fn tl_select_segment_only(mut app: EditorApp, tag: str, id: str) {
+    app.selected_clips.clear()
+    app.selected_segments.clear()
+    app.selected_segments.push(id.clone())
+    app.context = .Some(tl_seg_context(tag, id))
+    app.store.select_clip(.None)
+}
+
+priv fn tl_toggle_clip(mut app: EditorApp, id: str) {
+    app.selected_segments.clear()
+    let kept: Vec<str> = []
+    let found = false
+    for existing in app.selected_clips {
+        if existing == id {
+            found = true
+        } else {
+            kept.push(existing.clone())
+        }
+    }
+    if found {
+        app.selected_clips = kept
+        if app.selected_clips.is_empty() {
+            app.context = .None
+            app.store.select_clip(.None)
+        } else {
+            let primary = app.selected_clips[0].clone()
+            app.context = .Some(.Clip(primary.clone()))
+            app.store.select_clip(.Some(primary))
+        }
+    } else {
+        app.selected_clips.push(id.clone())
+        app.context = .Some(.Clip(id.clone()))
+        app.store.select_clip(.Some(id.clone()))
+    }
+}
+
+priv fn tl_toggle_segment(mut app: EditorApp, tag: str, id: str) {
+    app.selected_clips.clear()
+    let kept: Vec<str> = []
+    let found = false
+    for existing in app.selected_segments {
+        if existing == id {
+            found = true
+        } else {
+            kept.push(existing.clone())
+        }
+    }
+    if found {
+        app.selected_segments = kept
+    } else {
+        app.selected_segments.push(id.clone())
+    }
+    if app.selected_segments.is_empty() {
+        app.context = .None
+        app.store.select_clip(.None)
+    } else {
+        let first = app.selected_segments[0].clone()
+        let proj = app.store.project_cloned()
+        match tl_context_for_segment(proj, first.clone()) {
+            .Some(ctx) => app.context = .Some(ctx),
+            .None => app.context = .Some(tl_seg_context(tag, first)),
+        }
+        app.store.select_clip(.None)
+    }
+}
+
+priv fn tl_select_clip_range(mut app: EditorApp, proj: sf_core.Project, clip_id: str) {
+    let order: Vec<str> = []
+    for track in proj.tracks {
+        for clip in track.clips {
+            order.push(clip.id.clone())
+        }
+    }
+    let anchor_opt: Option<str> = app.store.selected_clip()
+    let anchor = match anchor_opt {
+        .Some(a) => a,
+        .None => {
+            if app.selected_clips.len() > 0 {
+                app.selected_clips[0].clone()
+            } else {
+                clip_id.clone()
+            }
+        },
+    }
+    let anchor_idx: Option<u64> = .None
+    let target_idx: Option<u64> = .None
+    for i in 0..order.len() {
+        if order[i] == anchor {
+            anchor_idx = .Some(i)
+        }
+        if order[i] == clip_id {
+            target_idx = .Some(i)
+        }
+    }
+    if anchor_idx is .None || target_idx is .None {
+        tl_select_clip_only(mut app, clip_id)
+        return
+    }
+    let a = anchor_idx ?? 0
+    let t = target_idx ?? 0
+    let lo = if a <= t { a } else { t }
+    let hi = if a <= t { t } else { a }
+    let next: Vec<str> = []
+    for i in lo..(hi + 1) {
+        next.push(order[i].clone())
+    }
+    app.selected_clips = next
+    app.selected_segments.clear()
+    app.context = .Some(.Clip(clip_id.clone()))
+    app.store.select_clip(.Some(clip_id.clone()))
+}
+
+priv fn tl_sync_selected_from_context(mut app: EditorApp) {
+    app.selected_clips.clear()
+    app.selected_segments.clear()
+    match app.context {
+        .Some(ctx) => match ctx {
+            .Clip(id) => {
+                app.selected_clips.push(id.clone())
+            }
+            .Zoom(id) => {
+                app.selected_segments.push(id.clone())
+            }
+            .Blur(id) => {
+                app.selected_segments.push(id.clone())
+            }
+            .CameraFocus(id) => {
+                app.selected_segments.push(id.clone())
+            }
+            .Caption(id) => {
+                app.selected_segments.push(id.clone())
+            }
+            .Keystroke(id) => {
+                app.selected_segments.push(id.clone())
+            }
+        },
+        .None => (),
+    }
+}
+
+// -- Segment editing helpers --------------------------------------------------------------------
+
+priv fn tl_segment_bounds(proj: sf_core.Project, tag: str, id: str) -> Option<(f64, f64)> {
+    if tag == "z" {
+        if proj.zooms is .Some(zs) {
+            for z in zs {
+                if z.id == id {
+                    return .Some((z.start, z.end))
+                }
+            }
+        }
+        return .None
+    }
+    if tag == "b" {
+        if proj.blurs is .Some(bs) {
+            for b in bs {
+                if b.id == id {
+                    return .Some((b.start, b.start + b.duration))
+                }
+            }
+        }
+        return .None
+    }
+    if tag == "c" {
+        for s in proj.camera_focus {
+            if s.id == id {
+                return .Some((s.start, s.end))
+            }
+        }
+        return .None
+    }
+    if tag == "t" {
+        for c in proj.captions {
+            if c.id == id {
+                return .Some((c.start, c.end))
+            }
+        }
+        return .None
+    }
+    if tag == "k" {
+        if proj.keystrokes is .Some(ks) {
+            for k in ks {
+                if k.id == id {
+                    return .Some((k.start, k.end))
+                }
+            }
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn tl_move_segment(proj: sf_core.Project, tag: str, id: str, start: f64) -> sf_core.Project {
+    let s = std.f64.max(start, 0.0)
+    if tag == "z" {
+        return sf_engine.editor.move_zoom(proj, id, s)
+    }
+    if tag == "t" {
+        return sf_engine.editor.move_caption(proj, id, s)
+    }
+    if tag == "b" {
+        let next = proj.clone()
+        if next.blurs is .Some(bs) {
+            let out: Vec<sf_core.BlurBlock> = []
+            for b in bs {
+                let nb = b.clone()
+                if nb.id == id {
+                    nb.start = s
+                }
+                out.push(nb)
+            }
+            next.blurs = .Some(out)
+            next.updated_at = sf_core.DEFAULT_TIMESTAMP
+        }
+        return next
+    }
+    if tag == "c" {
+        let next = proj.clone()
+        let kept: Vec<sf_core.CameraFocusSegment> = []
+        for seg in next.camera_focus {
+            let ns = seg.clone()
+            if ns.id == id {
+                let dur = ns.end - ns.start
+                ns.start = s
+                ns.end = s + dur
+            }
+            kept.push(ns)
+        }
+        next.camera_focus = kept
+        next.updated_at = sf_core.DEFAULT_TIMESTAMP
+        return next
+    }
+    let next = proj.clone()
+    if next.keystrokes is .Some(ks) {
+        let out: Vec<sf_core.KeystrokeChip> = []
+        for k in ks {
+            let nk = k.clone()
+            if nk.id == id {
+                let dur = nk.end - nk.start
+                nk.start = s
+                nk.end = s + dur
+            }
+            out.push(nk)
+        }
+        next.keystrokes = .Some(out)
+        next.updated_at = sf_core.DEFAULT_TIMESTAMP
+    }
+    next
+}
+
+priv fn tl_trim_segment(proj: sf_core.Project, tag: str, id: str, edge: i32, time: f64) -> sf_core.Project {
+    let edge_name = if edge == 1 { "start" } else { "end" }
+    if tag == "z" {
+        return sf_engine.editor.trim_zoom(proj, id, edge_name, time)
+    }
+    if tag == "t" {
+        return sf_engine.editor.trim_caption(proj, id, edge_name, time)
+    }
+    let min_dur: f64 = 0.1
+    if tag == "b" {
+        let next = proj.clone()
+        if next.blurs is .Some(bs) {
+            let out: Vec<sf_core.BlurBlock> = []
+            for b in bs {
+                let nb = b.clone()
+                if nb.id == id {
+                    if edge == 1 {
+                        let end = nb.start + nb.duration
+                        let max_start = std.f64.max(end - min_dur, 0.0)
+                        let ns = tl_clamp_f64(time, 0.0, max_start)
+                        nb.start = ns
+                        nb.duration = std.f64.max(end - ns, min_dur)
+                    } else {
+                        nb.duration = std.f64.max(time - nb.start, min_dur)
+                    }
+                }
+                out.push(nb)
+            }
+            next.blurs = .Some(out)
+            next.updated_at = sf_core.DEFAULT_TIMESTAMP
+        }
+        return next
+    }
+    if tag == "c" {
+        let next = proj.clone()
+        let kept: Vec<sf_core.CameraFocusSegment> = []
+        for seg in next.camera_focus {
+            let ns = seg.clone()
+            if ns.id == id {
+                if edge == 1 {
+                    let max_start = std.f64.max(ns.end - min_dur, 0.0)
+                    ns.start = tl_clamp_f64(time, 0.0, max_start)
+                } else {
+                    ns.end = std.f64.max(time, ns.start + min_dur)
+                }
+            }
+            kept.push(ns)
+        }
+        next.camera_focus = kept
+        next.updated_at = sf_core.DEFAULT_TIMESTAMP
+        return next
+    }
+    let next = proj.clone()
+    if next.keystrokes is .Some(ks) {
+        let out: Vec<sf_core.KeystrokeChip> = []
+        for k in ks {
+            let nk = k.clone()
+            if nk.id == id {
+                if edge == 1 {
+                    let max_start = std.f64.max(nk.end - min_dur, 0.0)
+                    nk.start = tl_clamp_f64(time, 0.0, max_start)
+                } else {
+                    nk.end = std.f64.max(time, nk.start + min_dur)
+                }
+            }
+            out.push(nk)
+        }
+        next.keystrokes = .Some(out)
+        next.updated_at = sf_core.DEFAULT_TIMESTAMP
+    }
+    next
+}
+
+priv fn tl_keystroke_badge(k: sf_core.KeystrokeChip) -> str {
+    sf_engine.editor_util.format_duration(k.end - k.start)
+}
+
+priv fn tl_parse_seg_token(token: str) -> (str, i32, str) {
+    if token.len() >= 2 {
+        let c0 = token.byte(0)
+        let tag = if c0 == 122u8 { "z" }
+            else if c0 == 98u8 { "b" }
+            else if c0 == 99u8 { "c" }
+            else if c0 == 116u8 { "t" }
+            else if c0 == 107u8 { "k" }
+            else { "" }
+        if !tag.is_empty() {
+            let c1 = token.byte(1)
+            if c1 >= 48u8 && c1 <= 50u8 {
+                let edge = (c1 - 48u8).to_i32()
+                return (tag, edge, token[2..token.len()].clone())
+            }
+        }
+    }
+    ("z", 0, token.clone())
+}
+
+priv fn tl_seg_token(tag: str, edge: i32, id: str) -> str {
+    let e = if edge == 1 { "1" } else if edge == 2 { "2" } else { "0" }
+    "${tag}${e}${id}"
+}
+
+priv fn tl_parse_segment_hit(hit_id: str) -> Option<(str, i32, str)> {
+    if hit_id.starts_with("tl/zoom/triml/") { return .Some(("z", 1, tl_after(hit_id, "tl/zoom/triml/"))) }
+    if hit_id.starts_with("tl/zoom/trimr/") { return .Some(("z", 2, tl_after(hit_id, "tl/zoom/trimr/"))) }
+    if hit_id.starts_with("tl/blur/triml/") { return .Some(("b", 1, tl_after(hit_id, "tl/blur/triml/"))) }
+    if hit_id.starts_with("tl/blur/trimr/") { return .Some(("b", 2, tl_after(hit_id, "tl/blur/trimr/"))) }
+    if hit_id.starts_with("tl/cam/triml/") { return .Some(("c", 1, tl_after(hit_id, "tl/cam/triml/"))) }
+    if hit_id.starts_with("tl/cam/trimr/") { return .Some(("c", 2, tl_after(hit_id, "tl/cam/trimr/"))) }
+    if hit_id.starts_with("tl/caption/triml/") { return .Some(("t", 1, tl_after(hit_id, "tl/caption/triml/"))) }
+    if hit_id.starts_with("tl/caption/trimr/") { return .Some(("t", 2, tl_after(hit_id, "tl/caption/trimr/"))) }
+    if hit_id.starts_with("tl/key/triml/") { return .Some(("k", 1, tl_after(hit_id, "tl/key/triml/"))) }
+    if hit_id.starts_with("tl/key/trimr/") { return .Some(("k", 2, tl_after(hit_id, "tl/key/trimr/"))) }
+    if hit_id.starts_with("tl/zoom/") { return .Some(("z", 0, tl_after(hit_id, "tl/zoom/"))) }
+    if hit_id.starts_with("tl/blur/") { return .Some(("b", 0, tl_after(hit_id, "tl/blur/"))) }
+    if hit_id.starts_with("tl/cam/") { return .Some(("c", 0, tl_after(hit_id, "tl/cam/"))) }
+    if hit_id.starts_with("tl/camera/") { return .Some(("c", 0, tl_after(hit_id, "tl/camera/"))) }
+    if hit_id.starts_with("tl/caption/") { return .Some(("t", 0, tl_after(hit_id, "tl/caption/"))) }
+    if hit_id.starts_with("tl/key/") { return .Some(("k", 0, tl_after(hit_id, "tl/key/"))) }
+    if hit_id.starts_with("tl/keystroke/") { return .Some(("k", 0, tl_after(hit_id, "tl/keystroke/"))) }
+    .None
+}
+
+// -- Snapping helpers ---------------------------------------------------------------------------
+
+priv fn tl_snap_move(
+    app: EditorApp,
+    proj: sf_core.Project,
+    excluded: Vec<str>,
+    raw_start: f64,
+    duration: f64,
+) -> (f64, Option<f32>) {
+    if !app.snap_enabled {
+        return (std.f64.max(raw_start, 0.0), .None)
+    }
+    let targets = sf_engine.editor.collect_snap_targets(proj, excluded.view_of(), app.transport.time())
+    let pps = tl_safe_pps(app.timeline_px_per_sec)
+    let thresh = TL_SNAP_THRESHOLD_PX / pps
+    let res = sf_engine.editor.snap_move(raw_start, duration, targets.view_of(), thresh, .None)
+    match res.guide {
+        .Some(t) => (res.start, .Some(tl_screen_x_for_time(app, t))),
+        .None => (res.start, .None),
+    }
+}
+
+priv fn tl_snap_edge(
+    app: EditorApp,
+    proj: sf_core.Project,
+    excluded: Vec<str>,
+    raw_time: f64,
+    include_grid: bool,
+) -> (f64, Option<f32>) {
+    let safe_raw = std.f64.max(raw_time, 0.0)
+    if !app.snap_enabled {
+        return (safe_raw, .None)
+    }
+    let targets = sf_engine.editor.collect_snap_targets(proj, excluded.view_of(), app.transport.time())
+    let pps = tl_safe_pps(app.timeline_px_per_sec)
+    let thresh = TL_SNAP_THRESHOLD_PX / pps
+    let tick: Option<f64> = if include_grid { .Some(sf_engine.editor.tick_interval(pps)) } else { .None }
+    let res = sf_engine.editor.snap_edge(safe_raw, targets.view_of(), thresh, tick)
+    match res.target {
+        .Some(t) => (res.time, .Some(tl_screen_x_for_time(app, t.time))),
+        .None => (res.time, .None),
+    }
+}
+
+// -- Small drawing widgets ----------------------------------------------------------------------
+
+priv fn tl_toolbar_button(
+    gfx: GfxCanvas,
+    mut hits: HitList,
+    id: str,
+    label: str,
+    icon_id: i32,
+    x: f32,
+    y: f32,
+    size: f32,
+    enabled: bool,
+    z: i32,
+    mx: f32,
+    my: f32,
+) needs { GfxRaw } {
+    let hovered = enabled && is_hovered(mx, my, x, y, size, size)
+    let bg = if !enabled {
+        PAL_TRANSPARENT
+    } else if hovered {
+        PAL_RAISED
+    } else {
+        PAL_TRANSPARENT
+    }
+    let border = if hovered { PAL_LINE_STRONG } else { PAL_TRANSPARENT }
+    tl_fill_border(gfx, x, y, size, size, 7.0, bg, border)
+    let base = if !enabled { PAL_GHOST } else if hovered { PAL_INK } else { PAL_MUTED }
+    let fg = if enabled { base } else { with_opacity(base, 0.35) }
+    gfx_draw_icon(gfx, icon_id, x + (size - 15.0) * 0.5, y + (size - 15.0) * 0.5, 15.0, fg)
+    hits.add(HitZone {
+        id: id.clone(),
+        kind: "button",
+        label: label.clone(),
+        x,
+        y,
+        w: size,
+        h: size,
+        z,
+        cursor: if enabled { CURSOR_POINTER } else { CURSOR_DEFAULT },
+        selected: false,
+        clickable: enabled,
+    })
+}
+
+priv fn tl_snap_switch(
+    gfx: GfxCanvas,
+    mut hits: HitList,
+    x: f32,
+    y: f32,
+    on: bool,
+    mx: f32,
+    my: f32,
+) needs { GfxRaw } {
+    let hovered = is_hovered(mx, my, x, y, 24.0, 24.0)
+    let fill = if on { PAL_STEEL_SOFT } else if hovered { PAL_RAISED } else { PAL_TRANSPARENT }
+    tl_fill_border(gfx, x, y, 24.0, 24.0, 6.0, fill, PAL_TRANSPARENT)
+    gfx_draw_icon(gfx, ICON_CROSSHAIR, x + 5.5, y + 5.5, 13.0, if on { PAL_STEEL } else { PAL_FAINT })
+    hits.add(HitZone {
+        id: "tl/snap",
+        kind: "switch",
+        label: "Magnetic snapping",
+        x,
+        y,
+        w: 24.0,
+        h: 24.0,
+        z: 25,
+        cursor: CURSOR_POINTER,
+        selected: on,
+        clickable: true,
+    })
+}
 
 priv fn tl_mini_icon_btn(
     gfx: GfxCanvas,
     mut hits: HitList,
     id: str,
+    label: str,
     x: f32,
     y: f32,
     size: f32,
     icon_id: i32,
     z: i32,
+    clip_x: f32,
+    clip_y: f32,
+    clip_w: f32,
+    clip_h: f32,
     mx: f32,
     my: f32,
 ) needs { GfxRaw } {
     let hovered = is_hovered(mx, my, x, y, size, size)
     let bg = if hovered { PAL_RAISED } else { PAL_TRANSPARENT }
-    let fg = if hovered { PAL_INK } else { PAL_MUTED }
-    tl_fill_border(gfx, x, y, size, size, 4.0, bg, if hovered { PAL_LINE } else { PAL_TRANSPARENT })
+    let fg = if hovered { PAL_INK } else { PAL_GHOST }
+    tl_fill_border(gfx, x, y, size, size, 4.0, bg, PAL_TRANSPARENT)
     gfx_draw_icon(gfx, icon_id, x + (size - 11.0) * 0.5, y + (size - 11.0) * 0.5, 11.0, fg)
-    hits.add_btn(id, "button", "Add", x, y, size, size, z, CURSOR_POINTER, false)
-}
-
-priv fn tl_track_switch_btn(
-    gfx: GfxCanvas,
-    mut hits: HitList,
-    id: str,
-    label: str,
-    text_label: str,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    active: bool,
-    active_bg: u32,
-    active_fg: u32,
-    z: i32,
-    mx: f32,
-    my: f32,
-) needs { GfxRaw } {
-    let hovered = is_hovered(mx, my, x, y, w, h)
-    let bg = if active { active_bg } else if hovered { PAL_RAISED } else { PAL_TRANSPARENT }
-    let fg = if active { active_fg } else if hovered { PAL_MUTED } else { PAL_GHOST }
-    tl_fill_border(gfx, x, y, w, h, 3.0, bg, if active { with_alpha(active_fg, 0x33u8) } else { PAL_TRANSPARENT })
-    gfx_draw_text(gfx, text_label, x, tl_text_y(y, h, 9.5), w, FONT_MONO, 9.5, WEIGHT_SEMIBOLD, fg, ALIGN_CENTER)
-    hits.add(HitZone {
-        id: id.clone(),
-        kind: "switch",
-        label: label.clone(),
+    tl_add_zone(
+        mut hits,
+        id,
+        "button",
+        label,
         x,
         y,
-        w,
-        h,
+        size,
+        size,
+        clip_x,
+        clip_y,
+        clip_w,
+        clip_h,
         z,
-        cursor: CURSOR_POINTER,
-        selected: active,
-        clickable: true,
-    })
-}
-
-priv fn tl_lane_header_chrome(
-    gfx: GfxCanvas,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-) needs { GfxRaw } {
-    gfx_fill_rect(gfx, x, y, w, h, 0.0, PAL_SURFACE)
-    gfx_fill_rect(gfx, x + w - 1.0, y, 1.0, h, 0.0, PAL_LINE)
+        CURSOR_POINTER,
+        false,
+    )
 }
 
 // -- Ruler -------------------------------------------------------------------------------------
@@ -255,148 +1180,130 @@ priv fn tl_lane_header_chrome(
 priv fn tl_draw_ruler(
     gfx: GfxCanvas,
     mut hits: HitList,
+    app: EditorApp,
     x: f32,
     ruler_y: f32,
     w: f32,
     pps: f64,
     scroll_x: f64,
+    duration: f64,
     mx: f32,
     my: f32,
 ) needs { GfxRaw } {
-    let _ = mx
-    let _ = my
     let hdr_w = M_TRACK_HEADER_W
     let rx = x + hdr_w
     let lanes_w = std.f32.max(w - hdr_w, 0.0)
 
     gfx_fill_rect(gfx, x, ruler_y, hdr_w, M_RULER_H, 0.0, PAL_PANEL)
-    gfx_fill_rect(gfx, hdr_w - 1.0 + x, ruler_y, 1.0, M_RULER_H, 0.0, PAL_LINE)
+    gfx_fill_rect(gfx, x + hdr_w - 1.0, ruler_y, 1.0, M_RULER_H, 0.0, PAL_LINE)
     gfx_fill_rect(gfx, rx, ruler_y, lanes_w, M_RULER_H, 0.0, PAL_SURFACE)
     gfx_fill_rect(gfx, rx, ruler_y + M_RULER_H - 1.0, lanes_w, 1.0, 0.0, PAL_LINE)
-
-    gfx_draw_text(gfx, "TIMELINE", x + 12.0, tl_text_y(ruler_y, M_RULER_H, 9.0), hdr_w - 20.0, FONT_GEIST, 9.0, WEIGHT_SEMIBOLD, PAL_GHOST, ALIGN_LEFT)
+    gfx_fill_rect(gfx, x, ruler_y + M_RULER_H - 1.0, w, 1.0, 0.0, PAL_LINE)
 
     if lanes_w > 1.0 {
-        let major = sf_engine.editor.major_tick_interval(pps, 64.0)
+        let major = sf_engine.editor.major_tick_interval(pps, 78.0)
         let minor = major / 5.0
         let safe_minor = if minor > 1e-6 { minor } else { 1.0 }
         let t_start = std.f64.max((scroll_x / pps) - safe_minor, 0.0)
         let t_end = (scroll_x + lanes_w.to_f64()) / pps + safe_minor
-        let first_idx = ((t_start / safe_minor).floor()).to_i64()
-        let major_every: i64 = 5
+        let first_idx = (t_start / safe_minor).floor().to_i64()
+        let digits: u32 = if major < 1.0 { 1 } else { 0 }
         gfx_push_clip(gfx, rx, ruler_y, lanes_w, M_RULER_H)
-        let i: i64 = 0
-        let idx_box = first_idx - 1
-        let _ = i
-        loop (k: i64 = idx_box + 1) {
-            if k - (idx_box + 1) > 2400 {
+        loop (k: i64 = first_idx) {
+            if k - first_idx > 2400 {
                 break
             }
             let t = k.to_f64() * safe_minor
             if t > t_end {
                 break
             }
-            let sx = rx + (t * pps - scroll_x).to_f32()
-            let is_major = ((k % major_every) + major_every) % major_every == 0
-            if is_major {
-                gfx_fill_rect(gfx, sx, ruler_y + M_RULER_H - 11.0, 1.0, 10.0, 0.0, PAL_LINE_STRONG)
-                let digits: u32 = if major < 1.0 { 1 } else { 0 }
-                let lbl = sf_engine.editor.format_ruler_time(t, digits)
-                gfx_draw_text(gfx, lbl, sx + 4.0, ruler_y + 3.0, 80.0, FONT_MONO, 10.0, WEIGHT_REGULAR, PAL_FAINT, ALIGN_LEFT)
-            } else {
-                gfx_fill_rect(gfx, sx, ruler_y + M_RULER_H - 5.0, 1.0, 4.0, 0.0, PAL_LINE_STRONG)
+            if t >= 0.0 {
+                let sx = rx + (t * pps - scroll_x).to_f32()
+                let is_major = ((k % 5) + 5) % 5 == 0
+                if is_major {
+                    gfx_fill_rect(gfx, sx, ruler_y + M_RULER_H - 11.0, 1.0, 11.0, 0.0, PAL_LINE_STRONG)
+                    let lbl = sf_engine.editor.format_ruler_time(t, digits)
+                    gfx_draw_text(gfx, lbl, sx + 3.0, ruler_y + 3.0, 80.0, FONT_MONO, 8.5, WEIGHT_REGULAR, PAL_FAINT, ALIGN_LEFT)
+                } else {
+                    gfx_fill_rect(gfx, sx, ruler_y + M_RULER_H - 4.0, 1.0, 4.0, 0.0, PAL_LINE)
+                }
             }
             continue(k + 1)
+        }
+        // Playhead flag on the ruler (1px steel line + 7x5 radius-1 cap).
+        let play_x = tl_screen_x_for_time(app, app.transport.time())
+        if play_x >= rx - 0.5 && play_x <= rx + lanes_w + 0.5 {
+            gfx_fill_rect(gfx, play_x, ruler_y, 1.0, M_RULER_H, 0.0, PAL_STEEL)
+            gfx_fill_rect(gfx, play_x, ruler_y, 7.0, 5.0, 1.0, PAL_STEEL)
         }
         gfx_pop_clip(gfx)
     }
 
-    hits.add(HitZone {
-        id: "tl/ruler",
-        kind: "ruler",
-        label: "Time ruler",
-        x: rx,
-        y: ruler_y,
-        w: lanes_w,
-        h: M_RULER_H,
-        z: 10,
-        cursor: CURSOR_EW_RESIZE,
-        selected: false,
-        clickable: true,
-    })
-}
-
-// -- Pills, fades, waveform, clips ---------------------------------------------------------------
-
-priv fn tl_draw_segment_pill(
-    gfx: GfxCanvas,
-    mut hits: HitList,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    label: str,
-    fill_col: u32,
-    accent_col: u32,
-    selected: bool,
-    hit_id: str,
-    clip_x: f32,
-    clip_y: f32,
-    clip_w: f32,
-    clip_h: f32,
-    z: i32,
-    mx: f32,
-    my: f32,
-) needs { GfxRaw } {
-    if clip_w <= 0.0 || clip_h <= 0.0 || x + w < clip_x || x > clip_x + clip_w || y + h < clip_y || y > clip_y + clip_h {
-        return
-    }
-    let bg = if selected { fill_col } else { fill_col }
-    let border = if selected { accent_col } else { with_alpha(accent_col, 0xA6u8) }
-    gfx_push_clip(gfx, clip_x, clip_y, clip_w, clip_h)
-    tl_fill_border(gfx, x, y, w, h, 4.0, bg, border)
-    gfx_fill_rect(gfx, x + 1.0, y + 3.0, 2.5, std.f32.max(h - 6.0, 1.0), 1.2, accent_col)
-    let text_max = std.f32.max(w - 13.0, 0.0)
-    if text_max > 4.0 {
-        gfx_draw_text(gfx, label, x + 9.0, tl_text_y(y, h, 10.5), text_max, FONT_GEIST, 10.5, WEIGHT_MEDIUM, PAL_INK, ALIGN_LEFT)
-    }
-    gfx_pop_clip(gfx)
-
-    tl_add_zone(mut hits, hit_id, "segment", label, x, y, w, h, clip_x, clip_y, clip_w, clip_h, z, CURSOR_MOVE, selected)
+    tl_add_zone(
+        mut hits,
+        "tl/ruler",
+        "ruler",
+        "Timeline ruler",
+        rx,
+        ruler_y,
+        lanes_w,
+        M_RULER_H,
+        rx,
+        ruler_y,
+        lanes_w,
+        M_RULER_H,
+        10,
+        CURSOR_EW_RESIZE,
+        false,
+    )
+    let _ = duration
     let _ = mx
     let _ = my
 }
 
+// -- Pills, fades, waveform, clips ---------------------------------------------------------------
+
 priv fn tl_draw_fade_overlay(gfx: GfxCanvas, px: f32, py: f32, pw: f32, ph: f32, fi_px: f32, fo_px: f32) needs { GfxRaw } {
-    let shade: u32 = 0x00000052u32
-    let line_col = with_alpha(PAL_INK, 0xB8u8)
+    let shade: u32 = 0x00000061u32
+    let line_col = with_alpha(0xFFFFFFFFu32, 0xD9u8)
+    let steps: i32 = 16
     if fi_px > 0.5 {
         let f = tl_clamp_f32(fi_px, 0.0, pw)
-        let steps: i32 = 12
-        for i in 0..12 {
-            let t = (i.to_f32() + 0.5) / steps.to_f32()
-            let bar_h = ph * (1.0 - t)
-            let sx = px + f * i.to_f32() / steps.to_f32()
-            let sw = f / steps.to_f32() + 0.4
+        for i in 0..steps {
+            let t0 = i.to_f32() / steps.to_f32()
+            let t1 = (i + 1).to_f32() / steps.to_f32()
+            let mid = (t0 + t1) * 0.5
+            let bar_h = ph * (1.0 - tl_smoothstep(mid))
+            let sx = px + f * t0
+            let sw = f / steps.to_f32() + 0.6
             if bar_h > 0.2 {
                 gfx_fill_rect(gfx, sx, py, sw, bar_h, 0.0, shade)
             }
+            let x0 = px + f * t0
+            let y0 = py + ph * (1.0 - tl_smoothstep(t0))
+            let x1 = px + f * t1
+            let y1 = py + ph * (1.0 - tl_smoothstep(t1))
+            gfx_line(gfx, x0, y0, x1, y1, 1.5, line_col)
         }
-        gfx_line(gfx, px + 1.0, py + ph - 2.0, px + f, py + 1.5, 1.2, line_col)
     }
     if fo_px > 0.5 {
         let f = tl_clamp_f32(fo_px, 0.0, pw)
-        let steps: i32 = 12
-        for i in 0..12 {
-            let t = (i.to_f32() + 0.5) / steps.to_f32()
-            let bar_h = ph * t
-            let sx = px + pw - f + f * i.to_f32() / steps.to_f32()
-            let sw = f / steps.to_f32() + 0.4
+        for i in 0..steps {
+            let t0 = i.to_f32() / steps.to_f32()
+            let t1 = (i + 1).to_f32() / steps.to_f32()
+            let mid = (t0 + t1) * 0.5
+            let bar_h = ph * tl_smoothstep(mid)
+            let sx = px + pw - f + f * t0
+            let sw = f / steps.to_f32() + 0.6
             if bar_h > 0.2 {
                 gfx_fill_rect(gfx, sx, py, sw, bar_h, 0.0, shade)
             }
+            let x0 = px + pw - f + f * t0
+            let y0 = py + ph * tl_smoothstep(t0)
+            let x1 = px + pw - f + f * t1
+            let y1 = py + ph * tl_smoothstep(t1)
+            gfx_line(gfx, x0, y0, x1, y1, 1.5, line_col)
         }
-        gfx_line(gfx, px + pw - f, py + 1.5, px + pw - 1.0, py + ph - 2.0, 1.2, line_col)
     }
 }
 
@@ -422,7 +1329,6 @@ priv fn tl_draw_waveform(
     let capped_n: u64 = if n > 512 { 512 } else { n }
     let plen = peaks.len()
     let cy = y + h * 0.5
-
     if plen > 0 {
         let u0 = if src_dur > 0.0 { tl_clamp_f64(src_from / src_dur, 0.0, 1.0) } else { 0.0 }
         let u1 = if src_dur > 0.0 { tl_clamp_f64(src_to / src_dur, u0, 1.0) } else { 1.0 }
@@ -448,138 +1354,207 @@ priv fn tl_draw_waveform(
             let bx = x + i.to_f32() * (w / capped_n.to_f32())
             gfx_fill_rect(gfx, bx, cy - bh * 0.5, bar_w, bh, 0.6, color)
         }
-    } else {
-        for i in 0..capped_n {
-            let fi = i.to_f32()
-            let w1 = (fi * 0.43).sin() * 0.5 + 0.5
-            let w2 = (fi * 0.17 + 1.7).sin() * 0.5 + 0.5
-            let amp = 0.16 + 0.58 * w1 * w2
-            let bh = std.f32.max(amp * h, 1.2)
-            let bx = x + i.to_f32() * (w / capped_n.to_f32())
-            gfx_fill_rect(gfx, bx, cy - bh * 0.5, bar_w, bh, 0.6, color)
+    }
+}
+
+priv fn tl_clip_waveform(
+    proj: sf_core.Project,
+    media: [MediaBinItem],
+    clip: sf_core.Clip,
+) -> Option<(Vec<f32>, f64, f64, f64)> {
+    if clip.kind == sf_core.ClipKind.Image {
+        return .None
+    }
+    let has_audio = clip.kind == sf_core.ClipKind.Audio
+    let asset_dur: f64 = 0.0
+    let peaks: Vec<f32> = []
+    if clip.media_id is .Some(mid) {
+        if proj.assets is .Some(assets) {
+            for asset in assets {
+                if asset.id == mid {
+                    if asset.metadata.has_audio {
+                        has_audio = true
+                    }
+                    if asset.metadata.duration.is_finite() && asset.metadata.duration > 0.0 {
+                        asset_dur = asset.metadata.duration
+                    }
+                }
+            }
+        }
+        for item in media {
+            if item.id == mid {
+                if item.duration > 0.0 && asset_dur <= 0.0 {
+                    asset_dur = item.duration
+                }
+                if !item.waveform.is_empty() {
+                    for pk in item.waveform {
+                        peaks.push(pk)
+                    }
+                }
+            }
         }
     }
+    if !has_audio {
+        return .None
+    }
+    if peaks.is_empty() {
+        let syn = sf_engine.editor.synthetic_peaks(clip.id, 160.0)
+        for v in syn {
+            peaks.push(v.to_f32())
+        }
+    }
+    let src_dur = if asset_dur > 0.0 {
+        asset_dur
+    } else {
+        std.f64.max(clip.source_in + clip.duration, 1.0)
+    }
+    .Some((peaks, clip.source_in, clip.source_in + clip.duration, src_dur))
+}
+
+priv fn tl_fade_pin(
+    gfx: GfxCanvas,
+    mut hits: HitList,
+    clip_id: str,
+    is_in: bool,
+    cx: f32,
+    py: f32,
+    accent: u32,
+    strong: bool,
+    clip_x: f32,
+    clip_y: f32,
+    clip_w: f32,
+    clip_h: f32,
+) needs { GfxRaw } {
+    let ring = if strong { 0xE6u8 } else { 0x73u8 }
+    gfx_fill_circle(gfx, cx, py + TL_FADE_PIN_TOP + TL_FADE_PIN_SIZE * 0.5, 6.0, with_alpha(0xFFFFFFFFu32, ring))
+    gfx_fill_circle(gfx, cx, py + TL_FADE_PIN_TOP + TL_FADE_PIN_SIZE * 0.5, 4.5, if strong { accent } else { with_alpha(accent, 0x4Du8) })
+    gfx_fill_circle(gfx, cx, py + TL_FADE_PIN_TOP + TL_FADE_PIN_SIZE * 0.5, 2.0, with_alpha(0xFFFFFFFFu32, 0xE6u8))
+    let id = if is_in { "tl/clip/fadein/${clip_id}" } else { "tl/clip/fadeout/${clip_id}" }
+    let label = if is_in { "Fade-in handle" } else { "Fade-out handle" }
+    tl_add_zone(
+        mut hits,
+        id,
+        "fade-handle",
+        label,
+        cx - 6.0,
+        py + TL_FADE_PIN_TOP,
+        12.0,
+        12.0,
+        clip_x,
+        clip_y,
+        clip_w,
+        clip_h,
+        40,
+        CURSOR_EW_RESIZE,
+        strong,
+    )
 }
 
 priv fn tl_draw_clip(
     gfx: GfxCanvas,
     mut hits: HitList,
-    media_bin: [MediaBinItem],
+    proj: sf_core.Project,
+    media: [MediaBinItem],
     clip: sf_core.Clip,
-    is_audio: bool,
-    is_sfx: bool,
-    track_idx: u64,
+    track: sf_core.Track,
     lane_y: f32,
     lane_h: f32,
     rx: f32,
     lanes_w: f32,
+    lanes_y: f32,
+    lanes_h: f32,
     pps: f64,
     scroll_x: f64,
     selected: bool,
+    lane_col: u32,
+    accent_col: u32,
     mx: f32,
     my: f32,
 ) needs { GfxRaw } {
     let px = rx + (clip.start * pps - scroll_x).to_f32()
-    let pw = std.f32.max((clip.duration * pps).to_f32(), 3.0)
+    let raw_w = (clip.duration * pps).to_f32()
+    let pw = std.f32.max(raw_w, 3.0)
     let py = lane_y + 3.0
-    let ph = std.f32.max(lane_h - 6.0, 10.0)
+    let ph = std.f32.max(lane_h - 6.0, 8.0)
     if px + pw < rx || px > rx + lanes_w {
         return
     }
 
-    let fill_col = if is_audio {
-        if is_sfx { PAL_LANE_SFX } else { audio_lane_color(track_idx) }
-    } else if clip.kind == sf_core.ClipKind.Webcam {
-        PAL_LANE_WEBCAM
-    } else {
-        video_lane_color(track_idx)
-    }
-    let accent_col = if is_audio {
-        if is_sfx { PAL_ACCENT_SFX } else { audio_accent_color(track_idx) }
-    } else if clip.kind == sf_core.ClipKind.Webcam {
-        PAL_ACCENT_WEBCAM
-    } else {
-        video_accent_color(track_idx)
-    }
-
-    let border_col = if selected { PAL_STEEL_BRIGHT } else { with_alpha(accent_col, 0x8Cu8) }
-    gfx_push_clip(gfx, rx, lane_y, lanes_w, lane_h)
+    let border_col = if selected { accent_col } else { with_alpha(accent_col, 0xB3u8) }
+    gfx_push_clip(gfx, rx, lanes_y, lanes_w, lanes_h)
     if selected {
-        gfx_shadow(gfx, px, py, pw, ph, 4.0, 10.0, with_alpha(accent_col, 0x40u8))
+        gfx_shadow(gfx, px, py, pw, ph, 5.0, 14.0, with_alpha(accent_col, 0x73u8))
     }
-    tl_fill_border(gfx, px, py, pw, ph, 4.0, fill_col, border_col)
+    tl_fill_border(gfx, px, py, pw, ph, 5.0, lane_col, border_col)
     gfx_fill_rect(gfx, px, py, 3.0, ph, 1.5, accent_col)
-    if selected {
-        gfx_stroke_rect(gfx, px, py, pw, ph, 4.0, 1.5, PAL_STEEL_BRIGHT)
+
+    // Embedded audio waveform in the bottom ~42% strip.
+    if clip.kind != sf_core.ClipKind.Image {
+        if tl_clip_waveform(proj, media, clip) is .Some(data) {
+            let peaks = data.0
+            let src_from = data.1
+            let src_to = data.2
+            let src_dur = data.3
+            let muted = clip.muted || track.muted
+            let wave_col = with_alpha(accent_col, if muted { 0x38u8 } else { 0x8Cu8 })
+            let strip_h = std.f32.max(ph * 0.42, 4.0)
+            let strip_top = py + std.f32.max(ph - strip_h, 0.0)
+            let wave_w = std.f32.max(pw - 8.0, 0.0)
+            gfx_push_clip(gfx, px, py, pw, ph)
+            tl_draw_waveform(gfx, px + 4.0, strip_top, wave_w, strip_h, peaks.view_of(), src_from, src_to, src_dur, wave_col)
+            gfx_pop_clip(gfx)
+        }
     }
 
-    if is_audio {
-        let peaks_buf: Vec<f32> = []
-        let mut_src_from: f64 = clip.source_in
-        let mut_src_to: f64 = clip.source_in + clip.duration
-        let mut_src_dur: f64 = 0.0
-        if clip.media_id is .Some(mid) {
-            for item in media_bin {
-                if item.id == mid {
-                    for pk in item.waveform {
-                        peaks_buf.push(pk)
-                    }
-                    mut_src_dur = item.duration
-                }
-            }
-        }
-        let wave_top = py + 15.0
-        let wave_h = std.f32.max(py + ph - 4.0 - wave_top, 4.0)
-        let wave_col = with_alpha(accent_col, if clip.muted { 0x48u8 } else { 0xB4u8 })
-        tl_draw_waveform(gfx, px + 5.0, wave_top, std.f32.max(pw - 10.0, 0.0), wave_h, peaks_buf.view_of(), mut_src_from, mut_src_to, mut_src_dur, wave_col)
+    // Title row: icon badge + name + duration.
+    let badge_x = px + 8.0
+    let badge_y = py + (ph - 14.0) * 0.5
+    let glyph = tl_clip_icon(clip.kind)
+    gfx_fill_rect(gfx, badge_x, badge_y, 14.0, 14.0, 3.0, with_alpha(accent_col, 0x38u8))
+    gfx_draw_icon(gfx, glyph, badge_x + 2.5, badge_y + 2.5, 9.0, accent_col)
+    let dur_label = sf_engine.editor_util.format_duration(clip.duration)
+    let text_x = px + 26.0
+    let dur_w = gfx_measure_text(gfx, dur_label, FONT_MONO, 8.5, WEIGHT_REGULAR)
+    let name_right = px + pw - 8.0 - dur_w - 4.0
+    let name_w = std.f32.max(name_right - text_x, 0.0)
+    let title_y = tl_text_y(py, ph, 9.5)
+    gfx_push_clip(gfx, px, py, pw, ph)
+    if name_w > 6.0 {
+        gfx_draw_text(gfx, clip.name, text_x, title_y, name_w, FONT_GEIST, 9.5, WEIGHT_MEDIUM, PAL_INK, ALIGN_LEFT)
     }
+    if dur_w > 0.0 && px + pw - 8.0 - dur_w > text_x + 4.0 {
+        gfx_draw_text(gfx, dur_label, px + pw - 8.0 - dur_w, title_y, dur_w, FONT_MONO, 8.5, WEIGHT_REGULAR, PAL_MUTED, ALIGN_LEFT)
+    }
+    gfx_pop_clip(gfx)
 
     let (fi_s, fo_s) = tl_clip_fades(clip)
     let fi_px = (fi_s * pps).to_f32()
     let fo_px = (fo_s * pps).to_f32()
     if fi_px > 0.5 || fo_px > 0.5 {
+        gfx_push_clip(gfx, px, py, pw, ph)
         tl_draw_fade_overlay(gfx, px, py, pw, ph, fi_px, fo_px)
-    }
-
-    // Clip title + duration label (kept clear of top-left fade pin)
-    let text_left = px + 14.0
-    let text_w = std.f32.max(pw - 20.0, 0.0)
-    if text_w > 6.0 {
-        gfx_draw_text(gfx, clip.name, text_left, py + 4.0, text_w, FONT_GEIST, 10.0, WEIGHT_MEDIUM, PAL_INK, ALIGN_LEFT)
-        let dur_label = sf_engine.editor_util.format_duration(clip.duration)
-        if is_audio {
-            let nw = std.f32.min(gfx_measure_text(gfx, clip.name, FONT_GEIST, 10.0, WEIGHT_MEDIUM), text_w)
-            let dx = text_left + nw + 8.0
-            let rem_w = px + pw - 8.0 - dx
-            if rem_w > 24.0 {
-                gfx_draw_text(gfx, dur_label, dx, py + 4.5, rem_w, FONT_MONO, 8.5, WEIGHT_REGULAR, PAL_MUTED, ALIGN_LEFT)
-            }
-        } else {
-            gfx_draw_text(gfx, dur_label, text_left, py + 15.5, text_w, FONT_MONO, 8.5, WEIGHT_REGULAR, PAL_MUTED, ALIGN_LEFT)
-        }
+        gfx_pop_clip(gfx)
     }
     gfx_pop_clip(gfx)
 
-    // Body hit zone (lowest z among clip sub-zones)
     tl_add_zone(
         mut hits,
         "tl/clip/body/${clip.id}",
         "clip",
-        clip.name,
+        "${clip.name} clip, ${dur_label}",
         px,
         py,
         pw,
         ph,
         rx,
-        lane_y,
+        lanes_y,
         lanes_w,
-        lane_h,
+        lanes_h,
         20,
         CURSOR_MOVE,
         selected,
     )
 
-    // Trim edge hit zones (7px wide)
     if pw >= 20.0 {
         tl_add_zone(
             mut hits,
@@ -591,9 +1566,9 @@ priv fn tl_draw_clip(
             7.0,
             ph,
             rx,
-            lane_y,
+            lanes_y,
             lanes_w,
-            lane_h,
+            lanes_h,
             30,
             CURSOR_EW_RESIZE,
             false,
@@ -608,9 +1583,9 @@ priv fn tl_draw_clip(
             7.0,
             ph,
             rx,
-            lane_y,
+            lanes_y,
             lanes_w,
-            lane_h,
+            lanes_h,
             30,
             CURSOR_EW_RESIZE,
             false,
@@ -621,98 +1596,254 @@ priv fn tl_draw_clip(
         if is_hovered(mx, my, px + pw - 7.0, py, 7.0, ph) {
             gfx_fill_rect(gfx, px + pw - 3.0, py + 2.0, 2.0, ph - 4.0, 1.0, PAL_STEEL_BRIGHT)
         }
-
-        // Top corner fade pins
-        let half_pin: f32 = 6.0
-        let in_off = tl_clamp_f32(fi_px, half_pin, std.f32.max(pw - half_pin, half_pin))
-        let out_off = tl_clamp_f32(pw - fo_px, half_pin, std.f32.max(pw - half_pin, half_pin))
-        let pin_r = 4.6
-        let pin_cy = py + 7.0
+    }
+    if pw >= 24.0 {
+        let half_pin: f32 = TL_FADE_PIN_SIZE * 0.5
+        let max_off = std.f32.max(pw - half_pin, half_pin)
+        let in_off = tl_clamp_f32(fi_px, half_pin, max_off)
+        let out_off = tl_clamp_f32(pw - fo_px, half_pin, max_off)
         let strong_in = selected || fi_s > 0.001
         let strong_out = selected || fo_s > 0.001
-        gfx_fill_circle(gfx, px + in_off, pin_cy, pin_r, if strong_in { accent_col } else { with_alpha(accent_col, 0x66u8) })
-        gfx_fill_circle(gfx, px + in_off, pin_cy, 1.5, PAL_INK)
-        gfx_fill_circle(gfx, px + out_off, pin_cy, pin_r, if strong_out { accent_col } else { with_alpha(accent_col, 0x66u8) })
-        gfx_fill_circle(gfx, px + out_off, pin_cy, 1.5, PAL_INK)
-
-        tl_add_zone(
-            mut hits,
-            "tl/clip/fadein/${clip.id}",
-            "fade-handle",
-            "Fade-in handle",
-            px + in_off - 6.0,
-            py,
-            12.0,
-            15.0,
-            rx,
-            lane_y,
-            lanes_w,
-            lane_h,
-            40,
-            CURSOR_EW_RESIZE,
-            strong_in,
-        )
-        tl_add_zone(
-            mut hits,
-            "tl/clip/fadeout/${clip.id}",
-            "fade-handle",
-            "Fade-out handle",
-            px + out_off - 6.0,
-            py,
-            12.0,
-            15.0,
-            rx,
-            lane_y,
-            lanes_w,
-            lane_h,
-            40,
-            CURSOR_EW_RESIZE,
-            strong_out,
-        )
+        tl_fade_pin(gfx, mut hits, clip.id.clone(), true, px + in_off, py, accent_col, strong_in, rx, lanes_y, lanes_w, lanes_h)
+        tl_fade_pin(gfx, mut hits, clip.id.clone(), false, px + out_off, py, accent_col, strong_out, rx, lanes_y, lanes_w, lanes_h)
     }
+}
+
+priv fn tl_segment_body_id(tag: str, id: str) -> str {
+    if tag == "z" { "tl/zoom/${id}" }
+    else if tag == "b" { "tl/blur/${id}" }
+    else if tag == "c" { "tl/cam/${id}" }
+    else if tag == "t" { "tl/caption/${id}" }
+    else { "tl/key/${id}" }
+}
+
+priv fn tl_segment_base_id(tag: str) -> str {
+    if tag == "z" { "tl/zoom" }
+    else if tag == "b" { "tl/blur" }
+    else if tag == "c" { "tl/cam" }
+    else if tag == "t" { "tl/caption" }
+    else { "tl/key" }
+}
+
+priv fn tl_draw_segment(
+    gfx: GfxCanvas,
+    mut hits: HitList,
+    app: EditorApp,
+    tag: str,
+    id: str,
+    start: f64,
+    end: f64,
+    title: str,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    rx: f32,
+    lanes_y: f32,
+    lanes_w: f32,
+    lanes_h: f32,
+    pps: f64,
+    scroll_x: f64,
+    mx: f32,
+    my: f32,
+    z: i32,
+) needs { GfxRaw } {
+    if x + w < rx || x > rx + lanes_w || y + h < lanes_y || y > lanes_y + lanes_h {
+        return
+    }
+    let _ = start
+    let _ = end
+    let (bed, tone) = tl_seg_colors(tag)
+    let selected = tl_segment_is_selected(app, tag, id)
+    let fill = if selected { tl_mix_color(bed, tone, 0.15) } else { bed }
+    let border = if selected { tone } else { with_alpha(tone, 0xA6u8) }
+    gfx_push_clip(gfx, rx, lanes_y, lanes_w, lanes_h)
+    if selected {
+        gfx_shadow(gfx, x, y, w, h, 4.0, 14.0, with_alpha(tone, 0x73u8))
+    }
+    tl_fill_border(gfx, x, y, w, h, 4.0, fill, border)
+    gfx_fill_rect(gfx, x, y, 3.0, h, 1.0, tone)
+    let dot_y = y + (h - 5.0) * 0.5
+    gfx_fill_circle(gfx, x + 9.5, dot_y + 2.5, 2.5, tone)
+    let text_x = x + 16.0
+    let text_w = std.f32.max(w - 22.0, 0.0)
+    if text_w > 4.0 {
+        gfx_draw_text(gfx, title, text_x, tl_text_y(y, h, 9.0), text_w, FONT_GEIST, 9.0, WEIGHT_MEDIUM, PAL_INK, ALIGN_LEFT)
+    }
+    // Trim handles (5px) over both edges.
+    let handle_w = std.f32.min(5.0, std.f32.max(w * 0.5, 1.0))
+    let left_hovered = is_hovered(mx, my, x, y, handle_w, h)
+    let right_hovered = is_hovered(mx, my, x + w - handle_w, y, handle_w, h)
+    if left_hovered {
+        gfx_fill_rect(gfx, x, y, handle_w, h, 2.0, with_alpha(PAL_STEEL, 0x99u8))
+    }
+    if right_hovered {
+        gfx_fill_rect(gfx, x + w - handle_w, y, handle_w, h, 2.0, with_alpha(PAL_STEEL, 0x99u8))
+    }
+    gfx_pop_clip(gfx)
+
+    let base = tl_segment_base_id(tag)
+    let body_id = tl_segment_body_id(tag, id)
+    tl_add_zone(
+        mut hits,
+        body_id,
+        "segment",
+        title,
+        x,
+        y,
+        w,
+        h,
+        rx,
+        lanes_y,
+        lanes_w,
+        lanes_h,
+        z,
+        CURSOR_MOVE,
+        selected,
+    )
+    tl_add_zone(
+        mut hits,
+        "${base}/triml/${id}",
+        "trim-handle",
+        "Trim start",
+        x,
+        y,
+        handle_w,
+        h,
+        rx,
+        lanes_y,
+        lanes_w,
+        lanes_h,
+        z + 8,
+        CURSOR_EW_RESIZE,
+        false,
+    )
+    tl_add_zone(
+        mut hits,
+        "${base}/trimr/${id}",
+        "trim-handle",
+        "Trim end",
+        x + w - handle_w,
+        y,
+        handle_w,
+        h,
+        rx,
+        lanes_y,
+        lanes_w,
+        lanes_h,
+        z + 8,
+        CURSOR_EW_RESIZE,
+        false,
+    )
+    let _ = pps
+    let _ = scroll_x
 }
 
 // -- Track headers & section strips --------------------------------------------------------------
 
-priv fn tl_draw_track_header_full(
+priv fn tl_track_switch_btn(
     gfx: GfxCanvas,
     mut hits: HitList,
+    id: str,
+    label: str,
     x: f32,
-    track: sf_core.Track,
     y: f32,
-    h: f32,
-    icon_id: i32,
-    tone: u32,
+    checked: bool,
+    fill_bg: u32,
+    content_is_text: bool,
+    text_label: str,
+    content_icon: i32,
+    content_fg: u32,
+    clip_x: f32,
+    clip_y: f32,
+    clip_w: f32,
+    clip_h: f32,
+    z: i32,
     mx: f32,
     my: f32,
 ) needs { GfxRaw } {
-    gfx_fill_rect(gfx, x, y, M_TRACK_HEADER_W, h, 0.0, PAL_SURFACE)
-    gfx_fill_rect(gfx, x + M_TRACK_HEADER_W - 1.0, y, 1.0, h, 0.0, PAL_LINE)
-    gfx_fill_rect(gfx, x, y + h - 1.0, M_TRACK_HEADER_W, 1.0, 0.0, PAL_LINE)
+    let hovered = is_hovered(mx, my, x, y, 17.0, 15.0)
+    let bg = if checked && (fill_bg & 0xffu32) != 0u32 {
+        fill_bg
+    } else if hovered {
+        PAL_RAISED
+    } else {
+        PAL_TRANSPARENT
+    }
+    tl_fill_border(gfx, x, y, 17.0, 15.0, 3.0, bg, PAL_TRANSPARENT)
+    if content_is_text {
+        gfx_draw_text(gfx, text_label, x, tl_text_y(y, 15.0, 8.5), 17.0, FONT_MONO, 8.5, WEIGHT_SEMIBOLD, content_fg, ALIGN_CENTER)
+    } else {
+        gfx_draw_icon(gfx, content_icon, x + 3.5, y + 2.5, 10.0, content_fg)
+    }
+    tl_add_zone(
+        mut hits,
+        id,
+        "switch",
+        label,
+        x,
+        y,
+        17.0,
+        15.0,
+        clip_x,
+        clip_y,
+        clip_w,
+        clip_h,
+        z,
+        CURSOR_POINTER,
+        checked,
+    )
+}
 
-    gfx_fill_rect(gfx, x + 9.0, y + (h - 16.0) * 0.5, 3.0, 16.0, 1.5, tone)
+priv fn tl_draw_track_header(
+    gfx: GfxCanvas,
+    mut hits: HitList,
+    x: f32,
+    track_id: str,
+    name: str,
+    icon_id: i32,
+    tone: u32,
+    muted: bool,
+    locked: bool,
+    y: f32,
+    h: f32,
+    clip_x: f32,
+    clip_y: f32,
+    clip_w: f32,
+    clip_h: f32,
+    mx: f32,
+    my: f32,
+) needs { GfxRaw } {
+    let hdr_w = M_TRACK_HEADER_W
+    gfx_fill_rect(gfx, x, y, hdr_w, h, 0.0, PAL_SURFACE)
+    gfx_fill_rect(gfx, x + hdr_w - 1.0, y, 1.0, h, 0.0, PAL_LINE)
+
+    gfx_fill_rect(gfx, x + 8.0, y + (h - 16.0) * 0.5, 4.0, 16.0, 2.0, tone)
     gfx_draw_icon(gfx, icon_id, x + 18.0, y + (h - 12.0) * 0.5, 12.0, tone)
-    let name_col = if track.locked { PAL_GHOST } else { PAL_MUTED }
-    gfx_draw_text(gfx, track.name, x + 35.0, tl_text_y(y, h, 10.5), 82.0, FONT_GEIST, 10.5, WEIGHT_MEDIUM, name_col, ALIGN_LEFT)
+    let name_col = if locked { PAL_GHOST } else { PAL_MUTED }
+    let name_w = std.f32.max(hdr_w - 8.0 - 17.0 - 6.0 - 17.0 - 6.0 - 36.0, 0.0)
+    gfx_draw_text(gfx, name, x + 36.0, tl_text_y(y, h, 10.5), name_w, FONT_GEIST, 10.5, WEIGHT_MEDIUM, name_col, ALIGN_LEFT)
 
-    let bw: f32 = 19.0
-    let bh: f32 = 19.0
-    let by = y + (h - bh) * 0.5
-    let lock_x = x + M_TRACK_HEADER_W - 24.0
-    let mute_x = lock_x - 23.0
+    let lock_x = x + hdr_w - 8.0 - 17.0
+    let mute_x = lock_x - 6.0 - 17.0
+    let by = y + (h - 15.0) * 0.5
     tl_track_switch_btn(
         gfx,
         mut hits,
-        "tl/track/mute/${track.id}",
-        "Mute ${track.name}",
-        "M",
+        "tl/track/mute/${track_id}",
+        "Mute ${name}",
         mute_x,
         by,
-        bw,
-        bh,
-        track.muted,
+        muted,
         PAL_WARNING_SOFT,
-        PAL_WARNING,
+        true,
+        "M",
+        -1,
+        if muted { PAL_WARNING } else { PAL_GHOST },
+        clip_x,
+        clip_y,
+        clip_w,
+        clip_h,
         25,
         mx,
         my,
@@ -720,16 +1851,20 @@ priv fn tl_draw_track_header_full(
     tl_track_switch_btn(
         gfx,
         mut hits,
-        "tl/track/lock/${track.id}",
-        "Lock ${track.name}",
-        "L",
+        "tl/track/lock/${track_id}",
+        "Lock ${name}",
         lock_x,
         by,
-        bw,
-        bh,
-        track.locked,
-        PAL_STEEL_SOFT,
-        PAL_STEEL_BRIGHT,
+        locked,
+        PAL_TRANSPARENT,
+        false,
+        "",
+        ICON_LOCK,
+        if locked { PAL_STEEL } else { PAL_GHOST },
+        clip_x,
+        clip_y,
+        clip_w,
+        clip_h,
         25,
         mx,
         my,
@@ -738,52 +1873,103 @@ priv fn tl_draw_track_header_full(
 
 priv fn tl_draw_section_strip(
     gfx: GfxCanvas,
+    mut hits: HitList,
     x: f32,
-    y: f32,
+    lane_y: f32,
     w: f32,
+    h: f32,
     title: str,
     tone: u32,
-) needs { GfxRaw } {
-    let hdr_w = M_TRACK_HEADER_W
-    let lanes_w = std.f32.max(w - hdr_w, 0.0)
-    gfx_fill_rect(gfx, x, y, hdr_w, TL_SECTION_STRIP_H, 0.0, PAL_SURFACE)
-    gfx_fill_rect(gfx, x + hdr_w - 1.0, y, 1.0, TL_SECTION_STRIP_H, 0.0, PAL_LINE)
-    gfx_fill_rect(gfx, x + hdr_w, y, lanes_w, TL_SECTION_STRIP_H, 0.0, PAL_SURFACE)
-    gfx_fill_rect(gfx, x + 10.0, y + 4.0, 3.0, 8.0, 1.5, tone)
-    gfx_draw_text(gfx, title, x + 19.0, tl_text_y(y, TL_SECTION_STRIP_H, 9.0), hdr_w - 26.0, FONT_GEIST, 9.0, WEIGHT_SEMIBOLD, PAL_FAINT, ALIGN_LEFT)
-    gfx_fill_rect(gfx, x + hdr_w, y + TL_SECTION_STRIP_H - 1.0, lanes_w, 1.0, 0.0, PAL_LINE)
-}
-
-// -- Add menu popover ----------------------------------------------------------------------------
-
-priv fn tl_draw_add_popover(
-    gfx: GfxCanvas,
-    mut hits: HitList,
-    anchor_x: f32,
-    toolbar_y: f32,
+    add_id: str,
+    add_label: str,
+    clip_x: f32,
+    clip_y: f32,
+    clip_w: f32,
+    clip_h: f32,
     mx: f32,
     my: f32,
 ) needs { GfxRaw } {
+    let hdr_w = M_TRACK_HEADER_W
+    let lanes_w = std.f32.max(w - hdr_w, 0.0)
+    gfx_fill_rect(gfx, x, lane_y, hdr_w, h, 0.0, PAL_SURFACE)
+    gfx_fill_rect(gfx, x + hdr_w - 1.0, lane_y, 1.0, h, 0.0, PAL_LINE)
+    gfx_fill_rect(gfx, x + hdr_w, lane_y, lanes_w, h, 0.0, PAL_SURFACE)
+    gfx_fill_rect(gfx, x + 8.0, lane_y + (h - 12.0) * 0.5, 4.0, 12.0, 2.0, tone)
+    gfx_draw_text(gfx, title, x + 18.0, tl_text_y(lane_y, h, 9.5), hdr_w - 60.0, FONT_GEIST, 9.5, WEIGHT_SEMIBOLD, PAL_FAINT, ALIGN_LEFT)
+    let btn_sz: f32 = 18.0
+    let bx = x + hdr_w - 8.0 - btn_sz
+    let by = lane_y + (h - btn_sz) * 0.5
+    tl_mini_icon_btn(gfx, mut hits, add_id, add_label, bx, by, btn_sz, ICON_PLUS, 25, clip_x, clip_y, clip_w, clip_h, mx, my)
+}
+
+// -- Add menu popover ---------------------------------------------------------------------------
+
+priv fn tl_draw_popover(
+    gfx: GfxCanvas,
+    mut hits: HitList,
+    app: EditorApp,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    lanes_y: f32,
+    layout: TlLayout,
+    scroll_y: f32,
+    mx: f32,
+    my: f32,
+) needs { GfxRaw } {
+    if !app.add_menu_open {
+        return
+    }
+    let is_text = app.focused_input == "text"
     let pop_w = TL_ADD_MENU_W
     let pad: f32 = 6.0
     let gap: f32 = 2.0
-    let count = TL_ADD_ITEM_COUNT.to_f32()
-    let pop_h = pad * 2.0 + count * TL_ADD_ROW_H + (count - 1.0) * gap
-    let pop_y = toolbar_y - pop_h - 6.0
-    if pop_y < 4.0 {
-        pop_y = toolbar_y + M_TOOLBAR_H + 4.0
+    let count: i32 = 3
+    let pop_h = pad * 2.0 + count.to_f32() * TL_ADD_ROW_H + (count - 1).to_f32() * gap
+    let lane_top = if is_text {
+        lanes_y + layout.text_top - scroll_y
+    } else {
+        lanes_y + 0.0 - scroll_y
     }
-    let pop_x = anchor_x
+    let lane_h = if is_text { layout.text_height } else { layout.effects_height }
+    let anchor_y = tl_clamp_f32(lane_top + lane_h + 4.0, lanes_y + 4.0, lanes_y + tl_clamp_f32(h - 64.0, 40.0, 100000.0))
+    let pop_y = anchor_y
+    if pop_y + pop_h > y + h - 6.0 {
+        pop_y = std.f32.max(y + M_TOOLBAR_H + M_RULER_H + 4.0, lane_top - pop_h - 4.0)
+    }
+    let max_pop_x = std.f32.max(x + w - pop_w - 8.0, x + 8.0)
+    let pop_x = tl_clamp_f32(x + M_TRACK_HEADER_W - 8.0 - 18.0 - pop_w + 18.0, x + 8.0, max_pop_x)
 
     gfx_shadow(gfx, pop_x, pop_y, pop_w, pop_h, 10.0, 18.0, 0x000000C4u32)
     tl_fill_border(gfx, pop_x, pop_y, pop_w, pop_h, 10.0, PAL_PANEL_RAISED, PAL_LINE_STRONG)
 
-    let ids = ["tl/add/zoom", "tl/add/blur", "tl/add/cam", "tl/add/caption", "tl/add/key"]
-    let labels = ["Zoom Segment", "Blur Block", "Camera Fullscreen", "Caption", "Keystroke"]
-    let icons = [ICON_ZOOM_IN, ICON_EYE, ICON_MAXIMIZE_2, ICON_CAPTIONS, ICON_KEYBOARD]
-    let accents = [PAL_ACCENT_ZOOM, PAL_ACCENT_BLUR, PAL_ACCENT_WEBCAM, PAL_ACCENT_CAPTION, PAL_ACCENT_KEYS]
-
-    for i in 0..TL_ADD_ITEM_COUNT.to_u64() {
+    let ids = if is_text {
+        ["tl/add/caption", "tl/add/key", "tl/add/generate-captions"]
+    } else {
+        ["tl/add/zoom", "tl/add/blur", "tl/add/cam"]
+    }
+    let labels = if is_text {
+        ["Add caption", "Add keystroke", "Generate captions"]
+    } else {
+        ["Add Zoom", "Add Blur", "Add Camera Fullscreen"]
+    }
+    let hints = if is_text {
+        ["", "", "Whisper"]
+    } else {
+        ["1.25×", "", "4.0s"]
+    }
+    let icons = if is_text {
+        [ICON_CAPTIONS, ICON_KEYBOARD, ICON_SPARKLES]
+    } else {
+        [ICON_ZOOM_IN, ICON_EYE, ICON_MAXIMIZE_2]
+    }
+    let accents = if is_text {
+        [PAL_ACCENT_CAPTION, PAL_ACCENT_KEYS, PAL_ACCENT_CAPTION]
+    } else {
+        [PAL_ACCENT_ZOOM, PAL_ACCENT_BLUR, PAL_ACCENT_WEBCAM]
+    }
+    for i in 0..3 {
         let ix = pop_x + pad
         let iy = pop_y + pad + i.to_f32() * (TL_ADD_ROW_H + gap)
         let iw = pop_w - pad * 2.0
@@ -791,9 +1977,24 @@ priv fn tl_draw_add_popover(
         if hovered {
             gfx_fill_rect(gfx, ix, iy, iw, TL_ADD_ROW_H, 6.0, PAL_HOVER)
         }
-        gfx_draw_icon(gfx, icons[i], ix + 10.0, iy + 8.0, 14.0, accents[i])
-        gfx_draw_text(gfx, labels[i], ix + 32.0, tl_text_y(iy, TL_ADD_ROW_H, 12.0), iw - 40.0, FONT_GEIST, 12.0, WEIGHT_MEDIUM, if hovered { PAL_INK } else { PAL_MUTED }, ALIGN_LEFT)
-        hits.add_btn(ids[i], "menuitem", labels[i], ix, iy, iw, TL_ADD_ROW_H, 80, CURSOR_POINTER, false)
+        gfx_draw_icon(gfx, icons[i], ix + 10.0, iy + (TL_ADD_ROW_H - 14.0) * 0.5, 14.0, accents[i])
+        gfx_draw_text(gfx, labels[i], ix + 32.0, tl_text_y(iy, TL_ADD_ROW_H, 12.0), iw - 44.0, FONT_GEIST, 12.0, WEIGHT_MEDIUM, if hovered { PAL_INK } else { PAL_MUTED }, ALIGN_LEFT)
+        if !hints[i].is_empty() {
+            gfx_draw_text(gfx, hints[i], ix + iw - 60.0, tl_text_y(iy, TL_ADD_ROW_H, 10.0), 52.0, FONT_MONO, 10.0, WEIGHT_REGULAR, PAL_FAINT, ALIGN_RIGHT)
+        }
+        hits.add(HitZone {
+            id: ids[i].clone(),
+            kind: "menuitem",
+            label: labels[i].clone(),
+            x: ix,
+            y: iy,
+            w: iw,
+            h: TL_ADD_ROW_H,
+            z: 80,
+            cursor: CURSOR_POINTER,
+            selected: false,
+            clickable: true,
+        })
     }
 }
 
@@ -811,17 +2012,26 @@ pub fn draw_timeline(
     let mx = app.mouse_x
     let my = app.mouse_y
 
+    // Drop stale marquee state after the shell cleared the active drag on mouse-up.
+    if app.marquee_active {
+        let still_dragging = match app.drag {
+            .MoveClip { clip_id, .. } => clip_id == TL_MARQUEE_SENTINEL,
+            _ => false,
+        }
+        if !still_dragging {
+            app.marquee_active = false
+        }
+    }
+    if app.gesture_active && !app.store.in_transaction() {
+        app.gesture_active = false
+    }
+
+    tl_normalize_default_pps(mut app)
+
     if app.collapse_timeline {
         gfx_fill_rect(gfx, x, y, w, TL_COLLAPSED_H, 0.0, PAL_PANEL)
         gfx_fill_rect(gfx, x, y, w, 1.0, 0.0, PAL_LINE)
-        gfx_draw_icon(gfx, ICON_PANEL_BOTTOM, x + 12.0, y + 8.0, 14.0, PAL_FAINT)
-        gfx_draw_text(gfx, "Timeline", x + 34.0, tl_text_y(y, TL_COLLAPSED_H, 11.5), 160.0, FONT_GEIST, 11.5, WEIGHT_MEDIUM, PAL_MUTED, ALIGN_LEFT)
-
-        let btn_x = x + w - 32.0
-        let btn_y = y + 3.0
-        let hovered = is_hovered(mx, my, btn_x, btn_y, 24.0, 24.0)
-        tl_fill_border(gfx, btn_x, btn_y, 24.0, 24.0, 6.0, if hovered { PAL_RAISED } else { PAL_TRANSPARENT }, PAL_TRANSPARENT)
-        gfx_draw_icon(gfx, ICON_CHEVRON_UP, btn_x + 5.0, btn_y + 5.0, 14.0, if hovered { PAL_INK } else { PAL_MUTED })
+        gfx_draw_text(gfx, "TIMELINE", x, tl_text_y(y, TL_COLLAPSED_H, 10.0), w, FONT_GEIST, 10.0, WEIGHT_SEMIBOLD, PAL_FAINT, ALIGN_CENTER)
         hits.add(HitZone {
             id: "tl/toggle-collapse",
             kind: "button",
@@ -846,8 +2056,9 @@ pub fn draw_timeline(
     let pps = tl_safe_pps(app.timeline_px_per_sec)
     let scroll_x = std.f64.max(app.timeline_scroll_x, 0.0)
     let proj = app.store.project_cloned()
+    let duration = proj.duration()
 
-    // 1. Top resize splitter (8px hit strip at y - 3)
+    // 1. Top resize splitter (8px strip at y - 3).
     let sp_hovered = is_hovered(mx, my, x, y - 3.0, w, 8.0)
     gfx_fill_rect(gfx, x, y, w, 1.0, 0.0, PAL_LINE)
     if sp_hovered {
@@ -867,45 +2078,41 @@ pub fn draw_timeline(
         clickable: true,
     })
 
-    // 2. Toolbar (34px)
+    // 2. Toolbar (M_TOOLBAR_H = 36px).
     let tb_y = y
     gfx_fill_rect(gfx, x, tb_y, w, M_TOOLBAR_H, 0.0, PAL_PANEL)
     gfx_fill_rect(gfx, x, tb_y + M_TOOLBAR_H - 1.0, w, 1.0, 0.0, PAL_LINE)
 
     let btn_sz: f32 = 24.0
     let btn_y = tb_y + (M_TOOLBAR_H - btn_sz) * 0.5
-    let lx = x + 10.0
-    w_icon_btn(gfx, mut hits, "tl/split", lx, btn_y, btn_sz, ICON_SCISSORS, false, true, 25, mx, my)
-    lx += 29.0
-    w_icon_btn(gfx, mut hits, "tl/delete", lx, btn_y, btn_sz, ICON_TRASH_2, false, true, 25, mx, my)
-    lx += 29.0
-    w_icon_btn(gfx, mut hits, "tl/snap", lx, btn_y, btn_sz, ICON_CROSSHAIR, app.snap_enabled, true, 25, mx, my)
-    lx += 32.0
+    let can_split = tl_can_split(app, proj, duration)
+    let can_delete = tl_can_delete(app)
+    let lx = x + 8.0
+    tl_toolbar_button(gfx, mut hits, "tl/split", "Split at playhead", ICON_SCISSORS, lx, btn_y, btn_sz, can_split, 25, mx, my)
+    tl_toolbar_button(gfx, mut hits, "tl/delete", "Delete selection", ICON_TRASH_2, lx + 29.0, btn_y, btn_sz, can_delete, 25, mx, my)
+    tl_snap_switch(gfx, mut hits, lx + 58.0, btn_y, app.snap_enabled, mx, my)
 
-    let add_w: f32 = 76.0
-    let add_x = lx
-    w_button(gfx, mut hits, "tl/add-menu", add_x, btn_y, add_w, btn_sz, ICON_PLUS, "Add", if app.add_menu_open { 1 } else { 2 }, true, 25, mx, my)
+    let collapse_x = x + w - 8.0 - btn_sz
+    let divider_x = collapse_x - 9.0
+    let fit_x = divider_x - 5.0 - btn_sz
+    let zin_x = fit_x - 5.0 - btn_sz
+    let slider_w: f32 = 92.0
+    let slider_x = zin_x - 5.0 - slider_w
+    let zout_x = slider_x - 5.0 - btn_sz
 
-    // Right controls: Zoom Out, slider, Zoom In, Fit, Collapse
-    let collapse_x = x + w - 10.0 - btn_sz
-    let fit_x = collapse_x - 29.0
-    let zin_x = fit_x - 29.0
-    let slider_w: f32 = 96.0
-    let slider_x = zin_x - 8.0 - slider_w
-    let zout_x = slider_x - 8.0 - btn_sz
+    tl_toolbar_button(gfx, mut hits, "tl/zoom-out", "Zoom out", ICON_ZOOM_OUT, zout_x, btn_y, btn_sz, true, 25, mx, my)
+    tl_toolbar_button(gfx, mut hits, "tl/zoom-in", "Zoom in", ICON_ZOOM_IN, zin_x, btn_y, btn_sz, true, 25, mx, my)
+    tl_toolbar_button(gfx, mut hits, "tl/zoom-fit", "Fit timeline", ICON_MAXIMIZE_2, fit_x, btn_y, btn_sz, true, 25, mx, my)
+    gfx_fill_rect(gfx, divider_x, tb_y + (M_TOOLBAR_H - 16.0) * 0.5, 1.0, 16.0, 0.0, PAL_LINE)
+    tl_toolbar_button(gfx, mut hits, "tl/toggle-collapse", "Collapse timeline", ICON_PANEL_BOTTOM, collapse_x, btn_y, btn_sz, true, 25, mx, my)
 
-    w_icon_btn(gfx, mut hits, "tl/zoom-out", zout_x, btn_y, btn_sz, ICON_ZOOM_OUT, false, true, 25, mx, my)
-    w_icon_btn(gfx, mut hits, "tl/zoom-in", zin_x, btn_y, btn_sz, ICON_ZOOM_IN, false, true, 25, mx, my)
-    w_icon_btn(gfx, mut hits, "tl/zoom-fit", fit_x, btn_y, btn_sz, ICON_MAXIMIZE_2, false, true, 25, mx, my)
-    w_icon_btn(gfx, mut hits, "tl/toggle-collapse", collapse_x, btn_y, btn_sz, ICON_PANEL_BOTTOM, false, true, 25, mx, my)
-
-    // Inline zoom bar (custom geometry that fits a 34px toolbar row)
+    // Zoom slider (92px track).
     let track_x = slider_x
     let track_w = slider_w
     let track_y = tb_y + (M_TOOLBAR_H - 3.0) * 0.5
     let frac = tl_zoom_fraction(pps).to_f32()
     let frac_c = tl_clamp_f32(frac, 0.0, 1.0)
-    let knob_cx = track_x + 5.0 + frac_c * std.f32.max(track_w - 10.0, 1.0)
+    let knob_cx = track_x + 5.5 + frac_c * std.f32.max(track_w - 11.0, 1.0)
     gfx_fill_rect(gfx, track_x, track_y, track_w, 3.0, 1.5, PAL_RAISED)
     if knob_cx > track_x + 1.0 {
         gfx_fill_rect(gfx, track_x, track_y, knob_cx - track_x, 3.0, 1.5, PAL_STEEL)
@@ -927,170 +2134,394 @@ pub fn draw_timeline(
         clickable: true,
     })
 
-    // 3. Time Ruler (26px)
+    // 3. Time ruler (M_RULER_H = 28px).
     let ruler_y = tb_y + M_TOOLBAR_H
-    tl_draw_ruler(gfx, mut hits, x, ruler_y, w, pps, scroll_x, mx, my)
+    tl_draw_ruler(gfx, mut hits, app, x, ruler_y, w, pps, scroll_x, duration, mx, my)
 
-    // 4. Multi-track body
+    // 4. Multi-track body below the ruler.
     let lanes_y = ruler_y + M_RULER_H
     let lanes_h = std.f32.max(bottom - lanes_y, 0.0)
+    let layout = tl_compute_layout(proj, app.timeline_collapsed_lanes.clone())
+    app.timeline_content_h = layout.total_height
+    let max_scroll_x = tl_max_scroll_x(duration, pps, lanes_w.to_f64())
+    scroll_x = tl_clamp_f64(scroll_x, 0.0, max_scroll_x)
+    app.timeline_scroll_x = scroll_x
+
+    // Playback auto-follow: keep the playhead inside the visible viewport while playing.
+    let scrubbing = match app.drag {
+        .ScrubPlayhead => true,
+        _ => false,
+    }
+    if app.transport.is_playing() && !scrubbing && lanes_w > 48.0 {
+        let t = app.transport.time()
+        let play_x = rx + (t * pps - scroll_x).to_f32()
+        let right = rx + lanes_w - 48.0
+        if play_x < rx || play_x > right {
+            let max_s = tl_max_scroll_x(duration, pps, lanes_w.to_f64())
+            scroll_x = tl_clamp_f64(t * pps - 48.0, 0.0, max_s)
+            app.timeline_scroll_x = scroll_x
+        }
+    }
+    let scroll_y = tl_clamp_f32(app.timeline_scroll_y, 0.0, (layout.total_height - lanes_h).max(0.0))
+    app.timeline_scroll_y = scroll_y
     app.timeline_canvas_rect = RectF { x: rx, y: lanes_y, w: lanes_w, h: lanes_h }
 
+    // Background fills.
     gfx_fill_rect(gfx, x, lanes_y, hdr_w, lanes_h, 0.0, PAL_SURFACE)
     gfx_fill_rect(gfx, rx, lanes_y, lanes_w, lanes_h, 0.0, PAL_SURFACE)
     gfx_fill_rect(gfx, rx - 1.0, lanes_y, 1.0, lanes_h, 0.0, PAL_LINE)
 
-    // Horizontal minor gridlines (time grid inside lanes, clipped to canvas)
-    if lanes_w > 1.0 {
-        let major = sf_engine.editor.major_tick_interval(pps, 64.0)
-        let t_start = std.f64.max(scroll_x / pps, 0.0)
-        let t_end = (scroll_x + lanes_w.to_f64()) / pps
-        let start_step = (t_start / major).floor().to_i64()
-        gfx_push_clip(gfx, rx, lanes_y, lanes_w, lanes_h)
-        loop (k: i64 = start_step - 1) {
-            if k - (start_step - 1) > 800 {
-                break
-            }
-            let t = k.to_f64() * major
-            if t > t_end + major {
-                break
-            }
-            if t >= 0.0 {
-                let gx = rx + (t * pps - scroll_x).to_f32()
-                gfx_fill_rect(gfx, gx, lanes_y, 1.0, lanes_h, 0.0, with_alpha(PAL_LINE, 0x80u8))
-            }
-            continue(k + 1)
-        }
-        gfx_pop_clip(gfx)
-    }
+    // Empty lane-space background hit zone (marquee + click-to-clear).
+    tl_add_zone(
+        mut hits,
+        "tl/lanes-bg",
+        "canvas",
+        "Timeline lanes",
+        rx,
+        lanes_y,
+        lanes_w,
+        lanes_h,
+        rx,
+        lanes_y,
+        lanes_w,
+        lanes_h,
+        1,
+        CURSOR_DEFAULT,
+        false,
+    )
 
-    let ly = lanes_y
     let sel_ctx = app.context.clone()
-    let selected_clip = app.store.selected_clip()
-    let pill_h_eff: f32 = TL_EFFECTS_H - 6.0
+    let media = app.media_bin.view_of()
+    let drop_track = tl_drop_target_track(app, proj, layout.clone(), lanes_y, scroll_y)
 
-    // EFFECTS lane
-    if ly + TL_EFFECTS_H > lanes_y && ly < lanes_y + lanes_h {
-        gfx_push_clip(gfx, rx, lanes_y, lanes_w, lanes_h)
-        // Subtle lane backdrop separation
-        gfx_pop_clip(gfx)
-        tl_lane_header_chrome(gfx, x, ly, hdr_w, TL_EFFECTS_H)
-        gfx_draw_icon(gfx, ICON_SPARKLES, x + 12.0, ly + 10.0, 12.0, PAL_ACCENT_BLUR)
-        gfx_draw_text(gfx, "EFFECTS", x + 30.0, tl_text_y(ly, TL_EFFECTS_H, 10.0), 96.0, FONT_GEIST, 10.0, WEIGHT_SEMIBOLD, PAL_MUTED, ALIGN_LEFT)
-        tl_mini_icon_btn(gfx, mut hits, "tl/add/zoom", x + hdr_w - 28.0, ly + 6.0, 20.0, ICON_PLUS, 25, mx, my)
+    gfx_push_clip(gfx, x, lanes_y, w, lanes_h)
 
-        gfx_push_clip(gfx, rx, lanes_y, lanes_w, lanes_h)
-        if proj.zooms is .Some(z_list) {
-        for z in z_list {
-            let zx = rx + (z.start * pps - scroll_x).to_f32()
-            let zw = std.f32.max(((z.end - z.start) * pps).to_f32(), 4.0)
-            let label = "${std.text.fmt_f64_fixed(z.scale, 2)}× Zoom"
-            let selected = tl_seg_selected(sel_ctx, 1, z.id)
-            tl_draw_segment_pill(gfx, mut hits, zx, ly + 3.0, zw, pill_h_eff, label, PAL_LANE_ZOOM, PAL_ACCENT_ZOOM, selected, "tl/zoom/${z.id}", rx, lanes_y, lanes_w, lanes_h, 22, mx, my)
+    // EFFECTS lane.
+    let eff_y = lanes_y - scroll_y
+    if eff_y + layout.effects_height > lanes_y && eff_y < lanes_y + lanes_h {
+        gfx_fill_rect(gfx, x, eff_y, hdr_w, layout.effects_height, 0.0, PAL_SURFACE)
+        gfx_fill_rect(gfx, x + hdr_w - 1.0, eff_y, 1.0, layout.effects_height, 0.0, PAL_LINE)
+        gfx_fill_rect(gfx, rx, eff_y, lanes_w, layout.effects_height, 0.0, PAL_SURFACE)
+        let e_cy = eff_y + layout.effects_height * 0.5
+        gfx_draw_icon(gfx, ICON_SPARKLES, x + 8.0, e_cy - 6.0, 12.0, PAL_ACCENT_BLUR)
+        let label_x = x + 26.0
+        gfx_draw_text(gfx, "EFFECTS", label_x, tl_text_y(eff_y, layout.effects_height, 9.5), 54.0, FONT_GEIST, 9.5, WEIGHT_SEMIBOLD, PAL_FAINT, ALIGN_LEFT)
+        let dots_x = label_x + 54.0
+        gfx_fill_circle(gfx, dots_x + 3.0, e_cy, 3.0, PAL_ACCENT_ZOOM)
+        gfx_fill_circle(gfx, dots_x + 15.0, e_cy, 3.0, PAL_ACCENT_BLUR)
+        let ch_h: f32 = 16.0
+        let ch_x = x + hdr_w - 8.0 - 18.0 - 4.0 - ch_h
+        let ch_y = eff_y + (layout.effects_height - ch_h) * 0.5
+        let add_x = x + hdr_w - 8.0 - 18.0
+        let add_y = eff_y + (layout.effects_height - 18.0) * 0.5
+        if is_hovered(mx, my, ch_x, ch_y, ch_h, ch_h) {
+            gfx_fill_rect(gfx, ch_x, ch_y, ch_h, ch_h, 4.0, PAL_RAISED)
         }
-        }
-        if proj.blurs is .Some(b_list) {
-        for b in b_list {
-            let bx = rx + (b.start * pps - scroll_x).to_f32()
-            let bw = std.f32.max((b.duration * pps).to_f32(), 4.0)
-            let selected = tl_seg_selected(sel_ctx, 2, b.id)
-            tl_draw_segment_pill(gfx, mut hits, bx, ly + 3.0, bw, pill_h_eff, "Blur", PAL_LANE_BLUR, PAL_ACCENT_BLUR, selected, "tl/blur/${b.id}", rx, lanes_y, lanes_w, lanes_h, 22, mx, my)
-        }
-        }
-        for c in proj.camera_focus {
-            let cx = rx + (c.start * pps - scroll_x).to_f32()
-            let cw = std.f32.max(((c.end - c.start) * pps).to_f32(), 4.0)
-            let selected = tl_seg_selected(sel_ctx, 3, c.id)
-            tl_draw_segment_pill(gfx, mut hits, cx, ly + 3.0, cw, pill_h_eff, "Camera", PAL_LANE_WEBCAM, PAL_ACCENT_WEBCAM, selected, "tl/cam/${c.id}", rx, lanes_y, lanes_w, lanes_h, 22, mx, my)
-        }
-        gfx_pop_clip(gfx)
-    }
-    ly += TL_EFFECTS_H
-
-    // VIDEO section strip + Video tracks
-    let v_idx: u64 = 0
-    tl_draw_section_strip(gfx, x, ly, w, "VIDEO", video_accent_color(0))
-    ly += TL_SECTION_STRIP_H
-    for track in proj.tracks {
-        if track.kind != sf_core.TrackKind.Video {
-            continue
-        }
-        let is_webcam = tl_is_webcam_track(track)
-        let tone = if is_webcam { PAL_ACCENT_WEBCAM } else { video_accent_color(v_idx) }
-        let icon_id = if is_webcam { ICON_VIDEO } else { ICON_MONITOR }
-        if ly + TL_VIDEO_TRACK_H > lanes_y && ly < lanes_y + lanes_h {
-            tl_draw_track_header_full(gfx, mut hits, x, track, ly, TL_VIDEO_TRACK_H, icon_id, tone, mx, my)
-            for clip in track.clips {
-                let sel = match selected_clip {
-                    .Some(cid) => cid == clip.id,
-                    .None => false,
+        gfx_draw_icon(gfx, if layout.effects_collapsed { ICON_CHEVRON_RIGHT } else { ICON_CHEVRON_DOWN }, ch_x + 2.0, ch_y + 2.0, 12.0, PAL_GHOST)
+        tl_add_zone(
+            mut hits,
+            "tl/lane/effects/collapse",
+            "button",
+            if layout.effects_collapsed { "Expand effects lane" } else { "Collapse effects lane" },
+            ch_x,
+            ch_y,
+            ch_h,
+            ch_h,
+            x,
+            lanes_y,
+            hdr_w,
+            lanes_h,
+            25,
+            CURSOR_POINTER,
+            !layout.effects_collapsed,
+        )
+        tl_mini_icon_btn(gfx, mut hits, "tl/lane/effects/add", "Add effect at playhead", add_x, add_y, 18.0, ICON_PLUS, 25, x, lanes_y, hdr_w, lanes_h, mx, my)
+        if !layout.effects_collapsed {
+            let block_h = std.f32.max(layout.effects_height - 6.0, 10.0)
+            let block_y = eff_y + 3.0
+            if proj.zooms is .Some(z_list) {
+                for z in z_list {
+                    let zx = rx + (z.start * pps - scroll_x).to_f32()
+                    let zw = std.f32.max(((z.end - z.start) * pps).to_f32(), 4.0)
+                    let label = "${std.text.fmt_f64_fixed(z.scale, 2)}× Zoom"
+                    tl_draw_segment(gfx, mut hits, app, "z", z.id.clone(), z.start, z.end, label, zx, block_y, zw, block_h, rx, lanes_y, lanes_w, lanes_h, pps, scroll_x, mx, my, 22)
                 }
-                tl_draw_clip(gfx, mut hits, app.media_bin.view_of(), clip, false, false, v_idx, ly, TL_VIDEO_TRACK_H, rx, lanes_w, pps, scroll_x, sel, mx, my)
+            }
+            if proj.blurs is .Some(b_list) {
+                for b in b_list {
+                    let bx = rx + (b.start * pps - scroll_x).to_f32()
+                    let bw = std.f32.max((b.duration * pps).to_f32(), 4.0)
+                    tl_draw_segment(gfx, mut hits, app, "b", b.id.clone(), b.start, b.start + b.duration, "Blur", bx, block_y, bw, block_h, rx, lanes_y, lanes_w, lanes_h, pps, scroll_x, mx, my, 22)
+                }
+            }
+            for c in proj.camera_focus {
+                let cx = rx + (c.start * pps - scroll_x).to_f32()
+                let cw = std.f32.max(((c.end - c.start) * pps).to_f32(), 4.0)
+                tl_draw_segment(gfx, mut hits, app, "c", c.id.clone(), c.start, c.end, "Camera Fullscreen", cx, block_y, cw, block_h, rx, lanes_y, lanes_w, lanes_h, pps, scroll_x, mx, my, 22)
             }
         }
-        ly += TL_VIDEO_TRACK_H
-        v_idx += 1
     }
 
-    // AUDIO section strip + Audio tracks
-    tl_draw_section_strip(gfx, x, ly, w, "AUDIO", audio_accent_color(0))
-    ly += TL_SECTION_STRIP_H
-    let a_idx: u64 = 0
-    for track in proj.tracks {
-        if track.kind != sf_core.TrackKind.Audio {
+    // VIDEO section strip.
+    let v_strip_y = lanes_y + layout.video_strip_top - scroll_y
+    if v_strip_y + TL_VIDEO_STRIP_H > lanes_y && v_strip_y < lanes_y + lanes_h {
+        tl_draw_section_strip(gfx, mut hits, x, v_strip_y, w, TL_VIDEO_STRIP_H, "VIDEO", video_accent_color(0), "tl/strip/video/add", "Add video track", x, lanes_y, hdr_w, lanes_h, mx, my)
+    }
+
+    // Video and audio track rows (in layout order).
+    for row in layout.rows.clone() {
+        let lane_y = lanes_y + row.top - scroll_y
+        if lane_y + row.height <= lanes_y || lane_y >= lanes_y + lanes_h {
             continue
         }
-        let is_sfx = tl_is_sfx_track(track)
-        let tone = if is_sfx { PAL_ACCENT_SFX } else { audio_accent_color(a_idx) }
-        let icon_id = if is_sfx { ICON_VOLUME_2 } else { ICON_MIC }
-        if ly + TL_AUDIO_TRACK_H > lanes_y && ly < lanes_y + lanes_h {
-            tl_draw_track_header_full(gfx, mut hits, x, track, ly, TL_AUDIO_TRACK_H, icon_id, tone, mx, my)
-            for clip in track.clips {
-                let sel = match selected_clip {
-                    .Some(cid) => cid == clip.id,
-                    .None => false,
+        if row.is_sfx {
+            let primary = match tl_find_track(proj, row.track_id.clone()) {
+                .Some(t) => t,
+                .None => sf_core.Track.default(),
+            }
+            let sfx_tracks: Vec<sf_core.Track> = []
+            for t in proj.tracks {
+                if tl_is_sfx_track(t) {
+                    sfx_tracks.push(t.clone())
                 }
-                tl_draw_clip(gfx, mut hits, app.media_bin.view_of(), clip, true, is_sfx, a_idx, ly, TL_AUDIO_TRACK_H, rx, lanes_w, pps, scroll_x, sel, mx, my)
+            }
+            let all_muted = sfx_tracks.len() > 0
+            let all_locked = sfx_tracks.len() > 0
+            for t in sfx_tracks.clone() {
+                if !t.muted {
+                    all_muted = false
+                }
+                if !t.locked {
+                    all_locked = false
+                }
+            }
+            tl_draw_track_header(
+                gfx,
+                mut hits,
+                x,
+                primary.id.clone(),
+                "SFX",
+                ICON_VOLUME_2,
+                PAL_ACCENT_SFX,
+                all_muted,
+                all_locked,
+                lane_y,
+                row.height,
+                x,
+                lanes_y,
+                hdr_w,
+                lanes_h,
+                mx,
+                my,
+            )
+            for t in sfx_tracks {
+                for clip in t.clips {
+                    let visible = sf_engine.editor.clip_intersects_range(
+                        clip.start,
+                        clip.duration,
+                        sf_engine.editor.TimeRange {
+                            start: std.f64.max(scroll_x / pps - 1.0, 0.0),
+                            end: (scroll_x + lanes_w.to_f64()) / pps + 1.0,
+                        },
+                    )
+                    if !visible {
+                        continue
+                    }
+                    tl_draw_clip(
+                        gfx,
+                        mut hits,
+                        proj,
+                        media,
+                        clip,
+                        t,
+                        lane_y,
+                        row.height,
+                        rx,
+                        lanes_w,
+                        lanes_y,
+                        lanes_h,
+                        pps,
+                        scroll_x,
+                        tl_clip_is_selected(app, clip.id.clone()),
+                        PAL_LANE_SFX,
+                        PAL_ACCENT_SFX,
+                        mx,
+                        my,
+                    )
+                }
+            }
+        } else {
+            let track = match tl_find_track(proj, row.track_id.clone()) {
+                .Some(t) => t,
+                .None => sf_core.Track.default(),
+            }
+            let colors = tl_track_colors(proj, track.clone())
+            let lane_col = colors.0
+            let accent_col = colors.1
+            let icon_id = if track.kind == sf_core.TrackKind.Audio {
+                ICON_MIC
+            } else if tl_is_webcam_track(track) {
+                ICON_VIDEO
+            } else {
+                ICON_MONITOR
+            }
+            tl_draw_track_header(
+                gfx,
+                mut hits,
+                x,
+                track.id.clone(),
+                track.name.clone(),
+                icon_id,
+                accent_col,
+                track.muted,
+                track.locked,
+                lane_y,
+                row.height,
+                x,
+                lanes_y,
+                hdr_w,
+                lanes_h,
+                mx,
+                my,
+            )
+            let range = sf_engine.editor.TimeRange {
+                start: std.f64.max(scroll_x / pps - 1.0, 0.0),
+                end: (scroll_x + lanes_w.to_f64()) / pps + 1.0,
+            }
+            for clip in track.clips {
+                if !sf_engine.editor.clip_intersects_range(clip.start, clip.duration, range) {
+                    continue
+                }
+                tl_draw_clip(
+                    gfx,
+                    mut hits,
+                    proj,
+                    media,
+                    clip,
+                    track,
+                    lane_y,
+                    row.height,
+                    rx,
+                    lanes_w,
+                    lanes_y,
+                    lanes_h,
+                    pps,
+                    scroll_x,
+                    tl_clip_is_selected(app, clip.id.clone()),
+                    lane_col,
+                    accent_col,
+                    mx,
+                    my,
+                )
+            }
+            if track.kind == sf_core.TrackKind.Video {
+                let marks = sf_engine.editor.find_crossfades(track.clips.view_of(), sf_engine.editor.CROSSFADE_EPSILON)
+                for mark in marks {
+                    let mx_time = rx + (mark.time * pps - scroll_x).to_f32()
+                    if mx_time + 8.0 >= rx && mx_time - 4.0 <= rx + lanes_w {
+                        gfx_fill_rect(gfx, mx_time - 4.0, lane_y + 3.0, 8.0, std.f32.max(row.height - 6.0, 1.0), 2.0, with_alpha(PAL_STEEL, 0x38u8))
+                    }
+                }
             }
         }
-        ly += TL_AUDIO_TRACK_H
-        a_idx += 1
+        if !drop_track.is_empty() && drop_track == row.track_id {
+            gfx_fill_rect(gfx, rx, lane_y, lanes_w, row.height, 0.0, PAL_STEEL_SOFT)
+            gfx_stroke_rect(gfx, rx + 0.5, lane_y + 0.5, lanes_w - 1.0, row.height - 1.0, 0.0, 1.0, PAL_STEEL)
+        }
     }
 
-    // CAPTIONS / KEYS lane
-    if ly + TL_TEXT_LANE_H > lanes_y && ly < lanes_y + lanes_h {
-        tl_lane_header_chrome(gfx, x, ly, hdr_w, TL_TEXT_LANE_H)
-        gfx_draw_icon(gfx, ICON_CAPTIONS, x + 12.0, ly + 10.0, 12.0, PAL_ACCENT_CAPTION)
-        gfx_draw_text(gfx, "CAPTIONS", x + 30.0, tl_text_y(ly, TL_TEXT_LANE_H, 10.0), 96.0, FONT_GEIST, 10.0, WEIGHT_SEMIBOLD, PAL_MUTED, ALIGN_LEFT)
-        tl_mini_icon_btn(gfx, mut hits, "tl/add/caption", x + hdr_w - 28.0, ly + 6.0, 20.0, ICON_PLUS, 25, mx, my)
-
-        gfx_push_clip(gfx, rx, lanes_y, lanes_w, lanes_h)
-        for cap in proj.captions {
-            let cx = rx + (cap.start * pps - scroll_x).to_f32()
-            let cw = std.f32.max(((cap.end - cap.start) * pps).to_f32(), 4.0)
-            let selected = tl_seg_selected(sel_ctx, 4, cap.id)
-            tl_draw_segment_pill(gfx, mut hits, cx, ly + 3.0, cw, TL_TEXT_LANE_H - 6.0, cap.text, PAL_LANE_CAPTION, PAL_ACCENT_CAPTION, selected, "tl/caption/${cap.id}", rx, lanes_y, lanes_w, lanes_h, 22, mx, my)
-        }
-        if proj.keystrokes is .Some(k_list) {
-        for k in k_list {
-            let kx = rx + (k.start * pps - scroll_x).to_f32()
-            let kw = std.f32.max(((k.end - k.start) * pps).to_f32(), 4.0)
-            let selected = tl_seg_selected(sel_ctx, 5, k.id)
-            tl_draw_segment_pill(gfx, mut hits, kx, ly + 3.0, kw, TL_TEXT_LANE_H - 6.0, k.text, PAL_LANE_KEYS, PAL_ACCENT_KEYS, selected, "tl/key/${k.id}", rx, lanes_y, lanes_w, lanes_h, 22, mx, my)
-        }
-        }
-        gfx_pop_clip(gfx)
+    // AUDIO section strip (above audio rows).
+    let a_strip_y = lanes_y + layout.audio_strip_top - scroll_y
+    if a_strip_y + TL_AUDIO_STRIP_H > lanes_y && a_strip_y < lanes_y + lanes_h {
+        tl_draw_section_strip(gfx, mut hits, x, a_strip_y, w, TL_AUDIO_STRIP_H, "AUDIO", audio_accent_color(0), "tl/strip/audio/add", "Add audio track", x, lanes_y, hdr_w, lanes_h, mx, my)
     }
 
-    // Playhead & magnetic snap guide (clipped to ruler + lanes area)
+    // TEXT lane.
+    let text_y = lanes_y + layout.text_top - scroll_y
+    if text_y + layout.text_height > lanes_y && text_y < lanes_y + lanes_h {
+        gfx_fill_rect(gfx, x, text_y, hdr_w, layout.text_height, 0.0, PAL_SURFACE)
+        gfx_fill_rect(gfx, x + hdr_w - 1.0, text_y, 1.0, layout.text_height, 0.0, PAL_LINE)
+        gfx_fill_rect(gfx, rx, text_y, lanes_w, layout.text_height, 0.0, PAL_SURFACE)
+        let t_cy = text_y + layout.text_height * 0.5
+        gfx_draw_icon(gfx, ICON_CAPTIONS, x + 8.0, t_cy - 6.0, 12.0, PAL_ACCENT_CAPTION)
+        let label_x = x + 26.0
+        gfx_draw_text(gfx, "TEXT", label_x, tl_text_y(text_y, layout.text_height, 9.5), 32.0, FONT_GEIST, 9.5, WEIGHT_SEMIBOLD, PAL_FAINT, ALIGN_LEFT)
+        let dots_x = label_x + 32.0
+        gfx_fill_circle(gfx, dots_x + 3.0, t_cy, 3.0, PAL_ACCENT_CAPTION)
+        gfx_fill_circle(gfx, dots_x + 15.0, t_cy, 3.0, PAL_ACCENT_KEYS)
+        let ch_h: f32 = 16.0
+        let ch_x = x + hdr_w - 8.0 - 18.0 - 4.0 - ch_h
+        let ch_y = text_y + (layout.text_height - ch_h) * 0.5
+        let add_x = x + hdr_w - 8.0 - 18.0
+        let add_y = text_y + (layout.text_height - 18.0) * 0.5
+        if is_hovered(mx, my, ch_x, ch_y, ch_h, ch_h) {
+            gfx_fill_rect(gfx, ch_x, ch_y, ch_h, ch_h, 4.0, PAL_RAISED)
+        }
+        gfx_draw_icon(gfx, if layout.text_collapsed { ICON_CHEVRON_RIGHT } else { ICON_CHEVRON_DOWN }, ch_x + 2.0, ch_y + 2.0, 12.0, PAL_GHOST)
+        tl_add_zone(
+            mut hits,
+            "tl/lane/text/collapse",
+            "button",
+            if layout.text_collapsed { "Expand text lane" } else { "Collapse text lane" },
+            ch_x,
+            ch_y,
+            ch_h,
+            ch_h,
+            x,
+            lanes_y,
+            hdr_w,
+            lanes_h,
+            25,
+            CURSOR_POINTER,
+            !layout.text_collapsed,
+        )
+        tl_mini_icon_btn(gfx, mut hits, "tl/lane/text/add", "Add text at playhead", add_x, add_y, 18.0, ICON_PLUS, 25, x, lanes_y, hdr_w, lanes_h, mx, my)
+        if !layout.text_collapsed {
+            let (rows, row_count) = tl_pack_text_rows(proj)
+            let row_pos: u64 = 0
+            for cap in proj.captions {
+                let pr = tl_text_pill_rect(rows[row_pos], row_count, layout.text_height)
+                let cx = rx + (cap.start * pps - scroll_x).to_f32()
+                let cw = std.f32.max(((cap.end - cap.start) * pps).to_f32(), 4.0)
+                tl_draw_segment(gfx, mut hits, app, "t", cap.id.clone(), cap.start, cap.end, cap.text.clone(), cx, text_y + pr.0, cw, pr.1, rx, lanes_y, lanes_w, lanes_h, pps, scroll_x, mx, my, 22)
+                row_pos += 1
+            }
+            if proj.keystrokes is .Some(k_list) {
+                for k in k_list {
+                    let pr = tl_text_pill_rect(rows[row_pos], row_count, layout.text_height)
+                    let kx = rx + (k.start * pps - scroll_x).to_f32()
+                    let kw = std.f32.max(((k.end - k.start) * pps).to_f32(), 4.0)
+                    let title = tl_keystroke_badge(k.clone())
+                    tl_draw_segment(gfx, mut hits, app, "k", k.id.clone(), k.start, k.end, title, kx, text_y + pr.0, kw, pr.1, rx, lanes_y, lanes_w, lanes_h, pps, scroll_x, mx, my, 22)
+                    row_pos += 1
+                }
+            }
+        }
+    }
+
+    gfx_pop_clip(gfx)
+
+    // Overlays clipped to the lanes viewport.
+    gfx_push_clip(gfx, rx, lanes_y, lanes_w, lanes_h)
+    // Project end marker.
+    let has_clips = duration > 0.0 && tl_project_has_clips(proj)
+    let end_x = tl_screen_x_for_time(app, duration)
+    if has_clips && end_x >= rx && end_x <= rx + lanes_w {
+        gfx_fill_rect(gfx, end_x, lanes_y, 1.0, lanes_h, 0.0, with_alpha(PAL_LINE_STRONG, 0x99u8))
+    }
+    // Marquee selection rectangle.
+    if app.marquee_active {
+        let bx = std.f32.min(app.marquee_start_x, app.marquee_cur_x)
+        let by = std.f32.min(app.marquee_start_y, app.marquee_cur_y)
+        let bw = std.f32.max((app.marquee_start_x - app.marquee_cur_x).abs(), 1.0)
+        let bh = std.f32.max((app.marquee_start_y - app.marquee_cur_y).abs(), 1.0)
+        gfx_fill_rect(gfx, bx, by, bw, bh, 2.0, with_alpha(PAL_STEEL, 0x1Fu8))
+        gfx_stroke_rect(gfx, bx, by, bw, bh, 2.0, 1.0, with_alpha(PAL_STEEL, 0x99u8))
+    }
+    // Playhead line across lanes.
     let play_x = tl_screen_x_for_time(app, app.transport.time())
-    if play_x >= rx - 6.0 && play_x <= rx + lanes_w + 6.0 {
-        gfx_push_clip(gfx, rx, ruler_y, lanes_w, bottom - ruler_y)
-        gfx_fill_rect(gfx, play_x - 0.75, ruler_y, 1.5, bottom - ruler_y, 0.0, PAL_INK)
-        // Compact bone pill + pointer stem at ruler top
-        gfx_fill_rect(gfx, play_x - 5.5, ruler_y + 1.0, 11.0, 10.0, 3.0, PAL_INK)
-        gfx_fill_rect(gfx, play_x - 2.0, ruler_y + 10.0, 4.0, 3.0, 1.0, PAL_INK)
-        gfx_pop_clip(gfx)
+    if play_x >= rx - 0.5 && play_x <= rx + lanes_w + 0.5 {
+        gfx_fill_rect(gfx, play_x, lanes_y, 1.0, lanes_h, 0.0, PAL_STEEL)
         tl_add_zone(
             mut hits,
             "tl/playhead",
@@ -1109,17 +2540,333 @@ pub fn draw_timeline(
             false,
         )
     }
-
+    // Magnetic snap guide (amber).
     if app.snap_guide_x is .Some(sx) {
         if sx >= rx && sx <= rx + lanes_w {
-            gfx_fill_rect(gfx, sx, ruler_y + M_RULER_H, 1.0, std.f32.max(bottom - lanes_y, 0.0), 0.0, PAL_STEEL_BRIGHT)
+            gfx_fill_rect(gfx, sx, lanes_y, 1.0, lanes_h, 0.0, PAL_WARNING)
         }
     }
+    gfx_pop_clip(gfx)
 
-    // 5. Add Effect Popover (z = 80, above toolbar + button)
+    // 5. Lane-anchored Add popover (highest z).
     if app.add_menu_open {
-        tl_draw_add_popover(gfx, mut hits, add_x, tb_y, mx, my)
+        tl_draw_popover(gfx, mut hits, app, x, y, w, h, lanes_y, layout, scroll_y, mx, my)
     }
+
+    let _ = sel_ctx
+}
+
+priv fn tl_project_has_clips(proj: sf_core.Project) -> bool {
+    for t in proj.tracks {
+        if !t.clips.is_empty() {
+            return true
+        }
+    }
+    false
+}
+
+// -- Toolbar/state helpers ----------------------------------------------------------------------
+
+priv fn tl_split_candidates(app: EditorApp, proj: sf_core.Project) -> Vec<str> {
+    let candidates: Vec<str> = []
+    if app.selected_clips.len() > 0 {
+        for id in app.selected_clips {
+            candidates.push(id.clone())
+        }
+        return candidates
+    }
+    if app.store.selected_clip() is .Some(cid) {
+        candidates.push(cid.clone())
+        return candidates
+    }
+    if app.context is .Some(ctx) {
+        match ctx {
+            .Clip(cid) => {
+                candidates.push(cid.clone())
+                return candidates
+            }
+            _ => (),
+        }
+    }
+    for track in proj.tracks {
+        for clip in track.clips {
+            candidates.push(clip.id.clone())
+        }
+    }
+    candidates
+}
+
+priv fn tl_can_split(app: EditorApp, proj: sf_core.Project, duration: f64) -> bool {
+    let _ = duration
+    let candidates = tl_split_candidates(app, proj)
+    let ids = sf_engine.editor.splittable_clips_at_time(proj, candidates.view_of(), app.transport.time())
+    ids.len() > 0
+}
+
+priv fn tl_can_delete(app: EditorApp) -> bool {
+    app.selected_clips.len() > 0
+        || app.selected_segments.len() > 0
+        || app.context.is_some()
+        || app.store.selected_clip().is_some()
+}
+
+priv fn tl_split_at_playhead(mut app: EditorApp, now_ms: f64) {
+    let t = app.transport.time()
+    let proj = app.store.project_cloned()
+    if !tl_can_split(app, proj, 0.0) {
+        app.toast_info("Nothing to split", "Move the playhead over a clip first.", now_ms)
+        return
+    }
+    let candidates = tl_split_candidates(app, proj)
+    let ids = sf_engine.editor.splittable_clips_at_time(proj, candidates.view_of(), t)
+    let next = sf_engine.editor.split_clips_at_time(proj, ids.view_of(), t)
+    tl_commit_pure(mut app, "Split clips", next)
+}
+
+priv fn tl_delete_ids_from_project(
+    proj: sf_core.Project,
+    clip_ids: [str],
+    seg_ids: [str],
+) -> sf_core.Project {
+    let next = if clip_ids.len() > 0 {
+        sf_engine.editor.remove_clips(proj, clip_ids)
+    } else {
+        proj.clone()
+    }
+    if seg_ids.len() == 0 {
+        return next
+    }
+    let changed = false
+    let out = next.clone()
+    if out.zooms is .Some(zs) {
+        let kept: Vec<sf_core.ZoomSegment> = []
+        for z in zs {
+            if !tl_has_str(seg_ids, z.id.clone()) {
+                kept.push(z.clone())
+            } else {
+                changed = true
+            }
+        }
+        if changed {
+            out.zooms = .Some(kept)
+        }
+    }
+    let caps: Vec<sf_core.Caption> = []
+    let cap_changed = false
+    for c in out.captions {
+        if !tl_has_str(seg_ids, c.id.clone()) {
+            caps.push(c.clone())
+        } else {
+            cap_changed = true
+        }
+    }
+    if cap_changed {
+        out.captions = caps
+        changed = true
+    }
+    if out.keystrokes is .Some(ks) {
+        let kept: Vec<sf_core.KeystrokeChip> = []
+        let ks_changed = false
+        for k in ks {
+            if !tl_has_str(seg_ids, k.id.clone()) {
+                kept.push(k.clone())
+            } else {
+                ks_changed = true
+            }
+        }
+        if ks_changed {
+            out.keystrokes = .Some(kept)
+            changed = true
+        }
+    }
+    if out.blurs is .Some(bs) {
+        let kept: Vec<sf_core.BlurBlock> = []
+        let b_changed = false
+        for b in bs {
+            if !tl_has_str(seg_ids, b.id.clone()) {
+                kept.push(b.clone())
+            } else {
+                b_changed = true
+            }
+        }
+        if b_changed {
+            out.blurs = .Some(kept)
+            changed = true
+        }
+    }
+    let cams: Vec<sf_core.CameraFocusSegment> = []
+    let cam_changed = false
+    for s in out.camera_focus {
+        if !tl_has_str(seg_ids, s.id.clone()) {
+            cams.push(s.clone())
+        } else {
+            cam_changed = true
+        }
+    }
+    if cam_changed {
+        out.camera_focus = cams
+        changed = true
+    }
+    if changed {
+        out.updated_at = sf_core.DEFAULT_TIMESTAMP
+    }
+    out
+}
+
+priv fn tl_delete_selected(mut app: EditorApp, now_ms: f64) {
+    let proj = app.store.project_cloned()
+    let clip_ids: Vec<str> = []
+    let seg_ids: Vec<str> = []
+    for id in app.selected_clips {
+        if !tl_has_str(clip_ids.view_of(), id.clone()) {
+            clip_ids.push(id.clone())
+        }
+    }
+    for id in app.selected_segments {
+        if !tl_has_str(seg_ids.view_of(), id.clone()) {
+            seg_ids.push(id.clone())
+        }
+    }
+    // Fall back to the active inspector context / selected clip when no multi-selection exists.
+    if clip_ids.is_empty() && seg_ids.is_empty() {
+        match app.context {
+            .Some(ctx) => match ctx {
+                .Clip(id) => clip_ids.push(id.clone()),
+                .Zoom(id) => seg_ids.push(id.clone()),
+                .Blur(id) => seg_ids.push(id.clone()),
+                .CameraFocus(id) => seg_ids.push(id.clone()),
+                .Caption(id) => seg_ids.push(id.clone()),
+                .Keystroke(id) => seg_ids.push(id.clone()),
+            },
+            .None => {
+                if app.store.selected_clip() is .Some(cid) {
+                    clip_ids.push(cid)
+                }
+            },
+        }
+    }
+    if clip_ids.is_empty() && seg_ids.is_empty() {
+        return
+    }
+    let next = tl_delete_ids_from_project(proj.clone(), clip_ids.view_of(), seg_ids.view_of())
+    if next == proj {
+        return
+    }
+    let label = if seg_ids.len() > 0 || clip_ids.len() > 1 {
+        "Delete selection"
+    } else if clip_ids.len() == 1 {
+        "Delete clip"
+    } else {
+        "Delete block"
+    }
+    tl_commit_at(mut app, label, next, now_ms)
+    tl_clear_selection(mut app)
+}
+
+priv fn tl_add_track(mut app: EditorApp, kind: sf_core.TrackKind) {
+    let proj = app.store.project_cloned()
+    let next = sf_core.add_track(proj, kind, .None)
+    tl_commit_pure(mut app, "Add track", next)
+}
+
+priv fn tl_toggle_track_mute(mut app: EditorApp, track_id: str) {
+    let proj = app.store.project_cloned()
+    let target_track = match tl_find_track(proj, track_id.clone()) {
+        .Some(t) => t,
+        .None => return,
+    }
+    let is_sfx = tl_is_sfx_track(target_track.clone())
+    if is_sfx {
+        let mutted = true
+        let any = false
+        for t in proj.tracks {
+            if tl_is_sfx_track(t) {
+                any = true
+                if !t.muted {
+                    mutted = false
+                }
+            }
+        }
+        let _ = any
+        let target = !mutted
+        let out_tracks: Vec<sf_core.Track> = []
+        for t in proj.tracks {
+            let nt = t.clone()
+            if tl_is_sfx_track(nt) {
+                nt.muted = target
+            }
+            out_tracks.push(nt)
+        }
+        let next = proj.clone()
+        next.tracks = out_tracks
+        next.updated_at = sf_core.DEFAULT_TIMESTAMP
+        tl_commit_pure(mut app, "Mute SFX", next)
+    } else {
+        let next = sf_core.update_track(proj, track_id, sf_core.TrackPatch { muted: .Some(!target_track.muted) })
+        tl_commit_pure(mut app, "Mute track", next)
+    }
+}
+
+priv fn tl_toggle_track_lock(mut app: EditorApp, track_id: str) {
+    let proj = app.store.project_cloned()
+    let target_track = match tl_find_track(proj, track_id.clone()) {
+        .Some(t) => t,
+        .None => return,
+    }
+    let is_sfx = tl_is_sfx_track(target_track.clone())
+    if is_sfx {
+        let all_locked = true
+        for t in proj.tracks {
+            if tl_is_sfx_track(t) && !t.locked {
+                all_locked = false
+            }
+        }
+        let target = !all_locked
+        let out_tracks: Vec<sf_core.Track> = []
+        for t in proj.tracks {
+            let nt = t.clone()
+            if tl_is_sfx_track(nt) {
+                nt.locked = target
+            }
+            out_tracks.push(nt)
+        }
+        let next = proj.clone()
+        next.tracks = out_tracks
+        next.updated_at = sf_core.DEFAULT_TIMESTAMP
+        tl_commit_pure(mut app, "Lock SFX", next)
+    } else {
+        let next = sf_core.update_track(proj, track_id, sf_core.TrackPatch { locked: .Some(!target_track.locked) })
+        tl_commit_pure(mut app, "Lock track", next)
+    }
+}
+
+priv fn tl_zoom_by(mut app: EditorApp, factor: f64, anchor_x: Option<f32>) {
+    let old_pps = tl_clamp_f64(tl_safe_pps(app.timeline_px_per_sec), TL_ZOOM_MIN_PPS, TL_ZOOM_MAX_PPS)
+    let new_pps = tl_clamp_f64(old_pps * factor, TL_ZOOM_MIN_PPS, TL_ZOOM_MAX_PPS)
+    let canvas_w = app.timeline_canvas_rect.w
+    let offset: f64 = if canvas_w > 1.0 {
+        match anchor_x {
+            .Some(ax) => tl_clamp_f64((ax - app.timeline_canvas_rect.x).to_f64(), 0.0, canvas_w.to_f64()),
+            .None => (canvas_w * 0.5).to_f64(),
+        }
+    } else {
+        300.0
+    }
+    let anchor_t = (app.timeline_scroll_x + offset) / old_pps
+    app.timeline_px_per_sec = new_pps
+    let dur = app.store.project().duration()
+    let max_s = tl_max_scroll_x(dur, new_pps, canvas_w.to_f64())
+    app.timeline_scroll_x = tl_clamp_f64(anchor_t * new_pps - offset, 0.0, max_s)
+}
+
+priv fn tl_fit_timeline(mut app: EditorApp) {
+    let lanes_w = app.timeline_canvas_rect.w
+    let vis_w: f64 = if lanes_w > 24.0 { (lanes_w - 24.0).to_f64() } else { 800.0 }
+    let dur = std.f64.max(app.store.project().duration(), 0.1)
+    let fit = tl_clamp_f64((vis_w.max(40.0)) / dur, TL_ZOOM_MIN_PPS, TL_ZOOM_MAX_PPS)
+    app.timeline_px_per_sec = fit
+    app.timeline_scroll_x = 0.0
+    app.timeline_scroll_y = 0.0
 }
 
 // -- Mousedown / click ---------------------------------------------------------------------------
@@ -1131,6 +2878,69 @@ priv fn tl_scrub_to(mut app: EditorApp, mx: f32) needs { sf_io.AudioRaw } {
     app.dirty_preview = true
 }
 
+priv fn tl_menu_action(mut app: EditorApp, hit_id: str, now_ms: f64) -> bool needs { std.sys.Clock } {
+    if hit_id == "tl/add/zoom" || hit_id == "timeline/add-menu/zoom" {
+        app.add_menu_open = false
+        app.focused_input = ""
+        app.add_zoom_at_playhead()
+        tl_sync_selected_from_context(mut app)
+        return true
+    }
+    if hit_id == "tl/add/blur" || hit_id == "timeline/add-menu/blur" {
+        app.add_menu_open = false
+        app.focused_input = ""
+        app.add_blur_at_playhead()
+        tl_sync_selected_from_context(mut app)
+        return true
+    }
+    if hit_id == "tl/add/cam" || hit_id == "tl/add/camera-focus" || hit_id == "timeline/add-menu/camera-focus" {
+        app.add_menu_open = false
+        app.focused_input = ""
+        app.add_camera_focus_at_playhead()
+        tl_sync_selected_from_context(mut app)
+        return true
+    }
+    if hit_id == "tl/add/caption" || hit_id == "timeline/add-menu/caption" {
+        app.add_menu_open = false
+        app.focused_input = ""
+        app.add_caption_at_playhead()
+        tl_sync_selected_from_context(mut app)
+        return true
+    }
+    if hit_id == "tl/add/key" || hit_id == "tl/add/keystroke" || hit_id == "timeline/add-menu/keystroke" {
+        app.add_menu_open = false
+        app.focused_input = ""
+        app.add_keystroke_at_playhead()
+        tl_sync_selected_from_context(mut app)
+        return true
+    }
+    if hit_id == "tl/add/generate-captions" || hit_id == "tl/add/gen-captions" || hit_id == "timeline/add-menu/generate-captions" {
+        app.add_menu_open = false
+        app.focused_input = ""
+        app.captions_ui.open = true
+        return true
+    }
+    let _ = now_ms
+    false
+}
+
+priv fn tl_start_marquee(mut app: EditorApp, mx: f32, my: f32, additive: bool) {
+    if !additive {
+        tl_clear_selection(mut app)
+    }
+    app.marquee_active = true
+    app.marquee_start_x = mx
+    app.marquee_start_y = my
+    app.marquee_cur_x = mx
+    app.marquee_cur_y = my
+    app.drag = DragKind.MoveClip {
+        clip_id: TL_MARQUEE_SENTINEL.clone(),
+        track_id: if additive { "add" } else { "replace" },
+        start_x: mx,
+        orig_start: 0.0,
+    }
+}
+
 pub fn handle_timeline_mousedown(
     mut app: EditorApp,
     hit_id: str,
@@ -1140,84 +2950,92 @@ pub fn handle_timeline_mousedown(
 ) -> bool needs { std.sys.Clock, sf_media.FfRaw, sf_io.AudioRaw } {
     app.mouse_x = mx
     app.mouse_y = my
+    if app.gesture_active && !app.store.in_transaction() {
+        app.gesture_active = false
+    }
+    tl_normalize_default_pps(mut app)
 
-    if hit_id == "tl/toggle-collapse" {
+    // Add-menu actions (both lane popovers and legacy toolbar ids).
+    if tl_menu_action(mut app, hit_id.clone(), now_ms) {
+        return true
+    }
+
+    // Lane add buttons open their anchored popover.
+    if hit_id == "tl/lane/effects/add" || hit_id == "timeline/lane/effects/add" || hit_id == "tl/add/effects" {
+        if app.add_menu_open && app.focused_input == "effects" {
+            app.add_menu_open = false
+            app.focused_input = ""
+        } else {
+            app.add_menu_open = true
+            app.focused_input = "effects"
+        }
+        return true
+    }
+    if hit_id == "tl/lane/text/add" || hit_id == "timeline/lane/text/add" || hit_id == "tl/add/text" {
+        if app.add_menu_open && app.focused_input == "text" {
+            app.add_menu_open = false
+            app.focused_input = ""
+        } else {
+            app.add_menu_open = true
+            app.focused_input = "text"
+        }
+        return true
+    }
+    // Lane collapse toggles.
+    if hit_id == "tl/lane/effects/collapse" || hit_id == "timeline/lane/effects/collapse" || hit_id == "tl/effects/collapse" {
+        tl_toggle_lane_collapsed(mut app, "effects")
+        return true
+    }
+    if hit_id == "tl/lane/text/collapse" || hit_id == "timeline/lane/text/collapse" || hit_id == "tl/text/collapse" || hit_id == "tl/captions/collapse" {
+        tl_toggle_lane_collapsed(mut app, "text")
+        return true
+    }
+
+    // Clicking anything else dismisses an open add menu.
+    if app.add_menu_open {
+        app.add_menu_open = false
+        app.focused_input = ""
+    }
+
+    if hit_id == "tl/toggle-collapse" || hit_id == "timeline/toolbar/collapse" {
         app.collapse_timeline = !app.collapse_timeline
         return true
     }
-    if hit_id == "tl/split" {
-        app.add_menu_open = false
-        app.split_at_playhead()
+    if hit_id == "tl/split" || hit_id == "tl/toolbar/split" || hit_id == "timeline/toolbar/split" {
+        tl_split_at_playhead(mut app, now_ms)
         return true
     }
-    if hit_id == "tl/delete" {
-        app.add_menu_open = false
-        app.delete_selected()
+    if hit_id == "tl/delete" || hit_id == "tl/toolbar/delete" || hit_id == "timeline/toolbar/delete" {
+        tl_delete_selected(mut app, now_ms)
         return true
     }
-    if hit_id == "tl/snap" {
+    if hit_id == "tl/snap" || hit_id == "tl/toolbar/snap" || hit_id == "timeline/toolbar/snap" {
         app.snap_enabled = !app.snap_enabled
         if !app.snap_enabled {
             app.snap_guide_x = .None
         }
         return true
     }
-    if hit_id == "tl/add-menu" {
-        app.add_menu_open = !app.add_menu_open
+    if hit_id == "tl/zoom-out" || hit_id == "tl/toolbar/zoom-out" || hit_id == "timeline/toolbar/zoom-out" {
+        tl_zoom_by(mut app, 0.7, .None)
         return true
     }
-    if hit_id == "tl/add/zoom" {
-        app.add_menu_open = false
-        app.add_zoom_at_playhead()
+    if hit_id == "tl/zoom-in" || hit_id == "tl/toolbar/zoom-in" || hit_id == "timeline/toolbar/zoom-in" {
+        tl_zoom_by(mut app, 1.4, .None)
         return true
     }
-    if hit_id == "tl/add/blur" {
-        app.add_menu_open = false
-        app.add_blur_at_playhead()
-        return true
-    }
-    if hit_id == "tl/add/cam" {
-        app.add_menu_open = false
-        app.add_camera_focus_at_playhead()
-        return true
-    }
-    if hit_id == "tl/add/caption" {
-        app.add_menu_open = false
-        app.add_caption_at_playhead()
-        return true
-    }
-    if hit_id == "tl/add/key" {
-        app.add_menu_open = false
-        app.add_keystroke_at_playhead()
-        return true
-    }
-    if app.add_menu_open {
-        app.add_menu_open = false
-    }
-
-    if hit_id == "tl/zoom-out" || hit_id == "tl/zoom-in" {
-        let pps = tl_safe_pps(app.timeline_px_per_sec)
-        let factor: f64 = if hit_id == "tl/zoom-out" { 0.75 } else { 1.35 }
-        let new_pps = tl_clamp_f64(pps * factor, TL_ZOOM_MIN_PPS, TL_ZOOM_MAX_PPS)
-        let lanes_w = app.timeline_canvas_rect.w
-        let center_off: f64 = if lanes_w > 1.0 { (lanes_w * 0.5).to_f64() } else { 300.0 }
-        let center_t = (app.timeline_scroll_x + center_off) / pps
-        app.timeline_px_per_sec = new_pps
-        app.timeline_scroll_x = std.f64.max(center_t * new_pps - center_off, 0.0)
-        return true
-    }
-    if hit_id == "tl/zoom-fit" {
-        let lanes_w = app.timeline_canvas_rect.w
-        let vis_w: f64 = if lanes_w > 24.0 { (lanes_w - 24.0).to_f64() } else { 800.0 }
-        let dur = std.f64.max(app.store.project().duration(), 1.0)
-        app.timeline_px_per_sec = tl_clamp_f64(vis_w / dur, TL_ZOOM_MIN_PPS, TL_ZOOM_MAX_PPS)
-        app.timeline_scroll_x = 0.0
+    if hit_id == "tl/zoom-fit" || hit_id == "tl/fit" || hit_id == "tl/toolbar/fit" || hit_id == "timeline/toolbar/fit" {
+        tl_fit_timeline(mut app)
         return true
     }
     if hit_id == "sl/tl/zoom" {
         let (track_x, track_w) = tl_zoom_slider_geom(app)
         let frac = if track_w > 0.0 { (mx - track_x) / track_w } else { 0.5 }
         app.timeline_px_per_sec = tl_pps_at_fraction(frac)
+        let dur = app.store.project().duration()
+        let lanes_w = app.timeline_canvas_rect.w
+        let max_s = tl_max_scroll_x(dur, app.timeline_px_per_sec, lanes_w.to_f64())
+        app.timeline_scroll_x = tl_clamp_f64(app.timeline_scroll_x, 0.0, max_s)
         app.drag = DragKind.Slider { id: "sl/tl/zoom", track_x, track_w }
         return true
     }
@@ -1225,7 +3043,7 @@ pub fn handle_timeline_mousedown(
         app.drag = DragKind.ResizeTimeline { start_y: my, orig_h: app.timeline_h }
         return true
     }
-    if hit_id == "tl/ruler" || hit_id == "tl/playhead" {
+    if hit_id == "tl/ruler" || hit_id == "tl/ruler-content" || hit_id == "tl/playhead" {
         app.audio_player.pause()
         app.transport.pause()
         tl_scrub_to(mut app, mx)
@@ -1234,30 +3052,25 @@ pub fn handle_timeline_mousedown(
         return true
     }
 
+    if hit_id == "tl/strip/video/add" || hit_id == "timeline/strip/video/add" {
+        tl_add_track(mut app, sf_core.TrackKind.Video)
+        return true
+    }
+    if hit_id == "tl/strip/audio/add" || hit_id == "timeline/strip/audio/add" {
+        tl_add_track(mut app, sf_core.TrackKind.Audio)
+        return true
+    }
+
     let mute_prefix = "tl/track/mute/"
     if hit_id.starts_with(mute_prefix) {
         let tid = hit_id[mute_prefix.len()..hit_id.len()].clone()
-        let proj = app.store.project_cloned()
-        for track in proj.tracks {
-            if track.id == tid {
-                let next = sf_core.update_track(proj, tid, sf_core.TrackPatch { muted: .Some(!track.muted) })
-                tl_commit_at(mut app, "Mute track", next, now_ms)
-                return true
-            }
-        }
+        tl_toggle_track_mute(mut app, tid)
         return true
     }
     let lock_prefix = "tl/track/lock/"
     if hit_id.starts_with(lock_prefix) {
         let tid = hit_id[lock_prefix.len()..hit_id.len()].clone()
-        let proj = app.store.project_cloned()
-        for track in proj.tracks {
-            if track.id == tid {
-                let next = sf_core.update_track(proj, tid, sf_core.TrackPatch { locked: .Some(!track.locked) })
-                tl_commit_at(mut app, "Lock track", next, now_ms)
-                return true
-            }
-        }
+        tl_toggle_track_lock(mut app, tid)
         return true
     }
 
@@ -1265,16 +3078,18 @@ pub fn handle_timeline_mousedown(
     if hit_id.starts_with(fade_in_prefix) {
         let cid = hit_id[fade_in_prefix.len()..hit_id.len()].clone()
         let proj_c = app.store.project_cloned()
-        let tr_ok: bool = true
-        match proj_c.find_track_of_clip(cid) {
-            .Some(tr) => tr_ok = !tr.locked,
-            .None => (),
+        let unlocked = true
+        match proj_c.find_track_of_clip(cid.clone()) {
+            .Some(tr) => unlocked = !tr.locked,
+            .None => unlocked = false,
         }
-        if proj_c.find_clip(cid) is .Some(c) {
-            app.select_context(.Some(.Clip(cid.clone())))
-            let is_audio = c.kind == sf_core.ClipKind.Audio
-            let orig_fade = if is_audio { c.fade_in } else { c.video_fade_in }
-            if tr_ok { app.drag = DragKind.FadeInClip { clip_id: cid, start_x: mx, orig_fade } }
+        if proj_c.find_clip(cid.clone()) is .Some(c) {
+            tl_select_clip_only(mut app, cid.clone())
+            let (fi, _) = tl_clip_fades(c)
+            if unlocked {
+                tl_begin_gesture(mut app)
+                app.drag = DragKind.FadeInClip { clip_id: cid, start_x: mx, orig_fade: fi }
+            }
         }
         return true
     }
@@ -1282,15 +3097,18 @@ pub fn handle_timeline_mousedown(
     if hit_id.starts_with(fade_out_prefix) {
         let cid = hit_id[fade_out_prefix.len()..hit_id.len()].clone()
         let proj_c = app.store.project_cloned()
-        let tr_ok: bool = true
-        match proj_c.find_track_of_clip(cid) {
-            .Some(tr) => tr_ok = !tr.locked,
-            .None => (),
+        let unlocked = true
+        match proj_c.find_track_of_clip(cid.clone()) {
+            .Some(tr) => unlocked = !tr.locked,
+            .None => unlocked = false,
         }
-        if proj_c.find_clip(cid) is .Some(c) {
-            app.select_context(.Some(.Clip(cid.clone())))
-            let orig_fade = if c.kind == sf_core.ClipKind.Audio { c.fade_out } else { c.video_fade_out }
-            if tr_ok { app.drag = DragKind.FadeOutClip { clip_id: cid, start_x: mx, orig_fade } }
+        if proj_c.find_clip(cid.clone()) is .Some(c) {
+            tl_select_clip_only(mut app, cid.clone())
+            let (_, fo) = tl_clip_fades(c)
+            if unlocked {
+                tl_begin_gesture(mut app)
+                app.drag = DragKind.FadeOutClip { clip_id: cid, start_x: mx, orig_fade: fo }
+            }
         }
         return true
     }
@@ -1298,21 +3116,22 @@ pub fn handle_timeline_mousedown(
     if hit_id.starts_with(trim_l_prefix) {
         let cid = hit_id[trim_l_prefix.len()..hit_id.len()].clone()
         let proj_c = app.store.project_cloned()
-        let tr_ok: bool = true
-        match proj_c.find_track_of_clip(cid) {
-            .Some(tr) => tr_ok = !tr.locked,
-            .None => (),
+        let unlocked = true
+        match proj_c.find_track_of_clip(cid.clone()) {
+            .Some(tr) => unlocked = !tr.locked,
+            .None => unlocked = false,
         }
-        if proj_c.find_clip(cid) is .Some(c) {
-            app.select_context(.Some(.Clip(cid.clone())))
-            if tr_ok {
-            app.drag = DragKind.TrimClipLeft {
-                clip_id: cid,
-                start_x: mx,
-                orig_start: c.start,
-                orig_dur: c.duration,
-                orig_src_in: c.source_in,
-            }
+        if proj_c.find_clip(cid.clone()) is .Some(c) {
+            tl_select_clip_only(mut app, cid.clone())
+            if unlocked {
+                tl_begin_gesture(mut app)
+                app.drag = DragKind.TrimClipLeft {
+                    clip_id: cid,
+                    start_x: mx,
+                    orig_start: c.start,
+                    orig_dur: c.duration,
+                    orig_src_in: c.source_in,
+                }
             }
         }
         return true
@@ -1321,14 +3140,17 @@ pub fn handle_timeline_mousedown(
     if hit_id.starts_with(trim_r_prefix) {
         let cid = hit_id[trim_r_prefix.len()..hit_id.len()].clone()
         let proj_c = app.store.project_cloned()
-        let tr_ok: bool = true
-        match proj_c.find_track_of_clip(cid) {
-            .Some(tr) => tr_ok = !tr.locked,
-            .None => (),
+        let unlocked = true
+        match proj_c.find_track_of_clip(cid.clone()) {
+            .Some(tr) => unlocked = !tr.locked,
+            .None => unlocked = false,
         }
-        if proj_c.find_clip(cid) is .Some(c) {
-            app.select_context(.Some(.Clip(cid.clone())))
-            if tr_ok { app.drag = DragKind.TrimClipRight { clip_id: cid, start_x: mx, orig_dur: c.duration } }
+        if proj_c.find_clip(cid.clone()) is .Some(c) {
+            tl_select_clip_only(mut app, cid.clone())
+            if unlocked {
+                tl_begin_gesture(mut app)
+                app.drag = DragKind.TrimClipRight { clip_id: cid, start_x: mx, orig_dur: c.duration }
+            }
         }
         return true
     }
@@ -1336,132 +3158,477 @@ pub fn handle_timeline_mousedown(
     if hit_id.starts_with(body_prefix) {
         let cid = hit_id[body_prefix.len()..hit_id.len()].clone()
         let proj = app.store.project_cloned()
-        if proj.find_clip(cid) is .Some(c) {
-            app.select_context(.Some(.Clip(cid.clone())))
-            let locked: bool = false
-            let tid: str = ""
-            match proj.find_track_of_clip(cid) {
-                .Some(tr) => {
-                    locked = tr.locked
-                    tid = tr.id.clone()
-                },
-                .None => locked = true,
+        if proj.find_clip(cid.clone()) is .Some(c) {
+            if app.ctrl_held {
+                tl_toggle_clip(mut app, cid.clone())
+                return true
             }
-            if !locked {
-                app.drag = DragKind.MoveClip { clip_id: cid, track_id: tid, start_x: mx, orig_start: c.start }
+            if app.shift_held {
+                tl_select_clip_range(mut app, proj.clone(), cid.clone())
+                return true
+            }
+            let keep_multi = tl_has_str(app.selected_clips.view_of(), cid.clone()) && app.selected_clips.len() > 1
+            if !keep_multi {
+                tl_select_clip_only(mut app, cid.clone())
+            }
+            let track = match proj.find_track_of_clip(cid.clone()) {
+                .Some(tr) => tr,
+                .None => sf_core.Track.default(),
+            }
+            if !track.locked {
+                tl_begin_gesture(mut app)
+                app.drag = DragKind.MoveClip {
+                    clip_id: cid,
+                    track_id: track.id.clone(),
+                    start_x: mx,
+                    orig_start: c.start,
+                }
             }
         }
         return true
     }
 
-    let zoom_prefix = "tl/zoom/"
-    if hit_id.starts_with(zoom_prefix) {
-        let zid = hit_id[zoom_prefix.len()..hit_id.len()].clone()
-        app.select_context(.Some(.Zoom(zid.clone())))
-        let proj_z = app.store.project()
-        if proj_z.zooms is .Some(zlist) {
-            for z in zlist {
-                if z.id == zid {
-                    app.drag = DragKind.DragZoom { zoom_id: zid.clone(), start_x: mx, orig_start: z.start, orig_end: z.end }
-                    break
-                }
+    // Effects / text segment blocks (body + trim handles).
+    match tl_parse_segment_hit(hit_id.clone()) {
+        .Some(parsed) => {
+            let tag = parsed.0
+            let edge = parsed.1
+            let id = parsed.2
+            let proj = app.store.project_cloned()
+            if edge == 0 && (app.ctrl_held || app.shift_held) {
+                tl_toggle_segment(mut app, tag, id)
+                return true
             }
-        }
-        return true
-    }
-    let blur_prefix = "tl/blur/"
-    if hit_id.starts_with(blur_prefix) {
-        let bid = hit_id[blur_prefix.len()..hit_id.len()].clone()
-        app.select_context(.Some(.Blur(bid.clone())))
-        let proj_b = app.store.project()
-        if proj_b.blurs is .Some(blist) {
-            for b in blist {
-                if b.id == bid {
-                    app.drag = DragKind.DragBlur { blur_id: bid.clone(), start_x: mx, orig_start: b.start }
-                    break
-                }
+            let bounds = match tl_segment_bounds(proj, tag, id.clone()) {
+                .Some(b) => b,
+                .None => return true,
             }
-        }
-        return true
+            tl_select_segment_only(mut app, tag, id.clone())
+            tl_begin_gesture(mut app)
+            let token = tl_seg_token(tag, edge, id.clone())
+            app.drag = DragKind.DragZoom {
+                zoom_id: token,
+                start_x: mx,
+                orig_start: bounds.0,
+                orig_end: bounds.1,
+            }
+            return true
+        },
+        .None => (),
     }
-    let cam_prefix = "tl/cam/"
-    if hit_id.starts_with(cam_prefix) {
-        let cid = hit_id[cam_prefix.len()..hit_id.len()].clone()
-        app.select_context(.Some(.CameraFocus(cid)))
-        return true
-    }
-    let caption_prefix = "tl/caption/"
-    if hit_id.starts_with(caption_prefix) {
-        let cid = hit_id[caption_prefix.len()..hit_id.len()].clone()
-        app.select_context(.Some(.Caption(cid)))
-        return true
-    }
-    let key_prefix = "tl/key/"
-    if hit_id.starts_with(key_prefix) {
-        let kid = hit_id[key_prefix.len()..hit_id.len()].clone()
-        app.select_context(.Some(.Keystroke(kid)))
+
+    if hit_id == "tl/lanes-bg" || hit_id == "timeline/lanes" || hit_id == "timeline/lanes-bg" {
+        let additive = app.ctrl_held || app.shift_held
+        tl_start_marquee(mut app, mx, my, additive)
         return true
     }
 
     false
 }
 
-// -- Drag update (pure; safe to call from any mouse-move loop) -------------------------------------
-
-priv fn tl_snap_for_drag(app: EditorApp, clip_id: Option<str>, raw_time: f64, dur: f64, is_move: bool) -> (f64, Option<f32>) {
-    if !app.snap_enabled {
-        return (raw_time, .None)
-    }
-    let proj = app.store.project_cloned()
-    let excluded: Vec<str> = []
-    match clip_id {
-        .Some(cid) => excluded.push(cid.clone()),
-        .None => (),
-    }
-    let targets = sf_engine.editor.collect_snap_targets(proj, excluded.view_of(), app.transport.time())
-    let pps = tl_safe_pps(app.timeline_px_per_sec)
-    let thresh = TL_SNAP_THRESHOLD_PX / pps
-    let snapped_t: f64 = 0.0
-    let guide_t: Option<f64> = .None
-    if is_move {
-        let res = sf_engine.editor.snap_move(raw_time, dur, targets.view_of(), thresh, .None)
-        snapped_t = res.start
-        guide_t = res.guide
-    } else {
-        let res = sf_engine.editor.snap_edge(raw_time, targets.view_of(), thresh, .None)
-        snapped_t = res.time
-        if res.target is .Some(t) {
-            guide_t = .Some(t.time)
+priv fn tl_toggle_lane_collapsed(mut app: EditorApp, key: str) {
+    let kept: Vec<str> = []
+    let found = false
+    for existing in app.timeline_collapsed_lanes {
+        let matches = if key == "effects" {
+            existing == "effects" || existing == "Effects"
+        } else {
+            existing == "text" || existing == "Text" || existing == "captions" || existing == "Captions"
+        }
+        if matches {
+            found = true
+        } else {
+            kept.push(existing.clone())
         }
     }
-    if guide_t is .Some(gt) {
-        (snapped_t, .Some(tl_screen_x_for_time(app, gt)))
+    if found {
+        app.timeline_collapsed_lanes = kept
     } else {
-        (snapped_t, .None)
+        app.timeline_collapsed_lanes = kept
+        app.timeline_collapsed_lanes.push(key.clone())
     }
 }
 
-priv fn tl_move_blur_pure(project: sf_core.Project, blur_id: str, new_start: f64) -> sf_core.Project {
-    let start = std.f64.max(new_start, 0.0)
-    let next = project.clone()
-    if project.blurs is .Some(list) {
-        let out_list = list.clone()
-        let found = false
-        for b in out_list {
-            if b.id == blur_id {
-                found = true
-            }
+// -- Drag update (pure; safe to call from any mouse-move loop) ------------------------------------
+
+priv fn tl_update_marquee(mut app: EditorApp, mx: f32, my: f32, additive: bool) {
+    app.marquee_cur_x = mx
+    app.marquee_cur_y = my
+    let proj = app.store.project_cloned()
+    let layout = tl_compute_layout(proj, app.timeline_collapsed_lanes.clone())
+    let lanes_y = app.timeline_canvas_rect.y
+    let lanes_h = app.timeline_canvas_rect.h
+    let rx = app.timeline_canvas_rect.x
+    let lanes_w = app.timeline_canvas_rect.w
+    let scroll_y = tl_clamp_f32(app.timeline_scroll_y, 0.0, (layout.total_height - lanes_h).max(0.0))
+    let pps = tl_safe_pps(app.timeline_px_per_sec)
+    let x0 = std.f32.max(std.f32.min(app.marquee_start_x, mx), rx)
+    let x1 = std.f32.max(std.f32.max(app.marquee_start_x, mx), x0)
+    let y0 = std.f32.min(app.marquee_start_y, my)
+    let y1 = std.f32.max(app.marquee_start_y, my)
+    let a = tl_raw_time_at_screen_x(app, x0)
+    let b = tl_raw_time_at_screen_x(app, x1)
+    let range = sf_engine.editor.TimeRange {
+        start: std.f64.min(a, b),
+        end: std.f64.max(a, b),
+    }
+    let hit_clips: Vec<str> = []
+    let hit_segments: Vec<str> = []
+    for track in proj.tracks.clone() {
+        let row = match tl_row_for_track(layout, track.clone()) {
+            .Some(r) => r,
+            .None => continue,
         }
-        if found {
-            for b in mut out_list {
-                if b.id == blur_id {
-                    b.start = start
+        let row_y = lanes_y + row.top - scroll_y
+        if row_y + row.height < y0 || row_y > y1 {
+            continue
+        }
+        for clip in track.clips {
+            if sf_engine.editor.clip_intersects_range(clip.start, clip.duration, range) {
+                if !tl_has_str(hit_clips.view_of(), clip.id.clone()) {
+                    hit_clips.push(clip.id.clone())
                 }
             }
-            next.blurs = .Some(out_list)
         }
     }
-    next
+    if !layout.effects_collapsed {
+        let eff_y = lanes_y - scroll_y
+        if !(eff_y + layout.effects_height < y0 || eff_y > y1) {
+            if proj.zooms is .Some(zs) {
+                for z in zs {
+                    if sf_engine.editor.clip_intersects_range(z.start, z.end - z.start, range) {
+                        if !tl_has_str(hit_segments.view_of(), z.id.clone()) {
+                            hit_segments.push(z.id.clone())
+                        }
+                    }
+                }
+            }
+            if proj.blurs is .Some(bs) {
+                for b in bs {
+                    if sf_engine.editor.clip_intersects_range(b.start, b.duration, range) {
+                        if !tl_has_str(hit_segments.view_of(), b.id.clone()) {
+                            hit_segments.push(b.id.clone())
+                        }
+                    }
+                }
+            }
+            for c in proj.camera_focus {
+                if sf_engine.editor.clip_intersects_range(c.start, c.end - c.start, range) {
+                    if !tl_has_str(hit_segments.view_of(), c.id.clone()) {
+                        hit_segments.push(c.id.clone())
+                    }
+                }
+            }
+        }
+    }
+    if !layout.text_collapsed {
+        let text_y = lanes_y + layout.text_top - scroll_y
+        if !(text_y + layout.text_height < y0 || text_y > y1) {
+            let (rows, row_count) = tl_pack_text_rows(proj)
+            let idx: u64 = 0
+            for c in proj.captions {
+                let pr = tl_text_pill_rect(rows[idx], row_count, layout.text_height)
+                let pill_top = text_y + pr.0
+                if !(pill_top + pr.1 < y0 || pill_top > y1)
+                    && sf_engine.editor.clip_intersects_range(c.start, c.end - c.start, range)
+                {
+                    if !tl_has_str(hit_segments.view_of(), c.id.clone()) {
+                        hit_segments.push(c.id.clone())
+                    }
+                }
+                idx += 1
+            }
+            if proj.keystrokes is .Some(ks) {
+                for k in ks {
+                    let pr = tl_text_pill_rect(rows[idx], row_count, layout.text_height)
+                    let pill_top = text_y + pr.0
+                    if !(pill_top + pr.1 < y0 || pill_top > y1)
+                        && sf_engine.editor.clip_intersects_range(k.start, k.end - k.start, range)
+                    {
+                        if !tl_has_str(hit_segments.view_of(), k.id.clone()) {
+                            hit_segments.push(k.id.clone())
+                        }
+                    }
+                    idx += 1
+                }
+            }
+        }
+    }
+    let next_clips: Vec<str> = []
+    let next_segments: Vec<str> = []
+    if additive {
+        for id in app.selected_clips {
+            if !tl_has_str(next_clips.view_of(), id.clone()) {
+                next_clips.push(id.clone())
+            }
+        }
+        for id in app.selected_segments {
+            if !tl_has_str(next_segments.view_of(), id.clone()) {
+                next_segments.push(id.clone())
+            }
+        }
+        for id in hit_clips {
+            if !tl_has_str(next_clips.view_of(), id.clone()) {
+                next_clips.push(id.clone())
+            }
+        }
+        for id in hit_segments {
+            if !tl_has_str(next_segments.view_of(), id.clone()) {
+                next_segments.push(id.clone())
+            }
+        }
+    } else {
+        for id in hit_clips {
+            next_clips.push(id.clone())
+        }
+        for id in hit_segments {
+            next_segments.push(id.clone())
+        }
+    }
+    app.selected_clips = next_clips
+    app.selected_segments = next_segments
+    if app.selected_clips.len() > 0 {
+        let primary = app.selected_clips[0].clone()
+        app.context = .Some(.Clip(primary.clone()))
+        app.store.select_clip(.Some(primary))
+    } else if app.selected_segments.len() > 0 {
+        let first = app.selected_segments[0].clone()
+        match tl_context_for_segment(proj.clone(), first) {
+            .Some(ctx) => app.context = .Some(ctx),
+            .None => app.context = .None,
+        }
+        app.store.select_clip(.None)
+    } else {
+        app.context = .None
+        app.store.select_clip(.None)
+    }
+    let _ = pps
+    let _ = lanes_w
+}
+
+priv fn tl_drop_target_track(
+    app: EditorApp,
+    proj: sf_core.Project,
+    layout: TlLayout,
+    lanes_y: f32,
+    scroll_y: f32,
+) -> str {
+    match app.drag {
+        .MoveClip { clip_id, track_id, .. } => {
+            if clip_id == TL_MARQUEE_SENTINEL {
+                return ""
+            }
+            if app.selected_clips.len() > 1 {
+                return ""
+            }
+            let clip = match proj.find_clip(clip_id.clone()) {
+                .Some(c) => c,
+                .None => return "",
+            };
+            let want_kind = if clip.kind == sf_core.ClipKind.Audio {
+                sf_core.TrackKind.Audio
+            } else {
+                sf_core.TrackKind.Video
+            };
+            let my = app.mouse_y;
+            for row in layout.rows {
+                let top = lanes_y + row.top - scroll_y;
+                if my >= top && my < top + row.height && row.kind == want_kind {
+                    let track = match tl_find_track(proj, row.track_id.clone()) {
+                        .Some(t) => t,
+                        .None => continue,
+                    };
+                    if track.locked {
+                        continue
+                    }
+                    if row.track_id != track_id {
+                        return row.track_id.clone()
+                    }
+                }
+            }
+            ""
+        },
+        _ => "",
+    }
+}
+
+priv fn tl_move_clip_drag(
+    mut app: EditorApp,
+    clip_id: str,
+    source_track_id: str,
+    start_x: f32,
+    orig_start: f64,
+    mx: f32,
+    my: f32,
+) {
+    app.mouse_y = my
+    let pps = tl_safe_pps(app.timeline_px_per_sec)
+    let proj = app.store.project_cloned()
+    let duration = tl_find_clip_duration(proj.clone(), clip_id.clone())
+    let clip_kind = sf_core.ClipKind.Screen
+    if proj.find_clip(clip_id.clone()) is .Some(c) {
+        duration = c.duration
+        clip_kind = c.kind
+    }
+    let multi = app.selected_clips.len() > 1 && tl_has_str(app.selected_clips.view_of(), clip_id.clone())
+    let raw_start = orig_start + (mx - start_x).to_f64() / pps
+    let excluded: Vec<str> = []
+    if multi {
+        for id in app.selected_clips {
+            excluded.push(id.clone())
+        }
+    } else {
+        excluded.push(clip_id.clone())
+    }
+    let snapped = tl_snap_move(app, proj.clone(), excluded, raw_start, duration)
+    let new_start = snapped.0
+    app.snap_guide_x = snapped.1
+    if new_start.is_nan() {
+        return
+    }
+    let want_kind = if clip_kind == sf_core.ClipKind.Audio {
+        sf_core.TrackKind.Audio
+    } else {
+        sf_core.TrackKind.Video
+    }
+    let layout = tl_compute_layout(proj.clone(), app.timeline_collapsed_lanes.clone())
+    let lanes_y = app.timeline_canvas_rect.y
+    let scroll_y = app.timeline_scroll_y
+    let target_row = if multi {
+        source_track_id.clone()
+    } else {
+        let found = ""
+        for row in layout.rows {
+            let top = lanes_y + row.top - scroll_y
+            if my >= top && my < top + row.height && row.kind == want_kind {
+                let track = match tl_find_track(proj, row.track_id.clone()) {
+                    .Some(t) => t,
+                    .None => continue,
+                }
+                if !track.locked {
+                    found = row.track_id.clone()
+                    break
+                }
+            }
+        }
+        if found.is_empty() { source_track_id.clone() } else { found }
+    }
+    let next = proj.clone()
+    if multi {
+        // Shift every selected unlocked clip by the same delta.
+        let current_drag_start = match proj.find_clip(clip_id.clone()) {
+            .Some(c) => c.start,
+            .None => orig_start,
+        }
+        let delta = new_start - current_drag_start
+        for id in app.selected_clips.clone() {
+            let member = match proj.find_clip(id.clone()) {
+                .Some(c) => c,
+                .None => continue,
+            }
+            let tr = match proj.find_track_of_clip(id.clone()) {
+                .Some(t) => t,
+                .None => continue,
+            }
+            if tr.locked {
+                continue
+            }
+            let ns = std.f64.max(member.start + delta, 0.0)
+            next = sf_core.move_clip(next, id.clone(), tr.id.clone(), ns)
+        }
+    } else {
+        next = sf_core.move_clip(next, clip_id.clone(), target_row.clone(), new_start)
+    }
+    tl_commit_pure(mut app, "Move clip", next)
+}
+
+priv fn tl_trim_clip_drag(
+    mut app: EditorApp,
+    clip_id: str,
+    is_start: bool,
+    start_x: f32,
+    orig_start: f64,
+    orig_dur: f64,
+    mx: f32,
+) {
+    let pps = tl_safe_pps(app.timeline_px_per_sec)
+    let proj = app.store.project_cloned()
+    let raw = if is_start {
+        orig_start + (mx - start_x).to_f64() / pps
+    } else {
+        let cur_start = match proj.find_clip(clip_id.clone()) {
+            .Some(c) => c.start,
+            .None => orig_start,
+        }
+        cur_start + orig_dur + (mx - start_x).to_f64() / pps
+    }
+    let excluded: Vec<str> = []
+    excluded.push(clip_id.clone())
+    let snapped = tl_snap_edge(app, proj.clone(), excluded, raw, true)
+    app.snap_guide_x = snapped.1
+    let edge = if is_start { sf_core.TrimEdge.Start } else { sf_core.TrimEdge.End }
+    let next = sf_core.trim_clip(proj, clip_id.clone(), edge, snapped.0)
+    tl_commit_pure(mut app, "Trim clip", next)
+}
+
+priv fn tl_fade_drag(
+    mut app: EditorApp,
+    clip_id: str,
+    is_in: bool,
+    start_x: f32,
+    orig_fade: f64,
+    mx: f32,
+) {
+    let pps = tl_safe_pps(app.timeline_px_per_sec)
+    let proj = app.store.project_cloned()
+    if proj.find_clip(clip_id.clone()) is .Some(c) {
+        let (fi, fo) = tl_clip_fades(c)
+        let other = if is_in { fo } else { fi }
+        let raw = if is_in {
+            orig_fade + (mx - start_x).to_f64() / pps
+        } else {
+            orig_fade - (mx - start_x).to_f64() / pps
+        }
+        let nf = sf_engine.editor.clamp_fade(raw, c.duration, other)
+        let fades = if is_in {
+            sf_core.ClipFades { fade_in: .Some(nf), fade_out: .None }
+        } else {
+            sf_core.ClipFades { fade_in: .None, fade_out: .Some(nf) }
+        }
+        let next = sf_core.set_clip_fades(proj, clip_id.clone(), fades)
+        tl_commit_pure(mut app, "Fade clip", next)
+    }
+}
+
+priv fn tl_segment_drag(
+    mut app: EditorApp,
+    tag: str,
+    edge: i32,
+    id: str,
+    start_x: f32,
+    orig_start: f64,
+    orig_end: f64,
+    mx: f32,
+) {
+    let pps = tl_safe_pps(app.timeline_px_per_sec)
+    let proj = app.store.project_cloned()
+    let duration = std.f64.max(orig_end - orig_start, 0.1)
+    let dx = (mx - start_x).to_f64() / pps
+    if edge == 0 {
+        let raw = orig_start + dx
+        let excluded: Vec<str> = []
+        let snapped = tl_snap_move(app, proj.clone(), excluded, raw, duration)
+        app.snap_guide_x = snapped.1
+        let next = tl_move_segment(proj, tag, id.clone(), snapped.0)
+        tl_commit_pure(mut app, "Move segment", next)
+    } else {
+        let raw = if edge == 2 { orig_end + dx } else { orig_start + dx }
+        let excluded: Vec<str> = []
+        let snapped = tl_snap_edge(app, proj.clone(), excluded, raw, true)
+        app.snap_guide_x = snapped.1
+        let next = tl_trim_segment(proj, tag, id.clone(), edge, snapped.0)
+        tl_commit_pure(mut app, "Trim segment", next)
+    }
 }
 
 pub fn handle_timeline_drag(mut app: EditorApp, mx: f32, my: f32) -> bool {
@@ -1475,100 +3642,73 @@ pub fn handle_timeline_drag(mut app: EditorApp, mx: f32, my: f32) -> bool {
             app.transport.seek(t)
             app.dirty_preview = true
             true
-        }
+        },
         .ResizeTimeline { start_y, orig_h } => {
             let raw_h = orig_h + (start_y - my)
             app.timeline_h = tl_clamp_f32(raw_h, M_TIMELINE_MIN, M_TIMELINE_MAX)
             true
-        }
+        },
         .Slider { id, track_x, track_w } => {
             if id == "sl/tl/zoom" {
                 let frac = if track_w > 0.0 { (mx - track_x) / track_w } else { 0.5 }
                 app.timeline_px_per_sec = tl_pps_at_fraction(frac)
+                let dur = app.store.project().duration()
+                let lanes_w = app.timeline_canvas_rect.w
+                let max_s = tl_max_scroll_x(dur, app.timeline_px_per_sec, lanes_w.to_f64())
+                app.timeline_scroll_x = tl_clamp_f64(app.timeline_scroll_x, 0.0, max_s)
             }
             true
-        }
+        },
         .MoveClip { clip_id, track_id, start_x, orig_start } => {
-            let pps = tl_safe_pps(app.timeline_px_per_sec)
-            let raw_start = std.f64.max(orig_start + (mx - start_x).to_f64() / pps, 0.0)
-            let proj = app.store.project_cloned()
-            let dur = tl_find_clip_duration(proj, clip_id)
-            let (snapped_start, guide) = tl_snap_for_drag(app, .Some(clip_id.clone()), raw_start, dur, true)
-            app.snap_guide_x = guide
-            let next = sf_core.move_clip(proj, clip_id, track_id, snapped_start)
-            tl_commit_pure(mut app, "Move clip", next)
+            if clip_id == TL_MARQUEE_SENTINEL {
+                let additive = track_id == "add"
+                tl_update_marquee(mut app, mx, my, additive)
+                return true
+            }
+            tl_move_clip_drag(mut app, clip_id, track_id, start_x, orig_start, mx, my)
             true
-        }
-        .TrimClipLeft { clip_id, start_x, orig_start, orig_dur, orig_src_in } => {
-            let _ = orig_dur
-            let _ = orig_src_in
-            let pps = tl_safe_pps(app.timeline_px_per_sec)
-            let raw_t = std.f64.max(orig_start + (mx - start_x).to_f64() / pps, 0.0)
-            let (snapped_t, guide) = tl_snap_for_drag(app, .Some(clip_id.clone()), raw_t, 0.0, false)
-            app.snap_guide_x = guide
-            let proj = app.store.project_cloned()
-            let next = sf_core.trim_clip(proj, clip_id, sf_core.TrimEdge.Start, snapped_t)
-            tl_commit_pure(mut app, "Trim clip", next)
+        },
+        .TrimClipLeft { clip_id, start_x, orig_start, orig_dur, .. } => {
+            tl_trim_clip_drag(mut app, clip_id, true, start_x, orig_start, orig_dur, mx)
             true
-        }
+        },
         .TrimClipRight { clip_id, start_x, orig_dur } => {
-            let pps = tl_safe_pps(app.timeline_px_per_sec)
-            let proj = app.store.project_cloned()
-            let orig_start: f64 = 0.0
-            if proj.find_clip(clip_id) is .Some(c) {
-                orig_start = c.start
+            let orig_start = match app.store.project().find_clip(clip_id.clone()) {
+                .Some(c) => c.start,
+                .None => 0.0,
             }
-            let raw_t = std.f64.max(orig_start + orig_dur + (mx - start_x).to_f64() / pps, 0.0)
-            let (snapped_t, guide) = tl_snap_for_drag(app, .Some(clip_id.clone()), raw_t, 0.0, false)
-            app.snap_guide_x = guide
-            let next = sf_core.trim_clip(proj, clip_id, sf_core.TrimEdge.End, snapped_t)
-            tl_commit_pure(mut app, "Trim clip", next)
+            tl_trim_clip_drag(mut app, clip_id, false, start_x, orig_start, orig_dur, mx)
             true
-        }
+        },
         .FadeInClip { clip_id, start_x, orig_fade } => {
-            let pps = tl_safe_pps(app.timeline_px_per_sec)
-            let proj = app.store.project_cloned()
-            if proj.find_clip(clip_id) is .Some(c) {
-                let (_, fo_s) = tl_clip_fades(c)
-                let raw_f = orig_fade + (mx - start_x).to_f64() / pps
-                let nf = sf_engine.editor.clamp_fade(raw_f, c.duration, fo_s)
-                let next = sf_core.set_clip_fades(proj, clip_id, sf_core.ClipFades { fade_in: .Some(nf), fade_out: .None })
-                tl_commit_pure(mut app, "Fade clip", next)
-            }
+            tl_fade_drag(mut app, clip_id, true, start_x, orig_fade, mx)
             true
-        }
+        },
         .FadeOutClip { clip_id, start_x, orig_fade } => {
-            let pps = tl_safe_pps(app.timeline_px_per_sec)
-            let proj = app.store.project_cloned()
-            if proj.find_clip(clip_id) is .Some(c) {
-                let (fi_s, _) = tl_clip_fades(c)
-                let raw_f = orig_fade - (mx - start_x).to_f64() / pps
-                let nf = sf_engine.editor.clamp_fade(raw_f, c.duration, fi_s)
-                let next = sf_core.set_clip_fades(proj, clip_id, sf_core.ClipFades { fade_in: .None, fade_out: .Some(nf) })
-                tl_commit_pure(mut app, "Fade clip", next)
-            }
+            tl_fade_drag(mut app, clip_id, false, start_x, orig_fade, mx)
             true
-        }
+        },
         .DragZoom { zoom_id, start_x, orig_start, orig_end } => {
-            let pps = tl_safe_pps(app.timeline_px_per_sec)
-            let raw_start = orig_start + (mx - start_x).to_f64() / pps
-            let (snapped_start, guide) = tl_snap_for_drag(app, .None, raw_start, orig_end - orig_start, false)
-            app.snap_guide_x = guide
-            let proj = app.store.project_cloned()
-            let next = sf_engine.editor.move_zoom(proj, zoom_id, snapped_start)
-            tl_commit_pure(mut app, "Move zoom", next)
+            let parsed = tl_parse_seg_token(zoom_id)
+            tl_segment_drag(mut app, parsed.0, parsed.1, parsed.2, start_x, orig_start, orig_end, mx)
             true
-        }
+        },
         .DragBlur { blur_id, start_x, orig_start } => {
-            let pps = tl_safe_pps(app.timeline_px_per_sec)
-            let raw_start = orig_start + (mx - start_x).to_f64() / pps
-            let (snapped_start, guide) = tl_snap_for_drag(app, .None, raw_start, 0.0, false)
-            app.snap_guide_x = guide
+            let encoded = blur_id.len() >= 2 && blur_id.byte(0) == 98u8 && blur_id.byte(1) >= 48u8 && blur_id.byte(1) <= 50u8
+            let parsed: (str, i32, str) = if encoded {
+                tl_parse_seg_token(blur_id.clone())
+            } else {
+                let fallback: str = "${blur_id}"
+                ("b", 0, fallback)
+            }
             let proj = app.store.project_cloned()
-            let next = tl_move_blur_pure(proj, blur_id, snapped_start)
-            tl_commit_pure(mut app, "Move blur", next)
+            let bounds = match tl_segment_bounds(proj, parsed.0.clone(), parsed.2.clone()) {
+                .Some(b) => b,
+                .None => (orig_start, orig_start),
+            }
+            tl_segment_drag(mut app, parsed.0, parsed.1, parsed.2, start_x, orig_start, bounds.1, mx)
             true
-        }
+        },
         _ => false,
     }
 }
@@ -1576,13 +3716,25 @@ pub fn handle_timeline_drag(mut app: EditorApp, mx: f32, my: f32) -> bool {
 // -- Wheel / scroll -------------------------------------------------------------------------------
 
 pub fn handle_timeline_scroll(mut app: EditorApp, dx: f32, dy: f32, ctrl: bool) {
+    tl_normalize_default_pps(mut app)
+    let pps = tl_safe_pps(app.timeline_px_per_sec)
+    let duration = app.store.project().duration()
+    let proj = app.store.project_cloned()
+    let layout = tl_compute_layout(proj, app.timeline_collapsed_lanes.clone())
+    app.timeline_content_h = layout.total_height
+    let lanes_w = if app.timeline_canvas_rect.w > 1.0 { app.timeline_canvas_rect.w } else { 800.0 }
+    let viewport_h = if app.timeline_canvas_rect.h > 1.0 {
+        app.timeline_canvas_rect.h
+    } else {
+        std.f32.max(app.timeline_h - M_TOOLBAR_H - M_RULER_H, 1.0)
+    };
     if ctrl {
-        let delta = if dx.abs() > 0.0001 { dx } else { dy }
+        let delta = if dy.abs() > 0.0001 { dy } else { dx }
         if delta.abs() < 0.0001 {
             return
         }
         let factor = std.f64.exp(-delta.to_f64() * 0.0025)
-        let old_pps = tl_clamp_f64(tl_safe_pps(app.timeline_px_per_sec), TL_ZOOM_MIN_PPS, TL_ZOOM_MAX_PPS)
+        let old_pps = tl_clamp_f64(pps, TL_ZOOM_MIN_PPS, TL_ZOOM_MAX_PPS)
         let new_pps = tl_clamp_f64(old_pps * factor, TL_ZOOM_MIN_PPS, TL_ZOOM_MAX_PPS)
         let canvas_x = app.timeline_canvas_rect.x
         let canvas_w = app.timeline_canvas_rect.w
@@ -1592,13 +3744,22 @@ pub fn handle_timeline_scroll(mut app: EditorApp, dx: f32, dy: f32, ctrl: bool) 
         }
         let anchor_t = (app.timeline_scroll_x + anchor_off) / old_pps
         app.timeline_px_per_sec = new_pps
-        app.timeline_scroll_x = std.f64.max(anchor_t * new_pps - anchor_off, 0.0)
-    } else {
-        let d = if dx.abs() > 0.0001 { dx } else { dy }
-        let pps = tl_safe_pps(app.timeline_px_per_sec)
-        let lanes_w = app.timeline_canvas_rect.w.to_f64()
-        let dur = app.store.project().duration()
-        let max_scroll = std.f64.max(dur * pps + 320.0 - lanes_w, 0.0)
-        app.timeline_scroll_x = tl_clamp_f64(app.timeline_scroll_x + d.to_f64(), 0.0, max_scroll)
+        let max_s = tl_max_scroll_x(duration, new_pps, canvas_w.to_f64())
+        app.timeline_scroll_x = tl_clamp_f64(anchor_t * new_pps - anchor_off, 0.0, max_s)
+        return
+    }
+    if app.shift_held {
+        let delta = if dy.abs() > 0.0001 { dy } else { dx }
+        let max_s = tl_max_scroll_x(duration, pps, lanes_w.to_f64())
+        app.timeline_scroll_x = tl_clamp_f64(app.timeline_scroll_x + delta.to_f64(), 0.0, max_s)
+        return
+    }
+    // Trackpad / wheel: horizontal `dx` scrolls time, vertical `dy` scrolls lanes.
+    if dx.abs() > 0.0001 {
+        let max_s = tl_max_scroll_x(duration, pps, lanes_w.to_f64())
+        app.timeline_scroll_x = tl_clamp_f64(app.timeline_scroll_x + dx.to_f64(), 0.0, max_s)
+    }
+    if dy.abs() > 0.0001 {
+        app.timeline_scroll_y = tl_clamp_scroll_y(app.timeline_scroll_y + dy, layout.total_height, viewport_h)
     }
 }

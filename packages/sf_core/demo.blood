@@ -48,7 +48,10 @@ pub fn create_empty_project_at(name: str, now: str) -> Project {
     project.created_at = now.clone()
     project.updated_at = now.clone()
     project.background = default_factory_background()
-    project.tracks = [create_track(TrackKind.Video, 1, .None)]
+    project.tracks = [
+        create_track(TrackKind.Video, 1, .None),
+        create_track(TrackKind.Audio, 1, .None),
+    ]
     project
 }
 

@@ -29,6 +29,11 @@ pub const KEY_UP: i32 = 0xff52
 pub const KEY_RIGHT: i32 = 0xff53
 pub const KEY_DOWN: i32 = 0xff54
 pub const KEY_RETURN: i32 = 0xff0d
+pub const KEY_C: i32 = 0x0063
+pub const KEY_I: i32 = 0x0069
+pub const KEY_J: i32 = 0x006a
+pub const KEY_O: i32 = 0x006f
+pub const KEY_V: i32 = 0x0076
 pub const KEY_E: i32 = 0x0065
 pub const KEY_K: i32 = 0x006b
 pub const KEY_R: i32 = 0x0072
@@ -36,6 +41,8 @@ pub const KEY_S: i32 = 0x0073
 pub const KEY_Y: i32 = 0x0079
 pub const KEY_Z: i32 = 0x007a
 pub const KEY_B: i32 = 0x0062
+pub const KEY_COMMA: i32 = 0x002c
+pub const KEY_SLASH: i32 = 0x002f
 pub const KEY_F12: i32 = 0xffc9
 
 priv const SHELL_TL_COLLAPSED_H: f32 = 30.0
@@ -197,7 +204,10 @@ priv fn sh_handle_cursor(idx: i32) -> i32 {
     if idx == 1 || idx == 5 { CURSOR_NS_RESIZE } else { CURSOR_EW_RESIZE }
 }
 
-priv fn sh_close_dialogs(mut app: EditorApp) {
+priv fn sh_close_dialogs(mut app: EditorApp, now_ms: f64) needs { std.sys.Fs, std.sys.Clock, sf_io.CapRaw } {
+    if app.voiceover_ui.open {
+        app.cancel_voiceover(now_ms)
+    }
     app.project_menu_open = false
     app.export_ui.open = false
     app.recorder_ui.setup_open = false
@@ -205,6 +215,46 @@ priv fn sh_close_dialogs(mut app: EditorApp) {
     app.cheatsheet_open = false
     app.palette_ui.open = false
     app.add_menu_open = false
+    app.settings_open = false
+    app.palette_ui.query = ""
+    app.palette_ui.selected_idx = 0
+    app.youtube_ui.open = false
+    app.youtube_ui.phase = 0
+    app.youtube_ui.stage = ""
+    app.youtube_ui.detail = ""
+    app.youtube_ui.progress = 0.0
+    app.youtube_ui.error = ""
+    app.focused_input = ""
+}
+
+priv fn sh_any_dialog_open(app: EditorApp) -> bool {
+    app.palette_ui.open
+        || app.youtube_ui.open
+        || app.voiceover_ui.open
+        || app.settings_open
+        || app.export_ui.open
+        || app.captions_ui.open
+        || app.recorder_ui.setup_open
+        || app.project_menu_open
+        || app.cheatsheet_open
+}
+
+priv fn sh_recorder_active(app: EditorApp) -> bool needs { sf_io.CapRaw } {
+    app.recorder_ui.recording
+        || app.recorder_ui.countdown_end_ms > 0.0
+        || app.live_recorder.is_active()
+}
+
+priv fn sh_blend_rgba(fg: u32, bg: u32, t: f32) -> u32 {
+    let tt = sh_clampf(t, 0.0, 1.0)
+    let a = ((fg >> 24) & 0xffu32).to_f32() * tt + ((bg >> 24) & 0xffu32).to_f32() * (1.0 - tt)
+    let r = ((fg >> 16) & 0xffu32).to_f32() * tt + ((bg >> 16) & 0xffu32).to_f32() * (1.0 - tt)
+    let g = ((fg >> 8) & 0xffu32).to_f32() * tt + ((bg >> 8) & 0xffu32).to_f32() * (1.0 - tt)
+    let b = (fg & 0xffu32).to_f32() * tt + (bg & 0xffu32).to_f32() * (1.0 - tt)
+    (a.round().to_u32() << 24)
+        | (r.round().to_u32() << 16)
+        | (g.round().to_u32() << 8)
+        | b.round().to_u32()
 }
 
 priv fn sh_selected_clip_id(app: EditorApp) -> str {
@@ -233,21 +283,21 @@ priv fn sh_draw_toggle_media_btn(
     let bg = if hovered { PAL_RAISED } else { PAL_TRANSPARENT }
     gfx_fill_rect(gfx, x, y, size, size, 7.0, bg)
     let icon_sz: f32 = 16.0
-    let col = if collapsed { PAL_GHOST } else if hovered { PAL_INK } else { PAL_MUTED }
+    let base_col = if hovered { PAL_INK } else { PAL_MUTED }
+    let col = if collapsed { with_opacity(base_col, 0.6) } else { base_col }
     gfx_draw_icon(gfx, ICON_PANEL_LEFT, x + (size - icon_sz) * 0.5, y + (size - icon_sz) * 0.5, icon_sz, col)
-    hits.add(HitZone {
-        id: "hdr/toggle-media",
-        kind: "button",
-        label: "Toggle options panel",
+    hits.add_btn(
+        "hdr/toggle-media",
+        "button",
+        "Options panel",
         x,
         y,
-        w: size,
-        h: size,
-        z: SHELL_Z_HEADER,
-        cursor: CURSOR_POINTER,
-        selected: !collapsed,
-        clickable: true,
-    })
+        size,
+        size,
+        SHELL_Z_HEADER,
+        CURSOR_POINTER,
+        !collapsed,
+    )
 }
 
 priv fn sh_draw_rec_button(
@@ -286,16 +336,62 @@ priv fn sh_draw_rec_button(
         PAL_INK,
         ALIGN_LEFT,
     )
-    gfx_fill_circle(gfx, sx + icon_sz + 5.0 + text_w + 8.0 + dot_r, y + h * 0.5, dot_r, PAL_DANGER)
+    gfx_fill_circle(gfx, sx + icon_sz + 5.0 + text_w + 8.0 + dot_r, y + h * 0.5, dot_r, with_alpha(PAL_DANGER, 0x73u8))
 
     hits.add(HitZone {
-        id: "hdr/record",
+        id: "recorder/settings",
         kind: "button",
-        label: "Record",
+        label: "Record screen",
         x,
         y,
         w,
         h,
+        z: SHELL_Z_HEADER,
+        cursor: CURSOR_POINTER,
+        selected: false,
+        clickable: true,
+    })
+    sh_add_static_zone(mut hits, "hdr/record", "button", "Record screen", x, y, w, h)
+}
+
+priv fn sh_draw_strip_btn(
+    gfx: GfxCanvas,
+    mut hits: HitList,
+    id: str,
+    label: str,
+    x: f32,
+    y: f32,
+    size: f32,
+    icon_id: i32,
+    mx: f32,
+    my: f32,
+) needs { GfxRaw } {
+    let hovered = is_hovered(mx, my, x, y, size, size)
+    if hovered {
+        gfx_fill_rect(gfx, x, y, size, size, 7.0, PAL_HOVER)
+    }
+    if icon_id >= 0 {
+        let icon_sz: f32 = 14.0
+        gfx_draw_icon(
+            gfx,
+            icon_id,
+            x + (size - icon_sz) * 0.5,
+            y + (size - icon_sz) * 0.5,
+            icon_sz,
+            if hovered { PAL_INK } else { PAL_MUTED },
+        )
+    } else {
+        let sq: f32 = 8.0
+        gfx_fill_rect(gfx, x + (size - sq) * 0.5, y + (size - sq) * 0.5, sq, sq, 1.5, if hovered { PAL_DANGER } else { PAL_DANGER_INK })
+    }
+    hits.add(HitZone {
+        id: id.clone(),
+        kind: "button",
+        label: label.clone(),
+        x,
+        y,
+        w: size,
+        h: size,
         z: SHELL_Z_HEADER,
         cursor: CURSOR_POINTER,
         selected: false,
@@ -307,29 +403,102 @@ priv fn sh_draw_header_live_strip(
     gfx: GfxCanvas,
     mut hits: HitList,
     app: EditorApp,
-    x: f32,
+    right_x: f32,
     y: f32,
     mx: f32,
     my: f32,
-) needs { GfxRaw, sf_io.CapRaw } {
-    let sw: f32 = 248.0
+) -> f32 needs { GfxRaw, sf_io.CapRaw } {
     let sh: f32 = 30.0
-    gfx_fill_rect(gfx, x, y, sw, sh, 8.0, PAL_PANEL_RAISED)
-    gfx_stroke_rect(gfx, x, y, sw, sh, 8.0, 1.0, PAL_LINE_STRONG)
-
     let paused = app.recorder_ui.paused
-    let dot_col = if paused { PAL_WARNING } else { PAL_DANGER }
-    gfx_fill_circle(gfx, x + 12.0, y + sh * 0.5, 3.5, dot_col)
+    let counting = app.recorder_ui.countdown_end_ms > 0.0
+    let elapsed_txt = sf_io.capture.format_elapsed(app.live_recorder.elapsed())
+    let countdown_txt = if app.recorder_ui.countdown_secs > 0 {
+        "${app.recorder_ui.countdown_secs}s"
+    } else {
+        "Go"
+    }
+    let (dot_col, state_label, state_col, clock_txt) = if paused {
+        (PAL_WARNING, "PAUSE", PAL_WARNING, elapsed_txt)
+    } else if counting {
+        (PAL_STEEL, "READY", PAL_MUTED, countdown_txt)
+    } else {
+        (PAL_DANGER, "REC", PAL_DANGER_INK, elapsed_txt)
+    }
+    let state_w = gfx_measure_text(gfx, state_label, FONT_GEIST, 11.0, WEIGHT_SEMIBOLD)
+    let clock_w = gfx_measure_text(gfx, clock_txt, FONT_MONO, 11.0, WEIGHT_MEDIUM)
+    let btn: f32 = 24.0
+    let sw = 8.0 + 6.0 + 7.0 + state_w + 7.0 + clock_w + 7.0 + 1.0 + 7.0 + btn + 4.0 + btn + 4.0 + btn + 8.0
+    let x = right_x - sw
+    let group_label = if paused { "Recording paused" } else { "Recording in progress" }
+    sh_add_static_zone(mut hits, "recorder/strip", "group", group_label, x, y, sw, sh)
+    gfx_fill_rect(gfx, x, y, sw, sh, 7.0, PAL_PANEL_RAISED)
+    gfx_stroke_rect(gfx, x, y, sw, sh, 7.0, 1.0, PAL_LINE_STRONG)
 
-    let pause_label = if paused { "Resume" } else { "Pause" }
+    let cx = x + 8.0
+    gfx_fill_circle(gfx, cx + 3.0, y + sh * 0.5, 3.0, dot_col)
+    cx += 6.0 + 7.0
+    gfx_draw_text(gfx, state_label, cx, sh_text_y(y, sh, 11.0), state_w + 2.0, FONT_GEIST, 11.0, WEIGHT_SEMIBOLD, state_col, ALIGN_LEFT)
+    cx += state_w + 7.0
+    gfx_draw_text(gfx, clock_txt, cx, sh_text_y(y, sh, 11.0), clock_w + 2.0, FONT_MONO, 11.0, WEIGHT_MEDIUM, PAL_INK, ALIGN_LEFT)
+    cx += clock_w + 7.0
+    gfx_fill_rect(gfx, cx, y + 7.5, 1.0, 15.0, 0.0, PAL_LINE)
+    cx += 1.0 + 7.0
+
+    let pause_label = if paused { "Resume recording" } else { "Pause recording" }
     let pause_icon = if paused { ICON_PLAY } else { ICON_PAUSE }
-    w_button(gfx, mut hits, "rec/pause", x + 21.0, y + 3.0, 82.0, 24.0, pause_icon, pause_label, 2, true, SHELL_Z_HEADER, mx, my)
+    sh_draw_strip_btn(gfx, mut hits, "rec/pause", pause_label, cx, y + (sh - btn) * 0.5, btn, pause_icon, mx, my)
+    cx += btn + 4.0
+    sh_draw_strip_btn(gfx, mut hits, "rec/stop", "Stop recording", cx, y + (sh - btn) * 0.5, btn, -1, mx, my)
+    cx += btn + 4.0
+    sh_draw_strip_btn(gfx, mut hits, "rec/cancel", "Cancel recording", cx, y + (sh - btn) * 0.5, btn, ICON_X, mx, my)
+    x
+}
 
-    let elapsed_txt = sh_mmss(app.live_recorder.elapsed())
-    gfx_draw_text(gfx, elapsed_txt, x + 108.0, sh_text_y(y, sh, 11.0), 44.0, FONT_MONO, 11.0, WEIGHT_REGULAR, PAL_INK, ALIGN_LEFT)
-
-    w_button(gfx, mut hits, "rec/stop", x + 154.0, y + 3.0, 56.0, 24.0, -1, "Stop", 3, true, SHELL_Z_HEADER, mx, my)
-    w_icon_btn(gfx, mut hits, "rec/cancel", x + 214.0, y + 3.0, 24.0, ICON_X, false, true, SHELL_Z_HEADER, mx, my)
+priv fn sh_draw_export_btn(
+    gfx: GfxCanvas,
+    mut hits: HitList,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    can_export: bool,
+    mx: f32,
+    my: f32,
+) needs { GfxRaw } {
+    let hovered = can_export && is_hovered(mx, my, x, y, w, h)
+    let fill = if can_export {
+        if hovered { PAL_BONE_HOVER } else { PAL_BONE }
+    } else {
+        sh_blend_rgba(PAL_BONE, PAL_PANEL, 0.4)
+    }
+    let fg = if can_export {
+        PAL_BONE_INK
+    } else {
+        sh_blend_rgba(PAL_BONE_INK, PAL_PANEL, 0.4)
+    }
+    gfx_fill_rect(gfx, x, y, w, h, 7.0, fill)
+    let label = "Export"
+    let font_sz: f32 = 11.5
+    let icon_sz: f32 = 13.0
+    let text_w = gfx_measure_text(gfx, label, FONT_GEIST, font_sz, WEIGHT_MEDIUM)
+    let total_w = icon_sz + 6.0 + text_w
+    let start_x = x + (w - total_w) * 0.5
+    gfx_draw_icon(gfx, ICON_DOWNLOAD, start_x, y + (h - icon_sz) * 0.5, icon_sz, fg)
+    gfx_draw_text(gfx, label, start_x + icon_sz + 6.0, sh_text_y(y, h, font_sz), text_w + 2.0, FONT_GEIST, font_sz, WEIGHT_MEDIUM, fg, ALIGN_LEFT)
+    hits.add(HitZone {
+        id: "hdr/export",
+        kind: "button",
+        label: "Export",
+        x,
+        y,
+        w,
+        h,
+        z: SHELL_Z_HEADER,
+        cursor: if can_export { CURSOR_POINTER } else { CURSOR_DEFAULT },
+        selected: false,
+        clickable: can_export,
+    })
+    sh_add_static_zone(mut hits, "header/export", "button", "Export", x, y, w, h)
 }
 
 pub fn draw_header(
@@ -351,13 +520,12 @@ pub fn draw_header(
     let rx: f32 = w - 12.0
     let ew: f32 = 96.0
     let ex = rx - ew
-    w_button(gfx, mut hits, "hdr/export", ex, 9.0, ew, 30.0, ICON_DOWNLOAD, "Export", 0, can_export, SHELL_Z_HEADER, mx, my)
+    sh_draw_export_btn(gfx, mut hits, ex, 9.0, ew, 30.0, can_export, mx, my)
     rx = ex - 10.0
 
-    if app.recorder_ui.recording {
-        let sx = rx - 248.0
-        sh_draw_header_live_strip(gfx, mut hits, app, sx, 9.0, mx, my)
-        rx = sx - 8.0
+    if sh_recorder_active(app) {
+        let strip_x = sh_draw_header_live_strip(gfx, mut hits, app, rx, 9.0, mx, my)
+        rx = strip_x - 8.0
     } else {
         let rw: f32 = 84.0
         let sx = rx - rw
@@ -458,8 +626,12 @@ priv fn sh_draw_welcome_card(
     mx: f32,
     my: f32,
 ) needs { GfxRaw } {
+    // v0.5.0 preview/welcome.rs full-frame overlay at canvas alpha 0.94.
+    gfx_fill_rect(gfx, cx_rect.x, cx_rect.y, cx_rect.w, cx_rect.h, 6.0, with_alpha(PAL_CANVAS, 240u8))
+    gfx_stroke_rect(gfx, cx_rect.x, cx_rect.y, cx_rect.w, cx_rect.h, 6.0, 1.0, PAL_LINE_STRONG)
+
     let cw: f32 = 420.0
-    let ch: f32 = 216.0
+    let ch: f32 = 188.0
     let card_w = if cx_rect.w < cw + 24.0 { cx_rect.w - 16.0 } else { cw }
     let safe_w = if card_w > 200.0 { card_w } else { 200.0 }
     let x = cx_rect.x + (cx_rect.w - safe_w) * 0.5
@@ -484,7 +656,7 @@ priv fn sh_draw_welcome_card(
         ALIGN_CENTER,
     )
 
-    // Row of two Size::Lg (36px) primary/secondary actions.
+    // Two Size::Lg (36px) primary/secondary actions; no shipped demo action in v0.5.0.
     let rec_label = "Record screen"
     let imp_label = "Import media"
     let rec_tw = gfx_measure_text(gfx, rec_label, FONT_GEIST, 13.0, WEIGHT_MEDIUM)
@@ -497,11 +669,51 @@ priv fn sh_draw_welcome_card(
     w_button(gfx, mut hits, "welcome/record", row_x, y + 108.0, rec_bw, 36.0, ICON_CIRCLE_DASHED, rec_label, 0, true, SHELL_Z_HEADER, mx, my)
     w_button(gfx, mut hits, "welcome/import", row_x + rec_bw + gap, y + 108.0, imp_bw, 36.0, ICON_FOLDER_OPEN, imp_label, 1, true, SHELL_Z_HEADER, mx, my)
 
-    let demo_tw = gfx_measure_text(gfx, "Open demo", FONT_GEIST, 11.5, WEIGHT_MEDIUM)
-    let demo_bw = demo_tw + 42.0
-    w_button(gfx, mut hits, "welcome/demo", cy_mid - demo_bw * 0.5, y + 156.0, demo_bw, 28.0, ICON_SPARKLES, "Open demo", 2, true, SHELL_Z_HEADER, mx, my)
-
     sh_add_static_zone(mut hits, "welcome", "group", "Welcome", x, y, safe_w, ch)
+}
+
+priv fn sh_dashed_h_line(gfx: GfxCanvas, x0: f32, x1: f32, y: f32, thickness: f32, color: u32) needs { GfxRaw } {
+    let dash: f32 = 6.0
+    let gap: f32 = 4.0
+    let mut_x = x0
+    while mut_x < x1 {
+        let end_x = if mut_x + dash > x1 { x1 } else { mut_x + dash }
+        gfx_line(gfx, mut_x, y, end_x, y, thickness, color)
+        mut_x += dash + gap
+    }
+}
+
+priv fn sh_dashed_v_line(gfx: GfxCanvas, x: f32, y0: f32, y1: f32, thickness: f32, color: u32) needs { GfxRaw } {
+    let dash: f32 = 6.0
+    let gap: f32 = 4.0
+    let mut_y = y0
+    while mut_y < y1 {
+        let end_y = if mut_y + dash > y1 { y1 } else { mut_y + dash }
+        gfx_line(gfx, x, mut_y, x, end_y, thickness, color)
+        mut_y += dash + gap
+    }
+}
+
+priv fn sh_dashed_rect(gfx: GfxCanvas, x: f32, y: f32, w: f32, h: f32, color: u32) needs { GfxRaw } {
+    sh_dashed_h_line(gfx, x, x + w, y, 1.0, color)
+    sh_dashed_h_line(gfx, x, x + w, y + h, 1.0, color)
+    sh_dashed_v_line(gfx, x, y, y + h, 1.0, color)
+    sh_dashed_v_line(gfx, x + w, y, y + h, 1.0, color)
+}
+
+priv fn sh_draw_safe_margins(gfx: GfxCanvas, r: RectF) needs { GfxRaw } {
+    let action_col = with_alpha(PAL_STEEL_BRIGHT, 0x4Du8)
+    let title_col = with_alpha(PAL_BONE, 0x66u8)
+    let aw = r.w * 0.90
+    let ah = r.h * 0.90
+    let ax = r.x + (r.w - aw) * 0.5
+    let ay = r.y + (r.h - ah) * 0.5
+    gfx_stroke_rect(gfx, ax, ay, aw, ah, 2.0, 1.0, action_col)
+    let tw = r.w * 0.80
+    let th = r.h * 0.80
+    let tx = r.x + (r.w - tw) * 0.5
+    let ty = r.y + (r.h - th) * 0.5
+    sh_dashed_rect(gfx, tx, ty, tw, th, title_col)
 }
 
 priv fn sh_draw_preview_overlays(
@@ -665,6 +877,9 @@ pub fn draw_stage(
             gfx_blit_rgba(gfx, pcr.x, pcr.y, pcr.w, pcr.h, preview.rgba.view_of(), preview.width, preview.height, 6.0)
         }
         gfx_stroke_rect(gfx, pcr.x, pcr.y, pcr.w, pcr.h, 6.0, 1.0, PAL_LINE_STRONG)
+        if app.settings_ui.safe_margins {
+            sh_draw_safe_margins(gfx, pcr)
+        }
         sh_draw_preview_overlays(gfx, mut hits, app, proj)
     }
 
@@ -780,6 +995,13 @@ priv fn sh_pick_media_file() -> str needs { WinExRaw, std.sys.Env } {
     }
 }
 
+priv fn sh_import_media_dialog(mut app: EditorApp, now_ms: f64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, sf_media.FfRaw, WinExRaw } {
+    let path = sh_pick_media_file()
+    if !path.is_empty() {
+        let _ = app.import_media_file(path, true, now_ms)
+    }
+}
+
 priv fn sh_tick_countdown(mut app: EditorApp, now_ms: f64) -> bool needs { std.sys.Fs, std.sys.Clock, sf_io.CapRaw, sf_io.AudioRaw } {
     if app.recorder_ui.countdown_end_ms > 0.0 && app.recorder_ui.countdown_end_ms <= now_ms {
         app.recorder_ui.countdown_end_ms = 0.0
@@ -787,6 +1009,30 @@ priv fn sh_tick_countdown(mut app: EditorApp, now_ms: f64) -> bool needs { std.s
         return true
     }
     false
+}
+
+priv fn sh_voiceover_bars_for(elapsed: f64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(36)
+    for idx in 0..36u64 {
+        let x = idx.to_f64()
+        let wave = (x * 0.65).sin().abs() * 0.65 + (x * 0.21).sin().abs()
+        let wave_clamped = if wave > 1.4 { 1.4 } else { wave }
+        let base = 10.0 + wave_clamped * 26.0
+        let ripple = (x * 0.7 + elapsed * 6.0).sin() * 0.18 + 0.82
+        let height = base * ripple
+        let clamped = if height < 0.0 { 0.0 } else if height > 38.0 { 38.0 } else { height }
+        out.push((clamped / 38.0).to_f32())
+    }
+    out
+}
+
+priv fn sh_tick_voiceover(mut app: EditorApp, now_ms: f64) {
+    if app.voiceover_ui.open && app.voiceover_ui.phase == 1 {
+        let delta = (now_ms - app.voiceover_ui.started_ms.to_f64()) / 1000.0
+        let elapsed = if delta.is_finite() && delta > 0.0 { delta } else { 0.0 }
+        app.voiceover_ui.elapsed_s = elapsed
+        app.voiceover_ui.bars = sh_voiceover_bars_for(elapsed)
+    }
 }
 
 priv fn sh_scrub_transport_to(mut app: EditorApp, track_x: f32, track_w: f32, mx: f32) needs { sf_io.AudioRaw } {
@@ -828,24 +1074,20 @@ pub fn shell_dispatch_click_id(
     }
     if hit_id == "hdr/cheatsheet" {
         let next_open = !app.cheatsheet_open
-        sh_close_dialogs(mut app)
+        sh_close_dialogs(mut app, now_ms)
         app.cheatsheet_open = next_open
         return true
     }
-    if hit_id == "hdr/record" {
+    if hit_id == "recorder/settings" || hit_id == "hdr/record" {
         let next_open = !app.recorder_ui.setup_open
-        sh_close_dialogs(mut app)
+        sh_close_dialogs(mut app, now_ms)
         app.recorder_ui.setup_open = next_open
         return true
     }
-    if hit_id == "hdr/export" {
-        if sh_count_clips(app.store.project()) > 0 {
-            let next_open = !app.export_ui.open
-            sh_close_dialogs(mut app)
-            app.export_ui.open = next_open
-            return true
-        }
-        return false
+    if hit_id == "hdr/export" || hit_id == "header/export" {
+        sh_close_dialogs(mut app, now_ms)
+        let _ = open_export_guard(mut app)
+        return true
     }
 
     // Preview header, transport, direct manipulation, and welcome actions.
@@ -884,10 +1126,10 @@ pub fn shell_dispatch_click_id(
         }
         if app.store.project().find_clip(cid) is .Some(c) {
             let (px, py, pw, ph) = sh_placed_rect(c)
-            if app.store.in_transaction() {
-                app.store.commit_transaction()
+            if app.gesture_active && app.store.in_transaction() {
+                app.end_gesture()
             }
-            app.store.begin_transaction("Resize clip")
+            begin_gesture(mut app)
             app.drag = DragKind.ResizePreviewClip {
                 clip_id: cid,
                 handle: idx,
@@ -906,10 +1148,10 @@ pub fn shell_dispatch_click_id(
         let cid = hit_id[PREV_CLIP_PREFIX.len()..hit_id.len()].clone()
         if app.store.project().find_clip(cid) is .Some(c) {
             app.select_context(.Some(.Clip(cid.clone())))
-            if app.store.in_transaction() {
-                app.store.commit_transaction()
+            if app.gesture_active && app.store.in_transaction() {
+                app.end_gesture()
             }
-            app.store.begin_transaction("Move clip")
+            begin_gesture(mut app)
             app.drag = DragKind.MovePreviewClip {
                 clip_id: cid,
                 start_x: mx,
@@ -922,19 +1164,12 @@ pub fn shell_dispatch_click_id(
         return false
     }
     if hit_id == "welcome/record" {
-        sh_close_dialogs(mut app)
+        sh_close_dialogs(mut app, now_ms)
         app.recorder_ui.setup_open = true
         return true
     }
     if hit_id == "welcome/import" {
-        let path = sh_pick_media_file()
-        if !path.is_empty() {
-            let _ = app.import_media_file(path, true, now_ms)
-        }
-        return true
-    }
-    if hit_id == "welcome/demo" {
-        app.open_demo(now_ms)
+        sh_import_media_dialog(mut app, now_ms)
         return true
     }
     if hit_id.starts_with("bg/wall/") {
@@ -1007,6 +1242,7 @@ pub fn shell_handle_mousedown(
 pub fn shell_handle_mouseup(mut app: EditorApp, mx: f32, my: f32) needs { sf_io.AudioRaw } {
     app.mouse_x = mx
     app.mouse_y = my
+    end_gesture(mut app)
     if app.store.in_transaction() {
         app.store.commit_transaction()
     }
@@ -1269,7 +1505,7 @@ pub fn shell_handle_key(
     mods: i32,
     ch: i32,
     now_ms: f64,
-) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, sf_media.FfRaw, sf_render.GpuRaw, sf_io.AudioRaw, sf_io.CapRaw, WinExRaw } {
+) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, sf_media.FfRaw, sf_render.GpuRaw, sf_io.AudioRaw, sf_io.CapRaw, WinExRaw } {
     let ctrl = (mods & MOD_CTRL) != 0
     let shift = (mods & MOD_SHIFT) != 0
     app.shift_held = shift
@@ -1283,13 +1519,26 @@ pub fn shell_handle_key(
     }
     let _ = sh_tick_countdown(mut app, now_ms)
 
-    if app.palette_ui.open {
-        return handle_palette_key(mut app, keysym, ch, now_ms)
+    let lower = if keysym >= 65 && keysym <= 90 { keysym + 32 } else { keysym }
+    let alt = (mods & MOD_ALT) != 0
+
+    // Ctrl+K toggles the palette open or closed even while the palette has focus.
+    if ctrl && !shift && lower == KEY_K {
+        let next_open = !app.palette_ui.open
+        sh_close_dialogs(mut app, now_ms)
+        app.palette_ui.open = next_open
+        app.palette_ui.query = ""
+        app.palette_ui.selected_idx = 0
+        app.focused_input = if next_open { "palette/query" } else { "" }
+        return true
     }
 
-    let lower = if keysym >= 65 && keysym <= 90 { keysym + 32 } else { keysym }
+    // Modal dialogs, text fields and popovers consume keys before editor shortcuts run.
+    if sh_any_dialog_open(app) {
+        return handle_dialog_keydown(mut app, keysym, ch, now_ms)
+    }
 
-    if keysym == KEY_SPACE && !ctrl {
+    if keysym == KEY_SPACE && !ctrl && !alt {
         app.toggle_play()
         return true
     }
@@ -1297,7 +1546,7 @@ pub fn shell_handle_key(
         app.undo()
         return true
     }
-    if (lower == KEY_Z && ctrl && shift) || (lower == KEY_Y && ctrl) {
+    if (lower == KEY_Z && ctrl && shift) || (lower == KEY_Y && ctrl && !shift) {
         app.redo()
         return true
     }
@@ -1317,43 +1566,85 @@ pub fn shell_handle_key(
         sh_step_frame(mut app, 1.0)
         return true
     }
-    if ctrl && lower == KEY_K {
-        let next_open = !app.palette_ui.open
-        sh_close_dialogs(mut app)
-        app.palette_ui.open = next_open
-        app.palette_ui.query = ""
-        app.palette_ui.selected_idx = 0
+    if ctrl && !shift && lower == KEY_O {
+        sh_close_dialogs(mut app, now_ms)
+        sh_import_media_dialog(mut app, now_ms)
         return true
     }
-    if (ctrl && lower == KEY_E) || (lower == KEY_E && !ctrl) {
-        if sh_count_clips(app.store.project()) > 0 {
-            let next_open = !app.export_ui.open
-            sh_close_dialogs(mut app)
-            app.export_ui.open = next_open
-            return true
-        }
-        return false
-    }
-    if lower == KEY_R && !ctrl {
-        let next_open = !app.recorder_ui.setup_open
-        sh_close_dialogs(mut app)
-        app.recorder_ui.setup_open = next_open
+    if ctrl && shift && lower == KEY_Y {
+        sh_close_dialogs(mut app, now_ms)
+        app.youtube_ui.open = true
+        app.youtube_ui.url = ""
+        app.youtube_ui.mode = 0
+        app.youtube_ui.phase = 0
+        app.youtube_ui.stage = ""
+        app.youtube_ui.detail = ""
+        app.youtube_ui.progress = 0.0
+        app.youtube_ui.error = ""
+        app.youtube_ui.out_path = ""
+        app.youtube_ui.floating_open = false
+        app.focused_input = "youtube/url"
         return true
     }
-    if lower == KEY_B && !ctrl {
-        let cur_from = sf_app.ascii_lower_str(app.store.project().background.from)
-        let wallpapers = curated_wallpapers()
-        let mut_idx: u64 = 0
-        for i in 0..wallpapers.len() {
-            if sf_app.ascii_lower_str(wallpapers[i].from_hex) == cur_from {
-                mut_idx = i + 1
-            }
+    if ctrl && shift && lower == KEY_V {
+        sh_close_dialogs(mut app, now_ms)
+        if !app.voiceover_recorder.is_active() {
+            app.voiceover_ui.phase = 0
+            app.voiceover_ui.error = ""
+            app.voiceover_ui.elapsed_s = 0.0
+            app.voiceover_ui.size_bytes = 0
+            app.voiceover_ui.take_path = ""
+            app.voiceover_ui.take_name = "Voiceover"
+            app.voiceover_ui.bars = []
+            app.voiceover_ui.started_ms = 0
         }
-        return sh_apply_wallpaper_idx(mut app, mut_idx, now_ms)
+        app.voiceover_ui.open = true
+        app.focused_input = ""
+        return true
+    }
+    if ctrl && shift && lower == KEY_C {
+        sh_close_dialogs(mut app, now_ms)
+        app.captions_ui.open = true
+        app.captions_ui.status_msg = ""
+        app.focused_input = ""
+        return true
+    }
+    if ctrl && !shift && lower == KEY_B {
+        app.collapse_media = !app.collapse_media
+        return true
+    }
+    if ctrl && !shift && lower == KEY_I {
+        app.collapse_media = !app.collapse_media
+        return true
+    }
+    if ctrl && !shift && lower == KEY_J {
+        app.collapse_timeline = !app.collapse_timeline
+        return true
+    }
+    if ctrl && !shift && lower == KEY_COMMA {
+        sh_close_dialogs(mut app, now_ms)
+        app.settings_open = true
+        app.focused_input = ""
+        return true
+    }
+    if ctrl && !shift && lower == KEY_SLASH {
+        sh_close_dialogs(mut app, now_ms)
+        app.cheatsheet_open = true
+        app.focused_input = ""
+        return true
+    }
+    if ctrl && !shift && lower == KEY_S {
+        app.save_now()
+        return true
+    }
+    if ctrl && !shift && lower == KEY_E {
+        sh_close_dialogs(mut app, now_ms)
+        let _ = app.open_export_guard()
+        return true
     }
     if ch == 63 || keysym == 0x003f || (keysym == 0x002f && shift) {
         let next_open = !app.cheatsheet_open
-        sh_close_dialogs(mut app)
+        sh_close_dialogs(mut app, now_ms)
         app.cheatsheet_open = next_open
         return true
     }
@@ -1362,9 +1653,9 @@ pub fn shell_handle_key(
         return true
     }
     if keysym == KEY_ESCAPE {
-        if app.export_ui.open || app.recorder_ui.setup_open || app.captions_ui.open || app.cheatsheet_open
-            || app.palette_ui.open || app.project_menu_open || app.add_menu_open {
-            sh_close_dialogs(mut app)
+        if app.add_menu_open {
+            app.add_menu_open = false
+            app.focused_input = ""
             return true
         }
         if app.context.is_some() {
@@ -1382,6 +1673,7 @@ pub fn launch_gui(project_path: Option<str>) -> u8 needs {
     std.sys.Fs,
     std.sys.Env,
     std.sys.Clock,
+    std.sys.Process,
     std.sys.Stdio,
     sf_media.FfRaw,
     sf_render.GpuRaw,
@@ -1405,6 +1697,7 @@ pub fn launch_gui(project_path: Option<str>) -> u8 needs {
     }
 
     let app = EditorApp.open_or_demo(project_path, false)
+    let _ = app.load_settings_json()
     let gfx = gfx_create(win_w, win_h)
     if !gfx_is_valid(gfx) {
         app.destroy()
@@ -1482,15 +1775,18 @@ pub fn launch_gui(project_path: Option<str>) -> u8 needs {
                     let dy = ev_d[0].to_f32()
                     app.mouse_x = sx
                     app.mouse_y = sy
+                    let tl_h = if app.collapse_timeline { SHELL_TL_COLLAPSED_H } else { app.timeline_h }
+                    let gh = gfx.height.to_f32()
                     let left_edge = M_ICON_RAIL_W
-                    if !app.collapse_media && sx >= left_edge && sx < left_edge + app.media_w && sy > M_HEADER_H {
-                        let in_tl = app.collapse_timeline && sy > gfx.height.to_f32() - SHELL_TL_COLLAPSED_H
-                        if !in_tl && sy < gfx.height.to_f32() - app.timeline_h {
-                            app.left_scroll_y = sh_clampf(app.left_scroll_y - dy * 36.0, 0.0, 2400.0)
-                        } else {
-                            handle_timeline_scroll(mut app, dx * 40.0, dy * 40.0, app.ctrl_held)
-                        }
-                    } else {
+                    if !app.collapse_media
+                        && sx >= left_edge
+                        && sx < left_edge + app.media_w
+                        && sy > M_HEADER_H
+                        && sy < gh - tl_h {
+                        let left_vp_h = std.f32.max(gh - M_HEADER_H - tl_h - M_PANEL_HEADER_H, 0.0)
+                        let max_scroll = std.f32.max(app.left_content_h - left_vp_h, 0.0)
+                        app.left_scroll_y = sh_clampf(app.left_scroll_y - dy * 36.0, 0.0, max_scroll)
+                    } else if sy >= gh - tl_h {
                         handle_timeline_scroll(mut app, dx * 40.0, dy * 40.0, app.ctrl_held)
                     }
                 },
@@ -1519,6 +1815,7 @@ pub fn launch_gui(project_path: Option<str>) -> u8 needs {
         let clamped_dt = sf_core.clamp_f64(dt_s, 0.0, 0.1)
 
         let _ = sh_tick_countdown(mut app, now_ms)
+        sh_tick_voiceover(mut app, now_ms)
 
         // Monotonic playback advancing transport, kept in sync with the audio mixer clock.
         if app.transport.is_playing() {
@@ -1543,7 +1840,7 @@ pub fn launch_gui(project_path: Option<str>) -> u8 needs {
             last_store_version = sv
             last_change_ms = now_ms
         }
-        if app.dirty_save && (now_ms - last_change_ms) >= 600.0 {
+        if app.settings_ui.autosave && app.dirty_save && (now_ms - last_change_ms) >= 600.0 {
             app.save_now()
             last_store_version = app.store.version()
         }
@@ -1740,6 +2037,7 @@ pub fn run_script(script_path: str, frames: u32, every: u32, strip_path: str) ->
     std.sys.Fs,
     std.sys.Env,
     std.sys.Clock,
+    std.sys.Process,
     std.sys.Stdio,
     sf_media.FfRaw,
     sf_render.GpuRaw,
@@ -1830,6 +2128,7 @@ pub fn run_script(script_path: str, frames: u32, every: u32, strip_path: str) ->
             app.dirty_preview = true
         }
         let _ = sh_tick_countdown(mut app, now_ms)
+        sh_tick_voiceover(mut app, now_ms)
         app.prune_toasts(now_ms)
 
         render_ui_frame(gfx, mut hits, mut app, app_w, app_h, now_ms, mut preview)

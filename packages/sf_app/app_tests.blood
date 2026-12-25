@@ -1,6 +1,6 @@
 namespace sf_app
 
-priv fn run_with_host(args: [str]) -> CliRun needs { std.sys.Fs, std.sys.Env, std.sys.Clock, sf_media.FfRaw, sf_render.GpuRaw, sf_io.CapRaw, sf_io.InputRaw } {
+priv fn run_with_host(args: [str]) -> CliRun needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, sf_media.FfRaw, sf_render.GpuRaw, sf_io.CapRaw, sf_io.InputRaw } {
     run_cli(args)
 }
 
@@ -107,7 +107,7 @@ priv fn run_proj(
     app_data: str,
     proj: str,
     tail: [str],
-) -> CliRun needs { std.sys.Fs, std.sys.Env, std.sys.Clock, sf_media.FfRaw, sf_render.GpuRaw, sf_io.CapRaw, sf_io.InputRaw } {
+) -> CliRun needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, sf_media.FfRaw, sf_render.GpuRaw, sf_io.CapRaw, sf_io.InputRaw } {
     let args: Vec<str> = ["--app-data", app_data.clone(), "--project", proj.clone(), "--json"]
     for t in tail {
         args.push(t.clone())
@@ -118,7 +118,7 @@ priv fn run_proj(
 priv fn run_app(
     app_data: str,
     tail: [str],
-) -> CliRun needs { std.sys.Fs, std.sys.Env, std.sys.Clock, sf_media.FfRaw, sf_render.GpuRaw, sf_io.CapRaw, sf_io.InputRaw } {
+) -> CliRun needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, sf_media.FfRaw, sf_render.GpuRaw, sf_io.CapRaw, sf_io.InputRaw } {
     let args: Vec<str> = ["--app-data", app_data.clone(), "--json"]
     for t in tail {
         args.push(t.clone())

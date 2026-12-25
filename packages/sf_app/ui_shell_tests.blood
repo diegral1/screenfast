@@ -123,20 +123,20 @@ test "empty project welcome card actions and disabled export" {
 
         render_ui_frame(c, mut hits, mut app, 1280, 800, 1_000.0, mut preview)
         assert preview.rgba.is_empty()
-        for id in ["welcome/record", "welcome/import", "welcome/demo"] {
+        for id in ["welcome/record", "welcome/import"] {
             assert test_has_zone(hits, id)
             let (x, y) = test_zone_center(hits, id)
             assert hits.hit_test(x, y) == .Some(id.clone())
         }
+        assert !test_has_zone(hits, "welcome/demo")
         // Export is disabled with zero clips so its zone is not clickable in hit_test.
         let (ex, ey) = test_zone_center(hits, "hdr/export")
         assert hits.hit_test(ex, ey) != .Some("hdr/export")
         let (fx, fy) = test_zone_center(hits, "preview/fill")
         assert hits.hit_test(fx, fy) != .Some("preview/fill")
 
-        assert shell_dispatch_click_id(mut app, "welcome/demo", 0.0, 0.0, 1_100.0)
-        assert test_count_clips(app.store.project()) >= 3
-        assert app.store.project().name == "Demo — Ship faster"
+        assert shell_dispatch_click_id(mut app, "welcome/record", 0.0, 0.0, 1_100.0)
+        assert app.recorder_ui.setup_open
     }
 }
 
@@ -281,10 +281,20 @@ test "keyboard shortcuts drive transport edits undo redo and dialogs" {
         assert shell_handle_key(mut app, KEY_ESCAPE, 0, 27, 1_150.0)
         assert !app.export_ui.open
 
-        assert shell_handle_key(mut app, KEY_R, 0, 114, 1_160.0)
-        assert app.recorder_ui.setup_open
+        assert shell_handle_key(mut app, KEY_Y, MOD_CTRL | MOD_SHIFT, 121, 1_160.0)
+        assert app.youtube_ui.open && app.focused_input == "youtube/url"
         assert shell_handle_key(mut app, KEY_ESCAPE, 0, 27, 1_170.0)
-        assert !app.recorder_ui.setup_open
+        assert !app.youtube_ui.open
+
+        assert shell_handle_key(mut app, KEY_J, MOD_CTRL, 106, 1_172.0)
+        assert app.collapse_timeline
+        assert shell_handle_key(mut app, KEY_J, MOD_CTRL, 106, 1_174.0)
+        assert !app.collapse_timeline
+
+        assert shell_handle_key(mut app, KEY_COMMA, MOD_CTRL, 44, 1_176.0)
+        assert app.settings_open
+        assert shell_handle_key(mut app, KEY_ESCAPE, 0, 27, 1_178.0)
+        assert !app.settings_open
 
         assert shell_handle_key(mut app, 0x002f, MOD_SHIFT, 63, 1_180.0)
         assert app.cheatsheet_open

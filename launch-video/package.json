@@ -1,0 +1,13 @@
+{
+  "name": "screenfast-launch-video",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "stills": "node render.mjs --stills",
+    "preview": "node render.mjs --preview",
+    "master": "node render.mjs --master --silent-loop"
+  },
+  "dependencies": {
+    "playwright-core": "^1.59.1"
+  }
+}

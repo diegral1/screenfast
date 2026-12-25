@@ -1,0 +1,44 @@
+{
+  "brand": {
+    "name": "ScreenFast",
+    "url": "screenfast.gotors.dev",
+    "repo": "github.com/diegraldev/screenfast",
+    "platforms": "Linux & Windows",
+    "tagline": "Free · Open Source · Local-first",
+    "subtitle": "Screen recorder & demo editor"
+  },
+  "palette": {
+    "black": "#000000",
+    "obsidian": "#070304",
+    "blood": "#e0141e",
+    "crimson": "#ff2332",
+    "ember": "#ff6b6b",
+    "bone": "#f4f1ee",
+    "muted": "#8e8282"
+  },
+  "sizeMb": {
+    "note": "Verified Linux x64 binary vs latest GitHub AppImage releases",
+    "caption": "Linux x64 binary vs AppImage",
+    "screenfast": 2.8,
+    "screenfastExactBytes": 2785608,
+    "recordly": 256.5,
+    "recordlyVersion": "v2.0.0",
+    "openscreen": 335.6,
+    "openscreenVersion": "v1.5.0"
+  },
+  "ramMb": {
+    "isPlaceholder": true,
+    "showPlaceholderNote": true,
+    "note": "PLACEHOLDER DATA — replace these three numbers with your measured RAM tests and set showPlaceholderNote to false, then re-run render.",
+    "caption": "RAM footprint · placeholder data*",
+    "captionFinal": "RAM footprint · local Linux tests",
+    "screenfast": 38,
+    "recordly": 520,
+    "openscreen": 640
+  },
+  "export": {
+    "fps": 60,
+    "formats": "MP4 · WebM · GIF",
+    "preset": "1080p60"
+  }
+}

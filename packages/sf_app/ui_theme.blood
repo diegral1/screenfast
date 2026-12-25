@@ -55,6 +55,21 @@ pub fn with_alpha(rgba: u32, alpha: u8) -> u32 {
     (rgba & 0xFFFFFF00u32) | alpha.to_u32()
 }
 
+/// Multiplies a packed `0xRRGGBBAA` colour's alpha channel by `opacity` (clamped to `0..1`).
+pub fn with_opacity(rgba: u32, opacity: f32) -> u32 {
+    let op = if opacity < 0.0 { 0.0 } else if opacity > 1.0 { 1.0 } else { opacity }
+    let a = (rgba & 0xffu32).to_u64().to_f64().to_f32()
+    let scaled = (a * op).round()
+    let out_a: u8 = if scaled <= 0.0 {
+        0u8
+    } else if scaled >= 255.0 {
+        255u8
+    } else {
+        scaled.to_u64().to_u8()
+    }
+    with_alpha(rgba, out_a)
+}
+
 pub fn video_lane_color(idx: u64) -> u32 {
     match idx % 4 {
         0 => 0x172B63FFu32,
@@ -96,8 +111,8 @@ pub fn audio_accent_color(idx: u64) -> u32 {
 pub const M_HEADER_H: f32 = 48.0
 pub const M_PANEL_HEADER_H: f32 = 34.0
 pub const M_TRANSPORT_H: f32 = 34.0
-pub const M_TOOLBAR_H: f32 = 34.0
-pub const M_RULER_H: f32 = 26.0
+pub const M_TOOLBAR_H: f32 = 36.0
+pub const M_RULER_H: f32 = 28.0
 pub const M_ICON_RAIL_W: f32 = 68.0
 pub const M_MEDIA_W: f32 = 360.0
 pub const M_MEDIA_MIN: f32 = 300.0
@@ -105,7 +120,7 @@ pub const M_MEDIA_MAX: f32 = 460.0
 pub const M_TIMELINE_H: f32 = 304.0
 pub const M_TIMELINE_MIN: f32 = 168.0
 pub const M_TIMELINE_MAX: f32 = 520.0
-pub const M_TRACK_HEADER_W: f32 = 180.0
+pub const M_TRACK_HEADER_W: f32 = 176.0
 
 // -- Hit-Testing & Tree JSON Registry ----------------------------------------------------------
 
@@ -507,6 +522,93 @@ pub fn w_toggle(
     })
 }
 
+/// Draws a label/value header + 3px track with 11px knob. When `disabled`, everything is
+/// rendered at 0.4 opacity and the hit zone is non-clickable.
+pub fn w_slider_opt(
+    gfx: GfxCanvas,
+    mut hits: HitList,
+    id: str,
+    x: f32,
+    y: f32,
+    w: f32,
+    label: str,
+    value_text: str,
+    frac: f32,
+    disabled: bool,
+    z: i32,
+    mx: f32,
+    my: f32,
+) -> (f32, f32, f32, f32) needs { GfxRaw } {
+    let dim: f32 = if disabled { 0.4 } else { 1.0 }
+    let label_col = with_opacity(PAL_MUTED, dim)
+    let value_col = with_opacity(PAL_INK, dim)
+    gfx_draw_text(gfx, label, x, uiw_text_y(y, 16.0, 11.5), w * 0.6, FONT_GEIST, 11.5, WEIGHT_REGULAR, label_col, ALIGN_LEFT)
+    gfx_draw_text(
+        gfx,
+        value_text,
+        x + w * 0.45,
+        uiw_text_y(y, 16.0, 11.0),
+        w * 0.55,
+        FONT_MONO,
+        11.0,
+        WEIGHT_REGULAR,
+        value_col,
+        ALIGN_RIGHT,
+    )
+
+    let f = if frac < 0.0 { 0.0 } else if frac > 1.0 { 1.0 } else { frac }
+    let tx = x
+    let ty = y + 22.0
+    let tw = w
+    let th = 3.0
+    let row_h = 34.0
+    let hovered = !disabled && is_hovered(mx, my, x, y, w, row_h)
+
+    gfx_fill_rect(gfx, tx, ty, tw, th, 2.0, with_opacity(PAL_RAISED, dim))
+    let knob_cx = tx + 5.5 + f * (tw - 11.0)
+    let fill_w = knob_cx - tx
+    if fill_w > 0.5 {
+        gfx_fill_rect(gfx, tx, ty, fill_w, th, 1.5, with_opacity(PAL_STEEL, dim))
+    }
+    let knob_ring = if hovered { 6.0 } else { 5.5 }
+    let knob_inner = if hovered { 5.0 } else { 4.5 }
+    gfx_fill_circle(gfx, knob_cx, ty + 1.5, knob_ring, with_opacity(PAL_STEEL_INK, dim))
+    gfx_fill_circle(gfx, knob_cx, ty + 1.5, knob_inner, with_opacity(PAL_BONE, dim))
+
+    hits.add(HitZone {
+        id: id.clone(),
+        kind: "slider",
+        label: label.clone(),
+        x: tx,
+        y: ty - 8.0,
+        w: tw,
+        h: 19.0,
+        z,
+        cursor: if disabled { CURSOR_DEFAULT } else { CURSOR_EW_RESIZE },
+        selected: false,
+        clickable: !disabled,
+    })
+    (tx, ty, tw, th)
+}
+
+/// Convenience wrapper for a permanently disabled slider.
+pub fn w_slider_disabled(
+    gfx: GfxCanvas,
+    mut hits: HitList,
+    id: str,
+    x: f32,
+    y: f32,
+    w: f32,
+    label: str,
+    value_text: str,
+    frac: f32,
+    z: i32,
+    mx: f32,
+    my: f32,
+) -> (f32, f32, f32, f32) needs { GfxRaw } {
+    w_slider_opt(gfx, mut hits, id, x, y, w, label, value_text, frac, true, z, mx, my)
+}
+
 /// Draws a label/value header + 3px track with 11px knob. Returns `(tx, ty, tw, th)` and
 /// registers hit zone `id` over a generous vertical band around the track for clean dragging.
 pub fn w_slider(
@@ -523,51 +625,163 @@ pub fn w_slider(
     mx: f32,
     my: f32,
 ) -> (f32, f32, f32, f32) needs { GfxRaw } {
-    gfx_draw_text(gfx, label, x, uiw_text_y(y, 16.0, 11.5), w * 0.6, FONT_GEIST, 11.5, WEIGHT_REGULAR, PAL_MUTED, ALIGN_LEFT)
+    w_slider_opt(gfx, mut hits, id, x, y, w, label, value_text, frac, false, z, mx, my)
+}
+
+/// Draws a collapsible inspector section card header (30px tall, 8px radius surface).
+/// `collapsed` renders a right chevron and hides the body; expanded renders a down chevron.
+/// Optional `badge` (non-empty) adds a steel pill; when `show_reset`, an undo icon button
+/// with hit-zone `reset_id` is placed at the trailing edge. Returns the header height (30.0).
+pub fn w_section_card_header(
+    gfx: GfxCanvas,
+    mut hits: HitList,
+    id: str,
+    title: str,
+    icon_id: i32,
+    collapsed: bool,
+    badge: str,
+    show_reset: bool,
+    reset_id: str,
+    x: f32,
+    y: f32,
+    w: f32,
+    z: i32,
+    mx: f32,
+    my: f32,
+) -> f32 needs { GfxRaw } {
+    let header_h: f32 = 30.0
+    uiw_fill_border(gfx, x, y, w, header_h, 8.0, PAL_PANEL_RAISED, PAL_LINE)
+
+    let reset_w: f32 = if show_reset { 28.0 } else { 0.0 }
+    let toggle_w = if w > reset_w { w - reset_w } else { w }
+    let hovered = is_hovered(mx, my, x, y, toggle_w, header_h)
+    if hovered {
+        gfx_fill_rect(gfx, x + 1.0, y + 1.0, toggle_w - 2.0, header_h - 2.0, 7.0, PAL_HOVER)
+    }
+
+    let chev_icon = if collapsed { ICON_CHEVRON_RIGHT } else { ICON_CHEVRON_DOWN }
+    let chev_x = x + toggle_w - 8.0 - 13.0
+    gfx_draw_icon(gfx, chev_icon, chev_x, y + (header_h - 13.0) * 0.5, 13.0, PAL_FAINT)
+
+    let text_x = x + 8.0
+    if icon_id >= 0 {
+        gfx_draw_icon(gfx, icon_id, x + 8.0, y + (header_h - 13.0) * 0.5, 13.0, PAL_GHOST)
+        text_x = x + 8.0 + 13.0 + 7.0
+    }
+
+    let badge_text = badge.trim()
+    let badge_w: f32 = if badge_text.is_empty() {
+        0.0
+    } else {
+        gfx_measure_text(gfx, badge_text, FONT_GEIST, 10.0, WEIGHT_SEMIBOLD) + 12.0
+    }
+    let badge_gap: f32 = if badge_text.is_empty() { 0.0 } else { 7.0 }
+    let title_right = chev_x - 7.0 - (if badge_text.is_empty() { 0.0 } else { badge_w + badge_gap })
+    let title_w = if title_right > text_x { title_right - text_x } else { 0.0 }
+    let shown_title = std.text.upper(title)
     gfx_draw_text(
         gfx,
-        value_text,
-        x + w * 0.45,
-        uiw_text_y(y, 16.0, 11.0),
-        w * 0.55,
-        FONT_MONO,
-        11.0,
-        WEIGHT_REGULAR,
-        PAL_INK,
-        ALIGN_RIGHT,
+        shown_title,
+        text_x,
+        uiw_text_y(y, header_h, 10.0),
+        title_w,
+        FONT_GEIST,
+        10.0,
+        WEIGHT_SEMIBOLD,
+        PAL_FAINT,
+        ALIGN_LEFT,
     )
-
-    let f = if frac < 0.0 { 0.0 } else if frac > 1.0 { 1.0 } else { frac }
-    let tx = x
-    let ty = y + 22.0
-    let tw = w
-    let th = 3.0
-    let row_h = 34.0
-    let hovered = is_hovered(mx, my, x, y, w, row_h)
-
-    gfx_fill_rect(gfx, tx, ty, tw, th, 2.0, PAL_RAISED)
-    let knob_cx = tx + 5.5 + f * (tw - 11.0)
-    let fill_w = knob_cx - tx
-    if fill_w > 0.5 {
-        gfx_fill_rect(gfx, tx, ty, fill_w, th, 1.5, PAL_STEEL)
+    if !badge_text.is_empty() {
+        let badge_x = if title_right > text_x { title_right + badge_gap } else { text_x }
+        w_badge(gfx, badge_x, y + (header_h - 18.0) * 0.5, badge_text, PAL_STEEL_SOFT, PAL_STEEL_BRIGHT)
     }
-    gfx_fill_circle(gfx, knob_cx, ty + 1.5, if hovered { 6.0 } else { 5.5 }, PAL_STEEL_INK)
-    gfx_fill_circle(gfx, knob_cx, ty + 1.5, if hovered { 5.0 } else { 4.5 }, PAL_BONE)
 
     hits.add(HitZone {
         id: id.clone(),
-        kind: "slider",
-        label: label.clone(),
-        x: tx,
-        y: ty - 8.0,
-        w: tw,
-        h: 19.0,
+        kind: "button",
+        label: title.clone(),
+        x,
+        y,
+        w: toggle_w,
+        h: header_h,
         z,
-        cursor: CURSOR_EW_RESIZE,
-        selected: false,
+        cursor: CURSOR_POINTER,
+        selected: !collapsed,
         clickable: true,
     })
-    (tx, ty, tw, th)
+    if show_reset {
+        w_icon_btn(gfx, mut hits, reset_id, x + w - 28.0, y + 3.0, 24.0, ICON_UNDO_2, false, true, z + 1, mx, my)
+    }
+    header_h
+}
+
+/// Draws a single-line text input matching the Graphite & Bone field styling.
+pub fn w_text_field(
+    gfx: GfxCanvas,
+    mut hits: HitList,
+    id: str,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    text: str,
+    placeholder: str,
+    focused: bool,
+    z: i32,
+    mx: f32,
+    my: f32,
+) needs { GfxRaw } {
+    let hovered = is_hovered(mx, my, x, y, w, h)
+    let border = if focused {
+        with_alpha(PAL_STEEL, 0x99u8)
+    } else if hovered {
+        PAL_LINE_CONTROL
+    } else {
+        PAL_LINE
+    }
+    uiw_fill_border(gfx, x, y, w, h, 6.0, PAL_FIELD, border)
+
+    let inner_x = x + 8.0
+    let inner_w = if w > 16.0 { w - 16.0 } else { 0.0 }
+    let shown_empty = text.is_empty()
+    let shown = if shown_empty { placeholder } else { text }
+    let shown_col = if shown_empty { PAL_GHOST } else { PAL_INK }
+    gfx_push_clip(gfx, x + 1.0, y + 1.0, w - 2.0, h - 2.0)
+    gfx_draw_text(
+        gfx,
+        shown,
+        inner_x,
+        uiw_text_y(y, h, 11.5),
+        inner_w,
+        FONT_GEIST,
+        11.5,
+        WEIGHT_REGULAR,
+        shown_col,
+        ALIGN_LEFT,
+    )
+    if focused {
+        let measured = gfx_measure_text(gfx, text, FONT_GEIST, 11.5, WEIGHT_REGULAR)
+        let clamped = if measured > inner_w { inner_w } else { measured }
+        let caret_x = inner_x + clamped
+        if caret_x <= x + w - 2.0 {
+            gfx_line(gfx, caret_x, y + 7.0, caret_x, y + h - 7.0, 1.0, PAL_INK)
+        }
+    }
+    gfx_pop_clip(gfx)
+
+    hits.add(HitZone {
+        id: id.clone(),
+        kind: "input",
+        label: placeholder.clone(),
+        x,
+        y,
+        w,
+        h,
+        z,
+        cursor: CURSOR_TEXT,
+        selected: focused,
+        clickable: true,
+    })
 }
 
 pub fn w_section_header(gfx: GfxCanvas, x: f32, y: f32, w: f32, icon_id: i32, title: str) needs { GfxRaw } {
@@ -601,3 +815,33 @@ pub fn w_h_divider(gfx: GfxCanvas, x: f32, y: f32, w: f32) needs { GfxRaw } {
     gfx_fill_rect(gfx, x, y, w, 1.0, 0.0, PAL_LINE)
 }
 
+test "theme card header slider states and text field zones" {
+    provide { std.sys.Host, GfxRaw } {
+        let c = gfx_create(420, 320)
+        defer gfx_destroy(mut c)
+        let hits = HitList.new()
+        let h = w_section_card_header(c, mut hits, "section/transform", "Transform", ICON_LAYERS, false, "100%", true, "section/transform/reset", 10.0, 10.0, 240.0, 10, 1.0, 1.0)
+        assert h == 30.0
+        assert hits.hit_test(40.0, 20.0) == .Some("section/transform")
+        assert hits.hit_test(236.0, 20.0) == .Some("section/transform/reset")
+        let hits_toggle = HitList.new()
+        let _ = w_section_card_header(c, mut hits_toggle, "section/audio", "Audio", -1, true, "", false, "", 10.0, 50.0, 240.0, 10, 1.0, 1.0)
+        assert hits_toggle.hit_test(40.0, 60.0) == .Some("section/audio")
+
+        let hits_slider = HitList.new()
+        let rect = w_slider_opt(c, mut hits_slider, "sl/opacity", 10.0, 100.0, 200.0, "Opacity", "50%", 0.5, true, 10, 1.0, 1.0)
+        assert rect.2 == 200.0
+        assert hits_slider.hit_test(50.0, 124.0) != .Some("sl/opacity")
+        let hits_slider_on = HitList.new()
+        let _ = w_slider_opt(c, mut hits_slider_on, "sl/opacity", 10.0, 100.0, 200.0, "Opacity", "50%", 0.5, false, 10, 1.0, 1.0)
+        assert hits_slider_on.hit_test(50.0, 124.0) == .Some("sl/opacity")
+        let hits_disabled = HitList.new()
+        let _ = w_slider_disabled(c, mut hits_disabled, "sl/muted", 10.0, 150.0, 200.0, "Volume", "0%", 0.0, 10, 1.0, 1.0)
+        assert hits_disabled.hit_test(50.0, 174.0) != .Some("sl/muted")
+
+        let hits_field = HitList.new()
+        w_text_field(c, mut hits_field, "youtube/url", 10.0, 200.0, 200.0, 30.0, "https://youtu.be/x", "Paste link", true, 10, 1.0, 1.0)
+        assert hits_field.hit_test(50.0, 215.0) == .Some("youtube/url")
+        assert hits_field.hover_cursor(50.0, 215.0) == CURSOR_TEXT
+    }
+}

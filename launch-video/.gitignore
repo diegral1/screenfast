@@ -1,0 +1,10 @@
+node_modules/
+.venv/
+audio/models/
+out/
+*.mp4
+*.wav
+*.mp3
+*.png
+*.jpg
+!assets/**

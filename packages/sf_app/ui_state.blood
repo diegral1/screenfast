@@ -103,6 +103,49 @@ pub fn PaletteUi.default() -> PaletteUi {
     PaletteUi {}
 }
 
+@derive(Copy)
+pub struct SettingsUi {
+    pub autosave: bool = true
+    pub safe_margins: bool = false
+}
+
+pub fn SettingsUi.default() -> SettingsUi {
+    SettingsUi {}
+}
+
+pub struct VoiceoverUi {
+    pub open: bool = false
+    pub phase: i32 = 0
+    pub take_name: str = "Voiceover"
+    pub take_path: str = ""
+    pub elapsed_s: f64 = 0.0
+    pub size_bytes: u64 = 0
+    pub error: str = ""
+    pub bars: Vec<f32> = []
+    pub started_ms: i64 = 0
+}
+
+pub fn VoiceoverUi.default() -> VoiceoverUi {
+    VoiceoverUi {}
+}
+
+pub struct YoutubeUi {
+    pub open: bool = false
+    pub url: str = ""
+    pub mode: i32 = 0
+    pub phase: i32 = 0
+    pub stage: str = ""
+    pub detail: str = ""
+    pub progress: f32 = 0.0
+    pub error: str = ""
+    pub floating_open: bool = false
+    pub out_path: str = ""
+}
+
+pub fn YoutubeUi.default() -> YoutubeUi {
+    YoutubeUi {}
+}
+
 pub struct ToastItem {
     pub title: str
     pub detail: str
@@ -140,8 +183,13 @@ pub struct EditorApp {
     pub media_filter: MediaFilter
     pub media_bin: Vec<MediaBinItem>
     pub left_scroll_y: f32
+    pub left_content_h: f32
+    pub section_collapsed: Vec<str>
     pub timeline_px_per_sec: f64
     pub timeline_scroll_x: f64
+    pub timeline_scroll_y: f32
+    pub timeline_content_h: f32
+    pub timeline_collapsed_lanes: Vec<str>
     pub snap_enabled: bool
     pub add_menu_open: bool
     pub project_menu_open: bool
@@ -155,6 +203,15 @@ pub struct EditorApp {
     pub mouse_y: f32
     pub shift_held: bool
     pub ctrl_held: bool
+    pub focused_input: str
+    pub gesture_active: bool
+    pub selected_clips: Vec<str>
+    pub selected_segments: Vec<str>
+    pub marquee_active: bool
+    pub marquee_start_x: f32
+    pub marquee_start_y: f32
+    pub marquee_cur_x: f32
+    pub marquee_cur_y: f32
     pub preview_stage_rect: RectF
     pub preview_content_rect: RectF
     pub timeline_canvas_rect: RectF
@@ -163,6 +220,9 @@ pub struct EditorApp {
     pub recorder_ui: RecorderUi
     pub captions_ui: CaptionsUi
     pub palette_ui: PaletteUi
+    pub settings_ui: SettingsUi
+    pub voiceover_ui: VoiceoverUi
+    pub youtube_ui: YoutubeUi
     pub toasts: Vec<ToastItem>
     pub dirty_preview: bool
     pub dirty_audio: bool
@@ -170,6 +230,7 @@ pub struct EditorApp {
     pub last_edit_ms: f64
     pub audio_player: sf_io.audio.AudioPlayer
     pub live_recorder: sf_io.capture.LiveRecorder
+    pub voiceover_recorder: sf_io.capture.LiveRecorder
     pub slider_rects: Map<str, RectF>
 }
 
@@ -387,6 +448,88 @@ priv fn commit_project_edit(mut a: EditorApp, label: str, next: sf_core.Project,
 
 // -- Construction, library & bundle lifecycle ---------------------------------------------------
 
+/// Loads `<app_data>/settings.json`, falling back to defaults (`autosave: true`, `safe_margins: false`).
+pub fn load_settings_json(app_data: str) -> SettingsUi needs { std.sys.Fs } {
+    let settings = SettingsUi.default()
+    if app_data.trim().is_empty() {
+        return settings
+    }
+    let path = std.path.join(app_data, "settings.json")
+    let parsed: Option<std.json.Value> = try {
+        let text = std.sys.Fs.read_text(path)?
+        .Some(std.json.Value.parse(text)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+        std.json.Bad { .. } => .None,
+    }
+    if parsed is .Some(root) {
+        if root.is_object() {
+            if root.get_view("autosave") is .Some(v) {
+                if v.as_bool() is .Some(b) {
+                    settings.autosave = b
+                }
+            }
+            if root.get_view("safeMargins") is .Some(v) {
+                if v.as_bool() is .Some(b) {
+                    settings.safe_margins = b
+                }
+            } else if root.get_view("safe_margins") is .Some(v) {
+                if v.as_bool() is .Some(b) {
+                    settings.safe_margins = b
+                }
+            }
+        }
+    }
+    settings
+}
+
+/// Persists `SettingsUi` to `<app_data>/settings.json` in the v0.5.0 camelCase schema.
+pub fn save_settings_json(settings: SettingsUi, app_data: str) needs { std.sys.Fs } {
+    if app_data.trim().is_empty() {
+        return
+    }
+    let created = try {
+        std.sys.Fs.make_dir_all(app_data)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !created {
+        return
+    }
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_object()
+    w.field_bool("autosave", settings.autosave)
+    w.field_bool("safeMargins", settings.safe_margins)
+    w.end_object()
+    let compact = w.finish()
+    let pretty = try {
+        std.json.format_pretty(compact)?
+    } catch {
+        std.json.Bad { .. } => compact.clone(),
+    }
+    let path = std.path.join(app_data, "settings.json")
+    let _ = try {
+        std.sys.write_text(path, pretty)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Reloads `settings_ui` from disk.
+pub fn EditorApp.load_settings_json(mut a: EditorApp) -> SettingsUi needs { std.sys.Fs } {
+    let loaded = load_settings_json(a.app_data)
+    a.settings_ui = loaded
+    loaded
+}
+
+/// Writes `settings_ui` back to `<app_data>/settings.json`.
+pub fn EditorApp.save_settings_json(a: EditorApp) needs { std.sys.Fs } {
+    save_settings_json(a.settings_ui, a.app_data)
+}
+
 /// Builds an `EditorApp` around an in-memory project without scanning disk or decoding thumbnails.
 pub fn EditorApp.from_project(project: sf_core.Project, app_data: str) -> EditorApp needs { sf_io.AudioRaw } {
     let name = project.name.clone()
@@ -409,8 +552,13 @@ pub fn EditorApp.from_project(project: sf_core.Project, app_data: str) -> Editor
         media_filter: .All,
         media_bin: [],
         left_scroll_y: 0.0,
+        left_content_h: 0.0,
+        section_collapsed: [],
         timeline_px_per_sec: 100.0,
         timeline_scroll_x: 0.0,
+        timeline_scroll_y: 0.0,
+        timeline_content_h: 0.0,
+        timeline_collapsed_lanes: [],
         snap_enabled: true,
         add_menu_open: false,
         project_menu_open: false,
@@ -424,6 +572,15 @@ pub fn EditorApp.from_project(project: sf_core.Project, app_data: str) -> Editor
         mouse_y: 0.0,
         shift_held: false,
         ctrl_held: false,
+        focused_input: "",
+        gesture_active: false,
+        selected_clips: [],
+        selected_segments: [],
+        marquee_active: false,
+        marquee_start_x: 0.0,
+        marquee_start_y: 0.0,
+        marquee_cur_x: 0.0,
+        marquee_cur_y: 0.0,
         preview_stage_rect: RectF.default(),
         preview_content_rect: RectF.default(),
         timeline_canvas_rect: RectF.default(),
@@ -443,6 +600,9 @@ pub fn EditorApp.from_project(project: sf_core.Project, app_data: str) -> Editor
         recorder_ui: RecorderUi.default(),
         captions_ui: CaptionsUi.default(),
         palette_ui: PaletteUi.default(),
+        settings_ui: SettingsUi.default(),
+        voiceover_ui: VoiceoverUi.default(),
+        youtube_ui: YoutubeUi.default(),
         toasts: [],
         dirty_preview: true,
         dirty_audio: true,
@@ -450,6 +610,7 @@ pub fn EditorApp.from_project(project: sf_core.Project, app_data: str) -> Editor
         last_edit_ms: 0.0,
         audio_player: sf_io.audio.AudioPlayer.new(sf_io.audio.MIXDOWN_SAMPLE_RATE),
         live_recorder: sf_io.capture.LiveRecorder.idle(),
+        voiceover_recorder: sf_io.capture.LiveRecorder.idle(),
         slider_rects: Map.new(),
     }
 }
@@ -459,6 +620,13 @@ pub fn EditorApp.open_or_demo(project_path: Option<str>, use_demo: bool) -> Edit
     let now_ms = clock_ms()
     let app_data = sf_app.resolve_app_data(sf_app.Globals {})
     let a = EditorApp.from_project(sf_core.create_empty_project("Untitled project"), app_data)
+    // v0.5.0 starts on a clean, unsaved empty document rather than auto-opening the newest project.
+    a.settings_ui = load_settings_json(a.app_data)
+    a.save_label = "Saved locally"
+    a.dirty_save = false
+    a.left_tab = .Media
+    a.context = .None
+    a.store.select_clip(.None)
     a.refresh_library()
     a.open_initial_target(project_path, use_demo, now_ms)
     a
@@ -485,39 +653,12 @@ priv fn EditorApp.open_initial_target(mut a: EditorApp, project_path: Option<str
                 }
             }
             a.toast_error("Could not open requested project", reference, now_ms)
+            return
         }
     }
     if use_demo {
         a.open_demo(now_ms)
-        return
     }
-    let lib_opt: Option<sf_storage.LibraryStore> = try {
-        .Some(sf_storage.LibraryStore.open(a.app_data)?)
-    } catch {
-        err => {
-            let _ = err
-            .None
-        }
-    }
-    if lib_opt is .Some(lib) {
-        if lib.last_opened() is .Some(last_id) {
-            for entry in lib.index().entries {
-                if entry.id == last_id && sf_storage.Bundle.exists(entry.path) {
-                    if try_load_bundle_quiet(mut a, entry.path, now_ms) {
-                        return
-                    }
-                }
-            }
-        }
-        for entry in lib.newest_first() {
-            if sf_storage.Bundle.exists(entry.path) {
-                if try_load_bundle_quiet(mut a, entry.path, now_ms) {
-                    return
-                }
-            }
-        }
-    }
-    a.new_project(now_ms)
 }
 
 priv fn try_load_bundle_quiet(mut a: EditorApp, root_path: str, now_ms: f64) -> bool needs { std.sys.Fs, std.sys.Clock, sf_media.FfRaw, sf_io.AudioRaw } {
@@ -557,6 +698,12 @@ priv fn apply_loaded_bundle(mut a: EditorApp, root: str, project: sf_core.Projec
     a.transport.seek(0.0)
     a.context = .None
     a.drag = DragKind.None
+    a.left_scroll_y = 0.0
+    a.timeline_scroll_y = 0.0
+    a.selected_clips = []
+    a.selected_segments = []
+    a.marquee_active = false
+    a.focused_input = ""
     a.media_bin = []
     a.rebuild_media_bin()
     a.sync_audio_clips()
@@ -596,7 +743,8 @@ priv fn record_opened_in_library(app_data: str, project: sf_core.Project, root: 
     }
 }
 
-/// Reloads `recent_projects` from `<app_data>/library.json` (newest first).
+/// Reloads `recent_projects` from `<app_data>/library.json` (newest first), scanning
+/// `<projects_root>/*.ezdit` so existing bundles on disk appear in the Project Menu.
 pub fn EditorApp.refresh_library(mut a: EditorApp) needs { std.sys.Fs } {
     let lib_opt: Option<sf_storage.LibraryStore> = try {
         .Some(sf_storage.LibraryStore.open(a.app_data)?)
@@ -606,9 +754,73 @@ pub fn EditorApp.refresh_library(mut a: EditorApp) needs { std.sys.Fs } {
             .None
         }
     }
-    match lib_opt {
-        .Some(lib) => a.recent_projects = lib.newest_first(),
-        .None => a.recent_projects = [],
+    if lib_opt is .Some(lib) {
+        let root = sf_app.projects_root(a.app_data)
+        let entries_opt: Option<Vec<std.sys.DirEntry>> = try {
+            .Some(std.sys.Fs.list(root)?)
+        } catch {
+            err => {
+                let _ = err
+                .None
+            }
+        }
+        let changed = false
+        if entries_opt is .Some(entries) {
+            for de in entries {
+                if de.kind != std.sys.FileKind.Dir {
+                    continue
+                }
+                let path = std.path.join(root, de.name)
+                if !sf_storage.Bundle.exists(path) {
+                    continue
+                }
+                let proj_opt: Option<sf_core.Project> = try {
+                    .Some(sf_storage.Bundle.open(path)?.load()?)
+                } catch {
+                    err => {
+                        let _ = err
+                        .None
+                    }
+                }
+                if proj_opt is .Some(proj) {
+                    let fresh = true
+                    let thumb: Option<str> = .None
+                    for e in lib.index().entries {
+                        if e.id == proj.id {
+                            thumb = e.thumbnail.clone()
+                            if e.path == path && e.name == proj.name && e.updated_at == proj.updated_at {
+                                fresh = false
+                            }
+                        }
+                    }
+                    if fresh {
+                        let stamp = proj.updated_at.clone()
+                        lib.upsert(sf_storage.LibraryEntry {
+                            id: proj.id.clone(),
+                            name: proj.name.clone(),
+                            path: path.clone(),
+                            updated_at: stamp,
+                            thumbnail: thumb,
+                        })
+                        changed = true
+                    }
+                }
+            }
+        }
+        if changed {
+            let _ = try {
+                lib.save()?
+                true
+            } catch {
+                err => {
+                    let _ = err
+                    false
+                }
+            }
+        }
+        a.recent_projects = lib.newest_first()
+    } else {
+        a.recent_projects = []
     }
 }
 
@@ -678,6 +890,12 @@ pub fn EditorApp.new_project(mut a: EditorApp, now_ms: f64) needs { std.sys.Fs, 
     a.transport.seek(0.0)
     a.context = .None
     a.drag = DragKind.None
+    a.left_scroll_y = 0.0
+    a.timeline_scroll_y = 0.0
+    a.selected_clips = []
+    a.selected_segments = []
+    a.marquee_active = false
+    a.focused_input = ""
     a.media_bin = []
     a.rebuild_media_bin()
     a.audio_player.clear()
@@ -717,6 +935,12 @@ pub fn EditorApp.open_demo(mut a: EditorApp, now_ms: f64) needs { std.sys.Fs, st
     a.transport.seek(0.0)
     a.context = .None
     a.drag = DragKind.None
+    a.left_scroll_y = 0.0
+    a.timeline_scroll_y = 0.0
+    a.selected_clips = []
+    a.selected_segments = []
+    a.marquee_active = false
+    a.focused_input = ""
     a.media_bin = []
     a.rebuild_media_bin()
     a.audio_player.clear()
@@ -756,6 +980,291 @@ pub fn EditorApp.save_now(mut a: EditorApp) needs { std.sys.Fs, std.sys.Clock } 
         a.dirty_save = false
         a.last_edit_ms = now_ms
     }
+}
+
+// -- Project menu helpers (v0.5.0 project CRUD parity) -----------------------------------------
+
+priv fn find_library_entry(lib: sf_storage.LibraryStore, id: str) -> Option<sf_storage.LibraryEntry> {
+    for entry in lib.index().entries {
+        if entry.id == id {
+            return .Some(entry.clone())
+        }
+    }
+    .None
+}
+
+priv fn copy_dir_files(from: str, to: str) needs { std.sys.Fs } {
+    if !file_exists(from) {
+        return
+    }
+    let _ = try {
+        std.sys.Fs.make_dir_all(to)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let entries_opt: Option<Vec<std.sys.DirEntry>> = try {
+        .Some(std.sys.Fs.list(from)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if entries_opt is .Some(entries) {
+        for de in entries {
+            if de.kind != std.sys.FileKind.File {
+                continue
+            }
+            let src = std.path.join(from, de.name)
+            let dst = std.path.join(to, de.name)
+            let bytes_opt: Option<Vec<u8>> = try {
+                .Some(std.sys.Fs.read(src)?)
+            } catch {
+                std.sys.IoError { .. } => .None,
+            }
+            if bytes_opt is .Some(bytes) {
+                let _ = try {
+                    std.sys.Fs.write(dst, bytes)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+            }
+        }
+    }
+}
+
+priv fn reveal_path_in_file_manager(path: str) -> bool needs { WinExRaw } {
+    if path.trim().is_empty() {
+        return false
+    }
+    provide { std.mem.Arena } {
+        let cp = std.ffi.CStr.from_str(path) catch {
+            std.Malformed { .. } => return false,
+        }
+        WinExRaw.open_path(cp) != 0
+    }
+}
+
+/// Renames the open project (updating its bundle `project.json` and library row when saved).
+pub fn EditorApp.rename_current_project(mut a: EditorApp, new_name: str, now_ms: f64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let trimmed = new_name.trim()
+    if trimmed.is_empty() {
+        a.toast_error("Rename failed", "A project needs a name.", now_ms)
+        return false
+    }
+    let current = a.store.project_cloned()
+    if current.name == trimmed {
+        return false
+    }
+    let next = current.clone()
+    next.name = trimmed.clone()
+    next.updated_at = sf_storage.now_iso8601()
+    if a.bundle_path.trim().is_empty() {
+        a.bundle_path = default_bundle_root(a.app_data, trimmed)
+    }
+    let paths = bundle_paths_of(a)
+    if sf_storage.Bundle.exists(a.bundle_path) {
+        let bundle = sf_storage.Bundle { bundle_paths: paths.clone() }
+        let saved = try {
+            bundle.save(next)?
+            true
+        } catch {
+            err => {
+                a.toast_error("Rename failed", err.message(), now_ms)
+                false
+            }
+        }
+        if !saved {
+            return false
+        }
+    } else {
+        let created = try {
+            let _ = sf_storage.Bundle.create(a.bundle_path, next)?
+            true
+        } catch {
+            err => {
+                a.toast_error("Rename failed", err.message(), now_ms)
+                false
+            }
+        }
+        if !created {
+            return false
+        }
+    }
+    sf_app.record_in_library(a.app_data, next, paths.root())
+    let changed = a.store.replace("Rename project", next)
+    if changed {
+        a.save_label = "Saved locally"
+        a.dirty_save = false
+        a.last_edit_ms = now_ms
+    }
+    a.refresh_library()
+    true
+}
+
+/// Duplicates the open project (including media/telemetry) under a new id and opens the copy.
+pub fn EditorApp.duplicate_current_project(mut a: EditorApp, now_ms: f64) -> bool needs { std.sys.Fs, std.sys.Clock, sf_media.FfRaw, sf_io.AudioRaw } {
+    let source = a.store.project_cloned()
+    let source_root = if a.bundle_path.trim().is_empty() {
+        default_bundle_root(a.app_data, source.name)
+    } else {
+        a.bundle_path.clone()
+    }
+    a.bundle_path = source_root.clone()
+    // Mirror the menu's ensure step so the source project stays in the library alongside its copy.
+    let _ = try {
+        if !sf_storage.Bundle.exists(source_root) {
+            let _ = sf_storage.Bundle.create(source_root, source)?
+        } else {
+            let existing = sf_storage.Bundle { bundle_paths: sf_storage.BundlePaths.new(source_root) }
+            let _ = existing.save(source)?
+        }
+        sf_app.record_in_library(a.app_data, source, source_root)
+        true
+    } catch {
+        err => {
+            let _ = err
+            false
+        }
+    }
+    let new_name = "${source.name} copy"
+    let stamp = sf_storage.now_iso8601()
+    let new_id = fresh_seed_id("project", (now_ms * 1000.0).to_u64())
+    let copy = source.clone()
+    copy.id = new_id.clone()
+    copy.name = new_name.clone()
+    copy.created_at = stamp.clone()
+    copy.updated_at = stamp.clone()
+    let base = default_bundle_root(a.app_data, new_name)
+    let root = pick_unused_bundle_root(base)
+    let created = try {
+        let _ = sf_storage.Bundle.create(root, copy)?
+        true
+    } catch {
+        err => {
+            a.toast_error("Duplicate failed", err.message(), now_ms)
+            false
+        }
+    }
+    if !created {
+        return false
+    }
+    if !source_root.is_empty() && file_exists(source_root) {
+        let src_paths = sf_storage.BundlePaths.new(source_root)
+        let dst_paths = sf_storage.BundlePaths.new(root)
+        copy_dir_files(src_paths.media_dir(), dst_paths.media_dir())
+        copy_dir_files(src_paths.telemetry_dir(), dst_paths.telemetry_dir())
+    }
+    sf_app.record_in_library(a.app_data, copy, root)
+    a.refresh_library()
+    if try_load_bundle_quiet(mut a, root, now_ms) {
+        return true
+    }
+    a.toast_info("Duplicated project", new_name, now_ms)
+    true
+}
+
+/// Deletes a project bundle + library row by id; opens the next recent project if it was current.
+pub fn EditorApp.delete_project_by_id(mut a: EditorApp, project_id: str, now_ms: f64) -> bool needs { std.sys.Fs, std.sys.Clock, sf_media.FfRaw, sf_io.AudioRaw } {
+    let lib_opt: Option<sf_storage.LibraryStore> = try {
+        .Some(sf_storage.LibraryStore.open(a.app_data)?)
+    } catch {
+        err => {
+            let _ = err
+            .None
+        }
+    }
+    let .Some(lib) = lib_opt else {
+        a.toast_error("Delete failed", "Could not read the project list.", now_ms)
+        return false
+    }
+    let entry_opt = find_library_entry(lib, project_id)
+    let .Some(entry) = entry_opt else {
+        a.toast_error("Delete failed", "Project not found.", now_ms)
+        return false
+    }
+    let was_current = a.store.project().id == project_id || a.bundle_path == entry.path
+    let deleted_name = entry.name.clone()
+    if sf_storage.Bundle.exists(entry.path) {
+        let removed = try {
+            sf_storage.delete_bundle(entry.path)?
+            true
+        } catch {
+            err => {
+                a.toast_error("Delete failed", err.message(), now_ms)
+                false
+            }
+        }
+        if !removed {
+            return false
+        }
+    }
+    let _ = lib.remove(project_id)
+    let saved = try {
+        lib.save()?
+        true
+    } catch {
+        err => {
+            a.toast_error("Delete failed", err.message(), now_ms)
+            false
+        }
+    }
+    if !saved {
+        return false
+    }
+    a.refresh_library()
+    if was_current {
+        let recents = a.recent_projects.clone()
+        let loaded = false
+        for recent in recents {
+            if sf_storage.Bundle.exists(recent.path) {
+                if try_load_bundle_quiet(mut a, recent.path, now_ms) {
+                    loaded = true
+                    break
+                }
+            }
+        }
+        if !loaded {
+            a.new_project(now_ms)
+        }
+    }
+    a.toast_info("Project deleted", deleted_name, now_ms)
+    true
+}
+
+/// Reveals the open project's bundle folder in the desktop file manager.
+pub fn EditorApp.reveal_current_project(mut a: EditorApp, now_ms: f64) -> bool needs { std.sys.Fs, std.sys.Clock, WinExRaw } {
+    let target = if !a.bundle_path.is_empty() && sf_storage.Bundle.exists(a.bundle_path) {
+        a.bundle_path.clone()
+    } else {
+        let lib_opt: Option<sf_storage.LibraryStore> = try {
+            .Some(sf_storage.LibraryStore.open(a.app_data)?)
+        } catch {
+            err => {
+                let _ = err
+                .None
+            }
+        }
+        let found = ""
+        if lib_opt is .Some(lib) {
+            let id = a.store.project().id.clone()
+            if find_library_entry(lib, id) is .Some(entry) {
+                if sf_storage.Bundle.exists(entry.path) {
+                    found = entry.path.clone()
+                }
+            }
+        }
+        found
+    }
+    if target.is_empty() {
+        a.toast_info("Nothing to reveal", "Save the project first to show its folder.", now_ms)
+        return false
+    }
+    let folder = std.path.parent_in(std.path.host_flavor(), target) ?? target.clone()
+    let ok = reveal_path_in_file_manager(folder)
+    if !ok {
+        a.toast_error("Could not reveal project", folder, now_ms)
+    }
+    ok
 }
 
 // -- Toasts ------------------------------------------------------------------------------------
@@ -1196,6 +1705,7 @@ pub fn EditorApp.delete_selected(mut a: EditorApp) needs { std.sys.Clock } {
 
 pub fn EditorApp.select_context(mut a: EditorApp, ctx: Option<ContextPanel>) {
     a.context = ctx.clone()
+    a.left_scroll_y = 0.0
     match ctx {
         .Some(panel) => match panel {
             .Clip(id) => a.store.select_clip(.Some(id.clone())),
@@ -1207,12 +1717,70 @@ pub fn EditorApp.select_context(mut a: EditorApp, ctx: Option<ContextPanel>) {
 
 pub fn EditorApp.activate_left_tab(mut a: EditorApp, tab: LeftTab) {
     a.context = .None
+    a.left_scroll_y = 0.0
     if a.left_tab == tab {
         a.collapse_media = !a.collapse_media
     } else {
         a.left_tab = tab
         a.collapse_media = false
     }
+}
+
+/// True when the inspector section card with `key` is collapsed.
+pub fn EditorApp.is_section_collapsed(a: EditorApp, key: str) -> bool {
+    for existing in a.section_collapsed {
+        if existing == key {
+            return true
+        }
+    }
+    false
+}
+
+/// Collapses an expanded section card or expands a collapsed one.
+pub fn EditorApp.toggle_section_collapsed(mut a: EditorApp, key: str) {
+    let kept: Vec<str> = []
+    let found = false
+    for existing in a.section_collapsed {
+        if existing == key {
+            found = true
+        } else {
+            kept.push(existing.clone())
+        }
+    }
+    if found {
+        a.section_collapsed = kept
+    } else {
+        a.section_collapsed = kept
+        a.section_collapsed.push(key.clone())
+    }
+}
+
+/// Starts one undo transaction shared by a whole slider or timeline drag gesture.
+pub fn EditorApp.begin_gesture(mut a: EditorApp) {
+    if a.gesture_active {
+        return
+    }
+    a.gesture_active = true
+    a.store.begin_transaction("Edit")
+}
+
+/// Commits the gesture transaction so the drag produces exactly one undo entry.
+pub fn EditorApp.end_gesture(mut a: EditorApp) {
+    if !a.gesture_active {
+        return
+    }
+    a.gesture_active = false
+    a.store.commit_transaction()
+}
+
+/// Alias for callers using the free-function spelling.
+pub fn begin_gesture(mut app: EditorApp) {
+    app.begin_gesture()
+}
+
+/// Alias for callers using the free-function spelling.
+pub fn end_gesture(mut app: EditorApp) {
+    app.end_gesture()
 }
 
 // -- Add overlays & blocks at playhead ----------------------------------------------------------
@@ -1225,6 +1793,9 @@ pub fn EditorApp.add_zoom_at_playhead(mut a: EditorApp) needs { std.sys.Clock } 
     let next = sf_engine.editor.add_zoom(proj, zoom)
     if commit_project_edit(mut a, "Add zoom", next, clock_ms()) {
         a.context = .Some(.Zoom(id))
+        a.collapse_media = false
+        a.left_tab = .Effects
+        a.left_scroll_y = 0.0
     }
 }
 
@@ -1254,6 +1825,9 @@ pub fn EditorApp.add_blur_at_playhead(mut a: EditorApp) needs { std.sys.Clock } 
     next.blurs = .Some(list)
     if commit_project_edit(mut a, "Add blur", next, clock_ms()) {
         a.context = .Some(.Blur(id))
+        a.collapse_media = false
+        a.left_tab = .Effects
+        a.left_scroll_y = 0.0
     }
 }
 
@@ -1273,6 +1847,9 @@ pub fn EditorApp.add_camera_focus_at_playhead(mut a: EditorApp) needs { std.sys.
     next.camera_focus.sort_by { (x: sf_core.CameraFocusSegment, y: sf_core.CameraFocusSegment) -> Ordering => sf_engine.autoedit.f64_cmp(x.start, y.start) }
     if commit_project_edit(mut a, "Add camera focus", next, clock_ms()) {
         a.context = .Some(.CameraFocus(id))
+        a.collapse_media = false
+        a.left_tab = .Effects
+        a.left_scroll_y = 0.0
     }
 }
 
@@ -1284,6 +1861,9 @@ pub fn EditorApp.add_caption_at_playhead(mut a: EditorApp) needs { std.sys.Clock
     let next = sf_engine.editor.add_caption(a.store.project(), cue)
     if commit_project_edit(mut a, "Add caption", next, clock_ms()) {
         a.context = .Some(.Caption(id))
+        a.collapse_media = false
+        a.left_tab = .Text
+        a.left_scroll_y = 0.0
     }
 }
 
@@ -1311,6 +1891,9 @@ pub fn EditorApp.add_keystroke_at_playhead(mut a: EditorApp) needs { std.sys.Clo
     next.keystroke_style = .Some(ks_style)
     if commit_project_edit(mut a, "Add keystroke", next, clock_ms()) {
         a.context = .Some(.Keystroke(id))
+        a.collapse_media = false
+        a.left_tab = .Text
+        a.left_scroll_y = 0.0
     }
 }
 
@@ -1610,7 +2193,747 @@ pub fn EditorApp.cancel_live_recording(mut a: EditorApp, now_ms: f64) needs { sf
     a.toast_info("Recording discarded", "Partial capture files were removed.", now_ms)
 }
 
+// -- Voiceover capture -------------------------------------------------------------------------
+
+priv fn voiceover_bars_for(phase: i32, elapsed: f64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(36)
+    for idx in 0..36u64 {
+        let x = idx.to_f64()
+        let wave = (x * 0.65).sin().abs() * 0.65 + (x * 0.21).sin().abs()
+        let wave_clamped = if wave > 1.4 { 1.4 } else { wave }
+        let base = 10.0 + wave_clamped * 26.0
+        let height = if phase == 1 {
+            let ripple = (x * 0.7 + elapsed * 6.0).sin() * 0.18 + 0.82
+            base * ripple
+        } else if phase == 2 {
+            base * 0.42
+        } else {
+            base * 0.55
+        }
+        let clamped = if height < 0.0 { 0.0 } else if height > 38.0 { 38.0 } else { height }
+        out.push((clamped / 38.0).to_f32())
+    }
+    out
+}
+
+/// Starts a mic-only voiceover take into the bundle media folder using `LiveRecorder`.
+pub fn EditorApp.start_voiceover_rec(mut a: EditorApp, now_ms: f64) needs { std.sys.Fs, std.sys.Clock, sf_io.CapRaw } {
+    if a.voiceover_recorder.is_active() || a.voiceover_ui.phase == 1 {
+        a.toast_info("Already recording", "Stop the current take first.", now_ms)
+        return
+    }
+    a.voiceover_ui.open = true
+    let trimmed = a.voiceover_ui.take_name.trim()
+    let name = if trimmed.is_empty() { "Voiceover" } else { trimmed.clone() }
+    let paths = bundle_paths_of(a)
+    let layout_ok = try {
+        if !paths.root().is_empty() {
+            std.sys.Fs.make_dir_all(paths.media_dir())?
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !layout_ok {
+        let msg = "Could not create the media folder for the take."
+        a.voiceover_ui.error = msg.clone()
+        a.voiceover_ui.phase = 0
+        a.toast_error("Voiceover failed", msg, now_ms)
+        return
+    }
+    let stamp = (now_ms * 1000.0).to_u64() ^ std.sys.Clock.now()
+    let slug = sf_app.slugify_name(name)
+    let take_path = std.path.join(paths.media_dir(), "voiceover-${slug}-${stamp}.wav")
+    let cfg = sf_io.capture.LiveRecorderConfig {
+        screen_out: "",
+        webcam_out: "",
+        mic_out: take_path.clone(),
+        sys_out: "",
+        telemetry_out: "",
+        fps: 30,
+        want_screen: false,
+        want_webcam: false,
+        want_mic: true,
+        want_sys: false,
+    }
+    let rec_opt: Option<sf_io.capture.LiveRecorder> = try {
+        .Some(sf_io.capture.LiveRecorder.start(cfg)?)
+    } catch {
+        err => {
+            let msg = sf_io.capture.CaptureError.message(err)
+            a.voiceover_ui.error = msg.clone()
+            a.voiceover_ui.phase = 0
+            a.voiceover_ui.elapsed_s = 0.0
+            a.voiceover_ui.take_path = ""
+            a.toast_error("Voiceover failed", msg, now_ms)
+            .None
+        }
+    }
+    let .Some(rec) = rec_opt else { return }
+    a.voiceover_recorder = rec
+    a.voiceover_ui.open = true
+    a.voiceover_ui.phase = 1
+    a.voiceover_ui.take_name = name.clone()
+    a.voiceover_ui.take_path = take_path
+    a.voiceover_ui.elapsed_s = 0.0
+    a.voiceover_ui.size_bytes = 0
+    a.voiceover_ui.error = ""
+    a.voiceover_ui.started_ms = now_ms.to_i64()
+    a.voiceover_ui.bars = voiceover_bars_for(1, 0.0)
+}
+
+/// Stops the active voiceover take and moves the dialog into Review when a file was written.
+pub fn EditorApp.stop_voiceover_rec(mut a: EditorApp, now_ms: f64) needs { std.sys.Fs, std.sys.Clock, sf_io.CapRaw } {
+    if a.voiceover_ui.phase != 1 && !a.voiceover_recorder.is_active() {
+        return
+    }
+    let rec_elapsed = if a.voiceover_recorder.is_active() {
+        a.voiceover_recorder.elapsed()
+    } else {
+        0.0
+    }
+    let _ = a.voiceover_recorder.stop()
+    let clock_elapsed = (now_ms - a.voiceover_ui.started_ms.to_f64()) / 1000.0
+    let elapsed = if rec_elapsed > 0.0 {
+        rec_elapsed
+    } else if clock_elapsed > 0.0 {
+        clock_elapsed
+    } else {
+        a.voiceover_ui.elapsed_s
+    }
+    let path = a.voiceover_ui.take_path.clone()
+    let exists = !path.is_empty() && (std.sys.Fs.exists(path) ?? false)
+    let len = if exists {
+        try {
+            std.sys.Fs.stat(path)?.len
+        } catch {
+            std.sys.IoError { .. } => 0,
+        }
+    } else {
+        0
+    }
+    if !exists || len == 0 {
+        let msg = "No audio was captured. Check the microphone and try again."
+        a.voiceover_ui.phase = 0
+        a.voiceover_ui.elapsed_s = 0.0
+        a.voiceover_ui.size_bytes = 0
+        a.voiceover_ui.error = msg.clone()
+        a.voiceover_ui.bars = voiceover_bars_for(0, 0.0)
+        a.toast_error("Voiceover", msg, now_ms)
+        return
+    }
+    let safe_elapsed = if elapsed > 0.0 { elapsed } else { 0.1 }
+    a.voiceover_ui.elapsed_s = safe_elapsed
+    a.voiceover_ui.size_bytes = len
+    a.voiceover_ui.error = ""
+    a.voiceover_ui.phase = 2
+    a.voiceover_ui.bars = voiceover_bars_for(2, safe_elapsed)
+}
+
+/// Registers the reviewed voiceover take as an audio asset and places it at the playhead.
+pub fn EditorApp.commit_voiceover_take(mut a: EditorApp, now_ms: f64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let take_path = a.voiceover_ui.take_path.clone()
+    if take_path.trim().is_empty() {
+        a.toast_error("No take yet", "Record a take first, then choose Use voiceover.", now_ms)
+        return false
+    }
+    if !file_exists(take_path) {
+        a.toast_error("No take yet", "The recorded take is missing. Record it again.", now_ms)
+        return false
+    }
+    let trimmed = a.voiceover_ui.take_name.trim()
+    let name = if trimmed.is_empty() { "Voiceover" } else { trimmed.clone() }
+    let duration = if a.voiceover_ui.elapsed_s.is_finite() && a.voiceover_ui.elapsed_s > 0.0 {
+        a.voiceover_ui.elapsed_s
+    } else {
+        0.1
+    }
+    let fsize = try {
+        std.sys.Fs.stat(take_path)?.len
+    } catch {
+        std.sys.IoError { .. } => 0,
+    }
+    let paths = bundle_paths_of(a)
+    let layout_ok = try {
+        paths.ensure_layout()?
+        true
+    } catch {
+        err => {
+            let _ = err
+            false
+        }
+    }
+    if !layout_ok {
+        a.toast_error("Could not add voiceover", "The project media folder could not be created.", now_ms)
+        return false
+    }
+    let asset_id = fresh_seed_id("voiceover", (now_ms * 1000.0).to_u64())
+    let dest = try {
+        sf_storage.copy_into_media(paths, take_path, asset_id)?
+    } catch {
+        err => {
+            a.toast_error("Could not add voiceover", err.message(), now_ms)
+            ""
+        }
+    }
+    if dest.is_empty() {
+        return false
+    }
+    let ext = sf_storage.extension_of(take_path)
+    let rel = "media/$asset_id.$ext"
+    let fp = try {
+        sf_storage.fingerprint_file(take_path)?
+    } catch {
+        err => {
+            let _ = err
+            ""
+        }
+    }
+    let metadata = sf_core.AssetMetadata {
+        kind: sf_core.MediaKind.Audio,
+        duration,
+        width: 0,
+        height: 0,
+        fps: .None,
+        video_codec: .None,
+        audio_codec: .Some("pcm_s16le"),
+        has_video: false,
+        has_audio: true,
+        rotation: 0,
+        sample_rate: .Some(48_000),
+        channels: .Some(2),
+        bitrate: .None,
+        file_size: fsize,
+        mime_type: "audio/wav",
+    }
+    let asset = sf_core.ProjectAsset {
+        id: asset_id.clone(),
+        name: "${name}.wav",
+        rel_path: .Some(rel),
+        abs_path: .None,
+        fingerprint: fp,
+        metadata,
+        extra: Map.new(),
+    }
+    let next = a.store.project_cloned()
+    let assets = next.assets ?? []
+    assets.push(asset.clone())
+    next.assets = .Some(assets)
+    let pa = sf_engine.editor.PlacementAsset {
+        id: asset.id.clone(),
+        name: name.clone(),
+        kind: sf_core.MediaKind.Audio,
+        clip_kind: .Some(sf_core.ClipKind.Audio),
+        duration: .Some(duration),
+        start_offset: 0.0,
+        width: .None,
+        height: .None,
+        volume: .Some(sf_engine.editor.VOICE_VOLUME),
+    }
+    let opts = sf_engine.editor.PlacementOptions { at: a.transport.time(), canvas: next.canvas, track_id: .None }
+    let placed_clip: Option<str> = .None
+    match place_asset(next, pa, opts) {
+        .Some((proj_after, clip_id, _)) => {
+            next = proj_after
+            placed_clip = .Some(clip_id)
+        }
+        .None => (),
+    }
+    if placed_clip.is_none() {
+        let _ = try {
+            std.sys.Fs.remove(dest)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        a.toast_error("Could not add voiceover", "There was no room for that clip.", now_ms)
+        return false
+    }
+    let ok = commit_project_edit(mut a, "Add voiceover", next, now_ms)
+    if !ok {
+        return false
+    }
+    let bin = MediaBinItem {
+        id: asset_id.clone(),
+        name: asset.name.clone(),
+        kind: sf_core.MediaKind.Audio,
+        path: dest,
+        duration,
+        width: 0,
+        height: 0,
+        file_size: fsize,
+        thumb: .None,
+        waveform: [],
+    }
+    let kept: Vec<MediaBinItem> = []
+    for old in a.media_bin {
+        if old.id != bin.id {
+            kept.push(old.clone())
+        }
+    }
+    kept.push(bin)
+    a.media_bin = kept
+    if placed_clip is .Some(cid) {
+        a.store.select_clip(.Some(cid))
+    }
+    a.voiceover_ui.open = false
+    a.voiceover_ui.phase = 0
+    a.voiceover_ui.take_path = ""
+    a.voiceover_ui.elapsed_s = 0.0
+    a.voiceover_ui.size_bytes = 0
+    a.voiceover_ui.error = ""
+    a.voiceover_ui.bars = []
+    a.voiceover_ui.started_ms = 0
+    a.toast_info("Voiceover added", name, now_ms)
+    true
+}
+
+/// Cancels the active voiceover take, removes its partial file, and closes the dialog.
+pub fn EditorApp.cancel_voiceover(mut a: EditorApp, now_ms: f64) needs { std.sys.Fs, std.sys.Clock, sf_io.CapRaw } {
+    if a.voiceover_recorder.is_active() {
+        let _ = a.voiceover_recorder.cancel()
+    }
+    let path = a.voiceover_ui.take_path.clone()
+    if !path.is_empty() && (std.sys.Fs.exists(path) ?? false) {
+        let _ = try {
+            std.sys.Fs.remove(path)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+    a.voiceover_ui.open = false
+    a.voiceover_ui.phase = 0
+    a.voiceover_ui.take_path = ""
+    a.voiceover_ui.elapsed_s = 0.0
+    a.voiceover_ui.size_bytes = 0
+    a.voiceover_ui.error = ""
+    a.voiceover_ui.bars = []
+    a.voiceover_ui.started_ms = 0
+    a.toast_info("Voiceover discarded", "", now_ms)
+}
+
+// -- YouTube import ----------------------------------------------------------------------------
+
+priv fn yt_invalid_link() -> str {
+    "That does not look like a YouTube video link. Paste a youtube.com/watch, youtube.com/shorts or youtu.be link and try again."
+}
+
+priv fn yt_find_once(s: str, sep: str) -> Option<(str, str)> {
+    let idx_opt: Option<u64> = try {
+        .Some(s.find(sep)?)
+    } catch {
+        std.NotFound => .None,
+    }
+    if idx_opt is .Some(pos) {
+        .Some((s[0..pos].clone(), s[(pos + sep.len())..s.len()].clone()))
+    } else {
+        .None
+    }
+}
+
+priv fn yt_trim_slashes(s: str) -> str {
+    let start: u64 = 0
+    while start < s.len() && s.byte(start) == '/' {
+        start += 1
+    }
+    let end: u64 = s.len()
+    while end > start && s.byte(end - 1) == '/' {
+        end -= 1
+    }
+    s[start..end].clone()
+}
+
+priv fn yt_valid_video_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 64 {
+        return false
+    }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '-'
+            || b == '_'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn yt_with_query(base: str, query: Option<str>) -> str {
+    if query is .Some(q) {
+        if !q.is_empty() {
+            return "$base?$q"
+        }
+    }
+    base.clone()
+}
+
+/// Validates and normalizes a YouTube video URL (watch, shorts, live, embed, youtu.be).
+pub fn validate_youtube_url(input: str) -> Result<str, str> {
+    let trimmed = input.trim()
+    if trimmed.is_empty() {
+        return .Err("Paste a YouTube link first — for example https://www.youtube.com/watch?v=… .")
+    }
+    if trimmed.starts_with("-") {
+        return .Err(yt_invalid_link())
+    }
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b <= 32 || b == 127 {
+            return .Err(yt_invalid_link())
+        }
+    }
+    let without_fragment = match yt_find_once(trimmed, "#") {
+        .Some(pair) => pair.0,
+        .None => trimmed.clone(),
+    }
+    let rest = match yt_find_once(without_fragment, "://") {
+        .Some(pair) => {
+            let scheme = std.text.ascii_lower_str(pair.0)
+            if scheme != "http" && scheme != "https" {
+                return .Err(yt_invalid_link())
+            }
+            pair.1
+        }
+        .None => without_fragment.clone(),
+    }
+    let slash_opt: Option<u64> = try {
+        .Some(rest.find("/")?)
+    } catch {
+        std.NotFound => .None,
+    }
+    let authority = match slash_opt {
+        .Some(idx) => rest[0..idx].clone(),
+        .None => rest.clone(),
+    }
+    let path_query = match slash_opt {
+        .Some(idx) => rest[idx..rest.len()].clone(),
+        .None => "",
+    }
+    if authority.is_empty() || authority.contains("@") || authority.contains(":") {
+        return .Err(yt_invalid_link())
+    }
+    let host = std.text.ascii_lower_str(authority)
+    if host != "youtube.com"
+        && host != "www.youtube.com"
+        && host != "m.youtube.com"
+        && host != "music.youtube.com"
+        && host != "youtu.be"
+        && host != "www.youtu.be"
+    {
+        return .Err(yt_invalid_link())
+    }
+    let pq = yt_find_once(path_query, "?")
+    let path = match pq {
+        .Some(pair) => pair.0,
+        .None => path_query.clone(),
+    }
+    let query: Option<str> = match pq {
+        .Some(pair) => .Some(pair.1),
+        .None => .None,
+    }
+    if host == "youtu.be" || host == "www.youtu.be" {
+        let id = yt_trim_slashes(path)
+        if !yt_valid_video_id(id) || id.contains("/") {
+            return .Err(yt_invalid_link())
+        }
+        return .Ok(yt_with_query("https://youtu.be/$id", query))
+    }
+    if path == "/watch" {
+        let video_id = ""
+        if query is .Some(q) {
+            for pair in q.split("&") {
+                if yt_find_once(pair, "=") is .Some(kv) {
+                    if kv.0 == "v" {
+                        video_id = kv.1.clone()
+                    }
+                }
+            }
+        }
+        if !video_id.is_empty() && yt_valid_video_id(video_id) {
+            return .Ok(yt_with_query("https://$host/watch", query))
+        }
+        return .Err(yt_invalid_link())
+    }
+    for prefix in ["/shorts/", "/live/", "/embed/"] {
+        if path.starts_with(prefix) {
+            let id = yt_trim_slashes(path[prefix.len()..path.len()].clone())
+            if yt_valid_video_id(id) && !id.contains("/") {
+                return .Ok(yt_with_query("https://$host${prefix}$id", query))
+            }
+            return .Err(yt_invalid_link())
+        }
+    }
+    .Err(yt_invalid_link())
+}
+
+priv fn youtube_last_line(text: str) -> str {
+    let lines = text.lines()
+    let i = lines.len()
+    while i > 0 {
+        i -= 1
+        let line = lines[i].trim()
+        if !line.is_empty() {
+            return line.clone()
+        }
+    }
+    ""
+}
+
+priv fn youtube_find_downloaded(stdout: str, work_dir: str) -> str needs { std.sys.Fs } {
+    let lines = stdout.lines()
+    let i = lines.len()
+    while i > 0 {
+        i -= 1
+        let line = lines[i].trim()
+        if line.is_empty() || line.starts_with("[") || line.starts_with("download:EZYT|") || line.starts_with("EZYT|") {
+            continue
+        }
+        if std.sys.Fs.exists(line) ?? false {
+            return line.clone()
+        }
+    }
+    let entries_opt: Option<Vec<std.sys.DirEntry>> = try {
+        .Some(std.sys.Fs.list(work_dir)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if entries_opt is .Some(entries) {
+        for de in entries {
+            if de.kind != std.sys.FileKind.File || de.name.starts_with(".") || de.name.ends_with(".part") {
+                continue
+            }
+            let path = std.path.join(work_dir, de.name)
+            let len = try {
+                std.sys.Fs.stat(path)?.len
+            } catch {
+                std.sys.IoError { .. } => 0,
+            }
+            if len > 0 {
+                return path
+            }
+        }
+    }
+    ""
+}
+
+/// Validates `youtube_ui.url`, runs `yt-dlp` for the selected mode into the bundle cache,
+/// then imports the downloaded file into the project and places it on the timeline.
+pub fn EditorApp.start_youtube_download(mut a: EditorApp, now_ms: f64) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, sf_media.FfRaw } {
+    if a.youtube_ui.phase == 1 {
+        a.toast_info("Download already in progress", "Cancel the download before starting another.", now_ms)
+        return false
+    }
+    let mode: i32 = if a.youtube_ui.mode == 1 { 1i32 } else { 0i32 }
+    let normalized = match validate_youtube_url(a.youtube_ui.url) {
+        .Ok(url) => url,
+        .Err(reason) => {
+            a.youtube_ui.phase = 0
+            a.youtube_ui.error = reason.clone()
+            a.youtube_ui.stage = ""
+            a.youtube_ui.detail = ""
+            a.youtube_ui.progress = 0.0
+            a.youtube_ui.open = true
+            a.youtube_ui.floating_open = false
+            a.toast_error("YouTube import failed", reason, now_ms)
+            return false
+        }
+    }
+    a.youtube_ui.url = normalized.clone()
+    a.youtube_ui.phase = 1
+    a.youtube_ui.error = ""
+    a.youtube_ui.progress = 0.0
+    a.youtube_ui.stage = "Fetching info…"
+    a.youtube_ui.detail = "Fetching info…"
+    a.youtube_ui.out_path = ""
+    a.youtube_ui.open = false
+    a.youtube_ui.floating_open = true
+
+    let paths = bundle_paths_of(a)
+    let cache_root = if paths.root().is_empty() {
+        std.path.join(a.app_data, "cache")
+    } else {
+        paths.cache_dir()
+    }
+    let stamp = (now_ms * 1000.0).to_u64() ^ std.sys.Clock.now()
+    let work_dir = std.path.join(cache_root, "youtube-$stamp")
+    let dir_ok = try {
+        std.sys.Fs.make_dir_all(work_dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !dir_ok {
+        let msg = "Could not prepare the download folder."
+        a.youtube_ui.phase = 2
+        a.youtube_ui.error = msg.clone()
+        a.youtube_ui.detail = msg.clone()
+        a.youtube_ui.stage = "Error"
+        a.youtube_ui.floating_open = true
+        a.toast_error("YouTube import failed", msg, now_ms)
+        return false
+    }
+
+    let argv: Vec<str> = ["yt-dlp"]
+    if mode == 1 {
+        argv.push("-f")
+        argv.push("bestaudio/best")
+        argv.push("-x")
+        argv.push("--audio-format")
+        argv.push("m4a")
+        argv.push("--audio-quality")
+        argv.push("0")
+    } else {
+        argv.push("-f")
+        argv.push("bv*+ba/b")
+        argv.push("--merge-output-format")
+        argv.push("mp4")
+    }
+    argv.push("--no-playlist")
+    argv.push("--no-part")
+    argv.push("--newline")
+    argv.push("-o")
+    argv.push(std.path.join(work_dir, "%(title).80s.%(ext)s"))
+    argv.push("--print")
+    argv.push("after_move:filepath")
+    argv.push(normalized)
+    let cmd = std.sys.argv_command(argv)
+
+    a.youtube_ui.stage = "Downloading…"
+    a.youtube_ui.detail = "Downloading…"
+    let run_err = ""
+    let out_opt: Option<std.sys.Output> = try {
+        .Some(std.sys.Process.run(cmd)?)
+    } catch {
+        std.sys.IoError { .. } => {
+            run_err = "Could not start yt-dlp. Check that it is installed and try again."
+            .None
+        },
+        std.sys.Nonzero { output } => {
+            let tail = youtube_last_line(output.stderr)
+            let use_tail = if tail.is_empty() { youtube_last_line(output.stdout) } else { tail }
+            run_err = if use_tail.is_empty() {
+                "yt-dlp could not download that video."
+            } else {
+                "yt-dlp could not download that video: $use_tail"
+            }
+            .None
+        },
+    }
+    let .Some(output) = out_opt else {
+        let msg = if run_err.is_empty() {
+            "yt-dlp failed to run."
+        } else {
+            run_err.clone()
+        }
+        a.youtube_ui.phase = 2
+        a.youtube_ui.error = msg.clone()
+        a.youtube_ui.detail = msg.clone()
+        a.youtube_ui.stage = "Error"
+        a.youtube_ui.floating_open = true
+        a.toast_error("YouTube import failed", msg, now_ms)
+        return false
+    }
+    let downloaded = youtube_find_downloaded(output.stdout, work_dir)
+    if downloaded.is_empty() {
+        let msg = "yt-dlp finished but produced no media file. Check the link and try again."
+        a.youtube_ui.phase = 2
+        a.youtube_ui.error = msg.clone()
+        a.youtube_ui.detail = msg.clone()
+        a.youtube_ui.stage = "Error"
+        a.youtube_ui.floating_open = true
+        a.toast_error("YouTube import failed", msg, now_ms)
+        return false
+    }
+    a.youtube_ui.out_path = downloaded.clone()
+    a.youtube_ui.progress = 0.97
+    a.youtube_ui.stage = "Importing…"
+    a.youtube_ui.detail = "Importing…"
+    let imported = a.import_media_file(downloaded.clone(), true, now_ms)
+    if !imported {
+        let msg = "Downloaded a file but could not import it."
+        a.youtube_ui.phase = 2
+        a.youtube_ui.error = msg.clone()
+        a.youtube_ui.detail = msg.clone()
+        a.youtube_ui.stage = "Error"
+        a.youtube_ui.floating_open = true
+        a.toast_error("YouTube import failed", msg, now_ms)
+        return false
+    }
+    a.youtube_ui.phase = 3
+    a.youtube_ui.progress = 1.0
+    a.youtube_ui.stage = "Done"
+    a.youtube_ui.detail = downloaded
+    a.youtube_ui.error = ""
+    a.youtube_ui.open = false
+    a.youtube_ui.floating_open = false
+    a.toast_info("YouTube import ready", "Added to timeline.", now_ms)
+    true
+}
+
+// -- Free-function aliases matching the brief's helper spellings -------------------------------
+
+pub fn open_export_guard(mut app: EditorApp) -> bool needs { std.sys.Clock } {
+    app.open_export_guard()
+}
+
+pub fn rename_current_project(mut app: EditorApp, new_name: str, now_ms: f64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    app.rename_current_project(new_name, now_ms)
+}
+
+pub fn duplicate_current_project(mut app: EditorApp, now_ms: f64) -> bool needs { std.sys.Fs, std.sys.Clock, sf_media.FfRaw, sf_io.AudioRaw } {
+    app.duplicate_current_project(now_ms)
+}
+
+pub fn delete_project_by_id(mut app: EditorApp, project_id: str, now_ms: f64) -> bool needs { std.sys.Fs, std.sys.Clock, sf_media.FfRaw, sf_io.AudioRaw } {
+    app.delete_project_by_id(project_id, now_ms)
+}
+
+pub fn reveal_current_project(mut app: EditorApp, now_ms: f64) -> bool needs { std.sys.Fs, std.sys.Clock, WinExRaw } {
+    app.reveal_current_project(now_ms)
+}
+
+pub fn start_voiceover_rec(mut app: EditorApp, now_ms: f64) needs { std.sys.Fs, std.sys.Clock, sf_io.CapRaw } {
+    app.start_voiceover_rec(now_ms)
+}
+
+pub fn stop_voiceover_rec(mut app: EditorApp, now_ms: f64) needs { std.sys.Fs, std.sys.Clock, sf_io.CapRaw } {
+    app.stop_voiceover_rec(now_ms)
+}
+
+pub fn commit_voiceover_take(mut app: EditorApp, now_ms: f64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    app.commit_voiceover_take(now_ms)
+}
+
+pub fn cancel_voiceover(mut app: EditorApp, now_ms: f64) needs { std.sys.Fs, std.sys.Clock, sf_io.CapRaw } {
+    app.cancel_voiceover(now_ms)
+}
+
+pub fn start_youtube_download(mut app: EditorApp, now_ms: f64) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, sf_media.FfRaw } {
+    app.start_youtube_download(now_ms)
+}
+
 // -- Export ------------------------------------------------------------------------------------
+
+/// Refuses to open the export dialog on an empty project (v0.5.0 `open_export` guard).
+/// On success marks the export dialog open and returns `true`.
+pub fn EditorApp.open_export_guard(mut a: EditorApp) -> bool needs { std.sys.Clock } {
+    let has_clip = false
+    for track in a.store.project().tracks {
+        if !track.clips.is_empty() {
+            has_clip = true
+        }
+    }
+    if !has_clip {
+        a.toast_info("Nothing to export", "Import or record a clip first, then export.", clock_ms())
+        return false
+    }
+    a.export_ui.open = true
+    true
+}
 
 pub fn EditorApp.run_export_now(mut a: EditorApp, now_ms: f64) needs { std.sys.Fs, std.sys.Clock, sf_media.FfRaw, sf_render.GpuRaw } {
     let proj = a.store.project_cloned()
@@ -1685,6 +3008,9 @@ pub fn EditorApp.run_export_now(mut a: EditorApp, now_ms: f64) needs { std.sys.F
 pub fn EditorApp.destroy(mut a: EditorApp) needs { sf_io.AudioRaw, sf_io.CapRaw } {
     a.audio_player.pause()
     a.audio_player.destroy()
+    if a.voiceover_recorder.is_active() {
+        let _ = a.voiceover_recorder.cancel()
+    }
     if a.recorder_ui.recording || a.live_recorder.is_active() {
             a.recorder_ui.recording = false
         a.recorder_ui.paused = false
@@ -1781,5 +3107,142 @@ test "ui state editor actions, selection contexts, placement and toasts" {
         assert a.toasts.len() == 1
         assert a.toasts[0].is_error
         a.destroy()
+    }
+}
+
+test "ui state settings gestures sections export guard and add-overlay tab focus" {
+    provide { std.sys.Host, sf_io.AudioRaw, sf_io.CapRaw } {
+        let tmp = std.r#test.TempDir.with_prefix("sf-ui-state-settings-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let app_data = tmp.path()
+
+        let empty = EditorApp.from_project(sf_core.create_empty_project("Untitled project"), app_data)
+        assert empty.store.project().tracks.len() == 2
+        assert empty.store.project().tracks[0].kind == sf_core.TrackKind.Video
+        assert empty.store.project().tracks[0].name == "Video 1"
+        assert empty.store.project().tracks[1].kind == sf_core.TrackKind.Audio
+        assert empty.store.project().tracks[1].name == "Audio 1"
+        assert empty.settings_ui.autosave && !empty.settings_ui.safe_margins
+
+        let changed = SettingsUi.default()
+        changed.autosave = false
+        changed.safe_margins = true
+        save_settings_json(changed, app_data)
+        let loaded = load_settings_json(app_data)
+        assert !loaded.autosave && loaded.safe_margins
+        let second = EditorApp.from_project(sf_core.create_empty_project("Untitled project"), app_data)
+        let reloaded = second.load_settings_json()
+        assert !reloaded.autosave && reloaded.safe_margins
+        assert !second.settings_ui.autosave && second.settings_ui.safe_margins
+
+        assert !empty.is_section_collapsed("transform")
+        empty.toggle_section_collapsed("transform")
+        assert empty.is_section_collapsed("transform")
+        empty.toggle_section_collapsed("transform")
+        assert !empty.is_section_collapsed("transform")
+
+        let history_before = empty.store.history_len()
+        begin_gesture(mut empty)
+        let p1 = empty.store.project_cloned()
+        p1.name = "One"
+        let _ = empty.store.replace("Edit", p1)
+        let p2 = empty.store.project_cloned()
+        p2.name = "Two"
+        let _ = empty.store.replace("Edit", p2)
+        end_gesture(mut empty)
+        assert empty.store.history_len() == history_before + 1
+        empty.undo()
+        assert empty.store.project().name == "Untitled project"
+
+        empty.toasts = []
+        assert !open_export_guard(mut empty)
+        assert empty.toasts.len() == 1 && empty.toasts[0].title == "Nothing to export"
+
+        let demo = EditorApp.from_project(sf_core.create_demo_project(), app_data)
+        defer demo.destroy()
+        assert demo.open_export_guard() && demo.export_ui.open
+        demo.collapse_media = true
+        demo.left_tab = .Media
+        demo.left_scroll_y = 25.0
+        demo.add_zoom_at_playhead()
+        assert !demo.collapse_media && demo.left_tab == .Effects && demo.left_scroll_y == 0.0
+        demo.collapse_media = true
+        demo.left_tab = .Media
+        demo.left_scroll_y = 25.0
+        demo.add_caption_at_playhead()
+        assert !demo.collapse_media && demo.left_tab == .Text && demo.left_scroll_y == 0.0
+    }
+}
+
+test "ui state project crud voiceover commit and youtube url validation" {
+    provide { std.sys.Host, sf_io.AudioRaw, sf_io.CapRaw, sf_media.FfRaw } {
+        let tmp = std.r#test.TempDir.with_prefix("sf-ui-state-crud-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let app_data = tmp.path()
+
+        let a = EditorApp.from_project(sf_core.create_demo_project(), app_data)
+        defer a.destroy()
+        assert !a.rename_current_project("   ", 1_000.0)
+        assert a.store.project().name == "Demo — Ship faster"
+        assert a.rename_current_project("Weekly demo", 1_100.0)
+        assert a.store.project().name == "Weekly demo"
+        assert sf_storage.Bundle.exists(a.bundle_path)
+        let original_id = a.store.project().id.clone()
+        assert a.duplicate_current_project(1_200.0)
+        assert a.store.project().id != original_id
+        assert a.store.project().name == "Weekly demo copy"
+        let copy_id = a.store.project().id.clone()
+        assert a.recent_projects.len() >= 2
+        assert a.delete_project_by_id(copy_id, 1_300.0)
+        assert a.store.project().id == original_id
+
+        let vo = EditorApp.from_project(sf_core.create_empty_project("VO"), app_data)
+        defer vo.destroy()
+        let wav_path = tmp.join("take.wav")?
+        let wav_bytes = sf_io.audio.encode_wav_pcm16(48_000, 2, [0.0f32, 0.0, 0.0, 0.0])
+        std.sys.Fs.write(wav_path, wav_bytes)?
+        vo.voiceover_ui.take_name = "Narration"
+        vo.voiceover_ui.take_path = wav_path
+        vo.voiceover_ui.elapsed_s = 0.5
+        vo.voiceover_ui.size_bytes = 44
+        vo.voiceover_ui.phase = 2
+        vo.voiceover_ui.open = true
+        let assets_before = (vo.store.project().assets ?? []).len()
+        let clips_before = 0
+        for track in vo.store.project().tracks {
+            clips_before += track.clips.len()
+        }
+        assert vo.commit_voiceover_take(1_400.0)
+        assert (vo.store.project().assets ?? []).len() == assets_before + 1
+        let clips_after = 0
+        for track in vo.store.project().tracks {
+            clips_after += track.clips.len()
+        }
+        assert clips_after == clips_before + 1
+        assert !vo.voiceover_ui.open && vo.voiceover_ui.phase == 0
+        vo.undo()
+        assert (vo.store.project().assets ?? []).len() == assets_before
+
+        assert validate_youtube_url("").is_err()
+        assert validate_youtube_url("https://vimeo.com/1").is_err()
+        assert validate_youtube_url("not a link").is_err()
+        match validate_youtube_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ") {
+            .Ok(url) => assert url == "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            .Err(_) => assert false,
+        }
+        match validate_youtube_url("https://youtu.be/dQw4w9WgXcQ?t=10") {
+            .Ok(url) => assert url == "https://youtu.be/dQw4w9WgXcQ?t=10",
+            .Err(_) => assert false,
+        }
+        match validate_youtube_url("https://www.youtube.com/shorts/abc_123") {
+            .Ok(url) => assert url == "https://www.youtube.com/shorts/abc_123",
+            .Err(_) => assert false,
+        }
+        a.youtube_ui.url = "not a link"
+        a.youtube_ui.phase = 0
+        a.toasts = []
+        assert !a.start_youtube_download(1_500.0)
+        assert a.youtube_ui.phase == 0 && !a.youtube_ui.error.is_empty()
+        assert a.toasts.len() == 1
     }
 }

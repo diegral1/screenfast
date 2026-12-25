@@ -26,6 +26,7 @@ Commands:
   project dump [--project <p>]
 
   media import <file> [--project <p>] [--track <id>] [--at <sec>] [--no-place]
+  media youtube <url> [--audio|--video] [--place] [--project <p>] [--track <id>] [--at <sec>]
   media list [--project <p>]
   media remove <asset-id> [--project <p>]
   media probe <file>
@@ -61,10 +62,12 @@ Commands:
 
   zoom list [--project <p>]
   zoom add --start <sec> --end <sec> [--scale <f>] [--x <0..1>] [--y <0..1>] [--project <p>]
-  zoom update <zoom-id> [--start <sec>] [--end <sec>] [--scale <f>] [--x <0..1>] [--y <0..1>] [--project <p>]
+  zoom update <zoom-id> [--start <sec>] [--end <sec>] [--scale <f>] [--x <0..1>] [--y <0..1>]
+              [--effect classic|tilt-3d|dynamic-3d|dolly|float|lens|inherit] [--project <p>]
   zoom remove <zoom-id> [--project <p>]
   zoom generate [--project <p>]                        (alias: auto)
-  zoom settings [--enabled true|false] [--default-scale <f>] [--spotlight true|false] [--motion-blur <f>] [--project <p>]
+  zoom settings [--enabled true|false] [--default-scale <f>] [--spotlight true|false]
+                [--motion-blur <f>] [--effect classic|tilt-3d|dynamic-3d|dolly|float|lens] [--project <p>]
 
   blur list [--project <p>]
   blur add --start <sec> --end <sec> --x <0..1> --y <0..1> --width <0..1> --height <0..1>
@@ -88,7 +91,7 @@ Commands:
   captions remove <cue-id> [--project <p>]
   captions generate [--language <lang>] [--project <p>]
   captions style [--font sans|serif|mono] [--size <px>] [--position tl|tc|tr|ml|c|mr|bl|bc|br]
-                 [--highlight-word true|false] [--project <p>]
+                 [--highlight-word true|false] [--margin <px>] [--project <p>]
   captions export-srt <output.srt> [--project <p>]
   captions export-vtt <output.vtt> [--project <p>]
   captions hex-status [--json]
@@ -97,7 +100,8 @@ Commands:
   keys add --start <sec> --end <sec> --label <str> [--project <p>]
   keys remove <key-id> [--project <p>]
   keys generate [--project <p>]
-  keys style [--enabled true|false] [--position tl|tc|tr|ml|c|mr|bl|bc|br] [--size <f>] [--opacity <f>] [--project <p>]
+  keys style [--enabled true|false] [--position tl|tc|tr|ml|c|mr|bl|bc|br] [--size <f>] [--opacity <f>]
+             [--margin <px>] [--project <p>]
 
   export probe [--json]
   export plan [--project <p>] [--format auto|mp4|webm|gif] [--preset 1080p|720p|4k|vertical|square|gif]
@@ -178,7 +182,8 @@ pub struct ParsedArgs {
 
 priv fn is_bool_only_flag(name: str) -> bool {
     match name {
-        "json" | "yes" | "no-place" | "captions-srt" | "help" | "version" | "settle" => true,
+        "json" | "yes" | "no-place" | "captions-srt" | "help" | "version" | "settle" |
+        "audio" | "video" | "place" => true,
         _ => false,
     }
 }
@@ -699,7 +704,7 @@ pub fn write_raw_json(mut w: std.json.Writer, key: str, raw: str) {
 
 // -- Top-level CLI execution ------------------------------------------------------------------
 
-priv fn run_inner(args: [str]) -> CliRun needs { std.sys.Fs, std.sys.Env, std.sys.Clock, sf_media.FfRaw, sf_render.GpuRaw, sf_io.CapRaw, sf_io.InputRaw } {
+priv fn run_inner(args: [str]) -> CliRun needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, sf_media.FfRaw, sf_render.GpuRaw, sf_io.CapRaw, sf_io.InputRaw } {
     let globals = Globals {}
     let extracted: Result<(Globals, Vec<str>), CliError> = try {
         Result.Ok(extract_globals(args)?)
@@ -774,6 +779,6 @@ priv fn run_inner(args: [str]) -> CliRun needs { std.sys.Fs, std.sys.Env, std.sy
 }
 
 /// Runs the ScreenFast headless CLI and returns exit code + captured stdout/stderr.
-pub fn run_cli(args: [str]) -> CliRun needs { std.sys.Fs, std.sys.Env, std.sys.Clock, sf_media.FfRaw, sf_render.GpuRaw, sf_io.CapRaw, sf_io.InputRaw } {
+pub fn run_cli(args: [str]) -> CliRun needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, sf_media.FfRaw, sf_render.GpuRaw, sf_io.CapRaw, sf_io.InputRaw } {
     run_inner(args)
 }

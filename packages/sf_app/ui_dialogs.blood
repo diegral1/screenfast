@@ -16,6 +16,10 @@ priv const ODL_CZ_RECORDER: i32 = 120
 priv const ODL_CZ_CAPTIONS: i32 = 130
 priv const ODL_CZ_CHEATSHEET: i32 = 140
 priv const ODL_CZ_PALETTE: i32 = 150
+priv const ODL_CZ_SETTINGS: i32 = 160
+priv const ODL_CZ_VOICEOVER: i32 = 170
+priv const ODL_CZ_YOUTUBE: i32 = 180
+priv const ODL_CZ_YOUTUBE_FLOAT: i32 = 96
 priv const ODL_CZ_COUNTDOWN: i32 = 200
 priv const ODL_CZ_PERF: i32 = 210
 priv const ODL_CZ_TOAST: i32 = 214
@@ -119,6 +123,366 @@ priv fn odl_push_char(s: str, codepoint: u32) -> str {
     b.to_str() ?? s.clone()
 }
 
+priv fn odl_fixed1(v: f32) -> str {
+    std.text.fmt_f64_fixed(v.to_f64(), 1)
+}
+
+/// Formats seconds as `m:ss` (v0.5.0 `common::clock`).
+priv fn odl_clock(seconds: f64) -> str {
+    let safe = if seconds.is_finite() && seconds > 0.0 { seconds } else { 0.0 }
+    let mins = (safe / 60.0).floor().to_u64()
+    let secs = (safe % 60.0).floor().to_u64()
+    let sec_txt = if secs < 10 { "0$secs" } else { "$secs" }
+    "$mins:$sec_txt"
+}
+
+/// Formats seconds as `s.s` for voiceover takes (v0.5.0 `common::clock_precise`).
+priv fn odl_clock_precise(seconds: f64) -> str {
+    let safe = if seconds.is_finite() && seconds > 0.0 { seconds } else { 0.0 }
+    "${odl_fixed1(safe.to_f32())}s"
+}
+
+/// Formats a byte count for humans matching `v0.5.0 common::bytes`.
+priv fn odl_bytes(value: u64) -> str {
+    let k: f64 = 1024.0
+    let v = value.to_f64()
+    if v < k {
+        return "${value} B"
+    }
+    if v < k * k {
+        return "${std.text.fmt_f64_fixed(v / k, 1)} KB"
+    }
+    if v < k * k * k {
+        return "${std.text.fmt_f64_fixed(v / (k * k), 1)} MB"
+    }
+    "${std.text.fmt_f64_fixed(v / (k * k * k), 2)} GB"
+}
+
+priv fn odl_parse_iso_seconds(iso: str) -> Option<i64> {
+    if iso.len() < 19 {
+        return .None
+    }
+    let year = odl_parse_u64_tail(iso[0..4].trim())?.to_i64()
+    let month = odl_parse_u64_tail(iso[5..7].trim())?.to_i64()
+    let day = odl_parse_u64_tail(iso[8..10].trim())?.to_i64()
+    let hour = odl_parse_u64_tail(iso[11..13].trim())?.to_i64()
+    let minute = odl_parse_u64_tail(iso[14..16].trim())?.to_i64()
+    let second = odl_parse_u64_tail(iso[17..19].trim())?.to_i64()
+    if month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 60 {
+        return .None
+    }
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = y / 400
+    let yoe = y - era * 400
+    let mp = if month > 2 { month - 3 } else { month + 9 }
+    let doy = (153 * mp + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    let days = era * 146097 + doe - 719468
+    .Some(days * 86400 + hour * 3600 + minute * 60 + second)
+}
+
+/// Formats "when did I last touch this" matching v0.5.0 projects/format.rs.
+priv fn odl_updated_label(iso: str, now_ms: f64) -> str {
+    let then = match odl_parse_iso_seconds(iso) {
+        .Some(v) => v,
+        .None => return "Unknown",
+    }
+    let now_s = (now_ms / 1000.0).floor().to_i64()
+    let delta = if now_s > then { now_s - then } else { 0 }
+    if delta < 45 {
+        return "Just now"
+    }
+    if delta < 3600 {
+        let mins = delta / 60
+        let shown = if mins < 1 { 1 } else { mins }
+        return "${shown}m ago"
+    }
+    if delta < 86400 {
+        return "${delta / 3600}h ago"
+    }
+    if delta < 604800 {
+        return "${delta / 86400}d ago"
+    }
+    let days = then / 86400
+    let z = days + 719468
+    let era = z / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let year_out = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    if month <= 2 {
+        year_out += 1
+    }
+    let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    let mi = if month >= 1 && month <= 12 { (month - 1).to_u64() } else { 0u64 }
+    let mon = months[mi]
+    let now_year = (now_s / 86400 + 719468)
+    let ny_era = now_year / 146097
+    let ny_doe = now_year - ny_era * 146097
+    let ny_yoe = (ny_doe - ny_doe / 1460 + ny_doe / 36524 - ny_doe / 146096) / 365
+    let ny = ny_yoe + ny_era * 400
+    if year_out == ny {
+        "$mon $day"
+    } else {
+        "$mon $day, $year_out"
+    }
+}
+
+priv fn odl_char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for _ in s.chars() {
+        n += 1
+    }
+    n
+}
+
+/// Greedy word wrap into lines of at most `max_chars` characters.
+priv fn odl_wrap(text: str, max_chars: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let line = ""
+    let line_len: u64 = 0
+    for raw in text.split(" ") {
+        let word = raw.trim()
+        if word.is_empty() {
+            continue
+        }
+        let wl = odl_char_count(word)
+        if line_len > 0 && line_len + 1 + wl > max_chars {
+            out.push(line.clone())
+            line = word.clone()
+            line_len = wl
+        } else if line_len == 0 {
+            line = word.clone()
+            line_len = wl
+        } else {
+            line = "$line $word"
+            line_len += 1 + wl
+        }
+    }
+    if line_len > 0 {
+        out.push(line.clone())
+    }
+    if out.is_empty() {
+        out.push(text.trim().clone())
+    }
+    out
+}
+
+/// Draws wrapped lines and returns the y coordinate after the last line.
+priv fn odl_draw_lines(
+    gfx: GfxCanvas,
+    lines: Vec<str>,
+    x: f32,
+    y: f32,
+    w: f32,
+    size_px: f32,
+    weight: i32,
+    color: u32,
+    line_h: f32,
+) -> f32 needs { GfxRaw } {
+    let cy = y
+    for line in lines {
+        gfx_draw_text(gfx, line, x, cy, w, FONT_GEIST, size_px, weight, color, ALIGN_LEFT)
+        cy += line_h
+    }
+    cy
+}
+
+/// A soft informational note panel; returns the y after the panel.
+priv fn odl_note_panel(
+    gfx: GfxCanvas,
+    text: str,
+    x: f32,
+    y: f32,
+    w: f32,
+    z: i32,
+) -> f32 needs { GfxRaw } {
+    let lines = odl_wrap(text, 72)
+    let lh: f32 = 14.0
+    let ph = odl_f(lines.len()) * lh + 16.0
+    gfx_fill_rect(gfx, x, y, w, ph, 6.0, PAL_SURFACE)
+    gfx_stroke_rect(gfx, x, y, w, ph, 6.0, 1.0, PAL_LINE)
+    let _ = odl_draw_lines(gfx, lines, x + 9.0, y + 8.0, w - 18.0, 10.5, WEIGHT_REGULAR, PAL_FAINT, lh)
+    y + ph + 8.0
+}
+
+/// A danger-toned alert panel; returns the y after the panel.
+priv fn odl_alert_panel(
+    gfx: GfxCanvas,
+    text: str,
+    x: f32,
+    y: f32,
+    w: f32,
+    z: i32,
+) -> f32 needs { GfxRaw } {
+    let lines = odl_wrap(text, 72)
+    let lh: f32 = 14.0
+    let ph = odl_f(lines.len()) * lh + 16.0
+    gfx_fill_rect(gfx, x, y, w, ph, 6.0, with_alpha(PAL_DANGER, 0x1Fu8))
+    gfx_stroke_rect(gfx, x, y, w, ph, 6.0, 1.0, with_alpha(PAL_DANGER, 0x59u8))
+    let _ = odl_draw_lines(gfx, lines, x + 9.0, y + 8.0, w - 18.0, 10.5, WEIGHT_MEDIUM, PAL_DANGER_INK, lh)
+    y + ph + 8.0
+}
+
+/// Draws a section heading inside a dialog body.
+priv fn odl_group_heading(gfx: GfxCanvas, x: f32, y: f32, w: f32, title: str) needs { GfxRaw } {
+    gfx_draw_text(gfx, title, x, y, w, FONT_GEIST, 10.0, WEIGHT_SEMIBOLD, PAL_FAINT, ALIGN_LEFT)
+}
+
+/// Draws a small stat cell (caption above monospaced value).
+priv fn odl_stat_cell(
+    gfx: GfxCanvas,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    label: str,
+    value: str,
+) needs { GfxRaw } {
+    odl_fill_border(gfx, x, y, w, h, 6.0, PAL_SURFACE, PAL_LINE)
+    gfx_draw_text(gfx, label, x + 8.0, y + 6.0, w - 16.0, FONT_GEIST, 9.5, WEIGHT_SEMIBOLD, PAL_FAINT, ALIGN_LEFT)
+    gfx_draw_text(gfx, value, x + 8.0, y + 21.0, w - 16.0, FONT_MONO, 11.5, WEIGHT_MEDIUM, PAL_INK, ALIGN_LEFT)
+}
+
+/// Draws a row of stat cells separated by 1px hairlines.
+priv fn odl_stat_row(
+    gfx: GfxCanvas,
+    x: f32,
+    y: f32,
+    w: f32,
+    labels: [str],
+    values: [str],
+) needs { GfxRaw } {
+    let n = labels.len()
+    if n == 0 {
+        return
+    }
+    let gap: f32 = 1.0
+    let cw = (w - gap * (odl_f(n) - 1.0)) / odl_f(n)
+    for i in 0..n {
+        let cx = x + odl_f(i) * (cw + gap)
+        odl_stat_cell(gfx, cx, y, cw, 44.0, labels[i], values[i])
+    }
+}
+
+/// A two-line selectable option tile (export presets/codecs, YouTube modes).
+priv fn odl_option_tile(
+    gfx: GfxCanvas,
+    mut hits: HitList,
+    id: str,
+    title: str,
+    subtitle: str,
+    selected: bool,
+    enabled: bool,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    z: i32,
+    mx: f32,
+    my: f32,
+) needs { GfxRaw } {
+    let hovered = enabled && is_hovered(mx, my, x, y, w, h)
+    let bg = if selected { PAL_STEEL_SOFT } else if hovered { PAL_HOVER } else { PAL_SURFACE }
+    let border = if selected {
+        with_alpha(PAL_STEEL, 0x88u8)
+    } else if hovered {
+        PAL_LINE_CONTROL
+    } else {
+        PAL_LINE
+    }
+    odl_fill_border(gfx, x, y, w, h, 6.0, bg, border)
+    let tc = if enabled { PAL_INK } else { PAL_GHOST }
+    let sc = if enabled { PAL_FAINT } else { PAL_GHOST }
+    gfx_draw_text(gfx, title, x + 8.0, y + 7.0, w - 16.0, FONT_GEIST, 11.5, WEIGHT_MEDIUM, tc, ALIGN_LEFT)
+    gfx_draw_text(gfx, subtitle, x + 8.0, y + 23.0, w - 16.0, FONT_GEIST, 10.0, WEIGHT_REGULAR, sc, ALIGN_LEFT)
+    hits.add(HitZone {
+        id: id.clone(),
+        kind: "radio",
+        label: title.clone(),
+        x,
+        y,
+        w,
+        h,
+        z,
+        cursor: if enabled { CURSOR_POINTER } else { CURSOR_DEFAULT },
+        selected,
+        clickable: enabled,
+    })
+}
+
+/// Draws a progress bar + percentage; returns the y after the bar.
+priv fn odl_progress_bar(
+    gfx: GfxCanvas,
+    mut hits: HitList,
+    id: str,
+    label: str,
+    ratio: f32,
+    x: f32,
+    y: f32,
+    w: f32,
+    z: i32,
+) -> f32 needs { GfxRaw } {
+    let r = if ratio < 0.0 { 0.0 } else if ratio > 1.0 { 1.0 } else { ratio }
+    let pct: i32 = (r * 100.0).round().to_i32()
+    let pct_txt = "$pct%"
+    gfx_draw_text(gfx, pct_txt, x, y, w, FONT_MONO, 11.5, WEIGHT_MEDIUM, PAL_INK, ALIGN_RIGHT)
+    let bar_y = y + 18.0
+    gfx_fill_rect(gfx, x, bar_y, w, 4.0, 2.0, PAL_RAISED)
+    let fw = w * r
+    if fw > 0.5 {
+        gfx_fill_rect(gfx, x, bar_y, fw, 4.0, 2.0, PAL_STEEL)
+    }
+    odl_card_zone(mut hits, id, "progressbar", label, x, y, w, 22.0, z, false)
+    bar_y + 10.0
+}
+
+/// Registers an alias hit zone under a second id for cross-convention compatibility.
+priv fn odl_alias_zone(
+    mut hits: HitList,
+    id: str,
+    kind: str,
+    label: str,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    z: i32,
+    clickable: bool,
+) {
+    hits.add(HitZone {
+        id: id.clone(),
+        kind: kind.clone(),
+        label: label.clone(),
+        x,
+        y,
+        w,
+        h,
+        z,
+        cursor: if clickable { CURSOR_POINTER } else { CURSOR_DEFAULT },
+        selected: false,
+        clickable,
+    })
+}
+
+/// Adds a non-clickable dialog/status zone with an arbitrary id at the card rect.
+priv fn odl_named_zone(
+    mut hits: HitList,
+    id: str,
+    kind: str,
+    label: str,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    z: i32,
+) {
+    odl_card_zone(mut hits, id, kind, label, x, y, w, h, z, false)
+}
+
 // -- Native file dialog / shell-open wrappers (WinExRaw) ---------------------------------------
 
 priv fn win_file_dialog(mode: i32, title: str, default_name: str) -> str needs { WinExRaw } {
@@ -165,6 +529,7 @@ priv fn win_open_path(path: str) -> bool needs { WinExRaw } {
 // -- Palette command model (mirrors v0.5.0 command_palette.rs) ----------------------------------
 
 priv struct OdlCommand {
+    pub id: str,
     pub title: str,
     pub hint: str,
     pub keys: str,
@@ -173,22 +538,22 @@ priv struct OdlCommand {
 
 priv fn odl_all_commands() -> Vec<OdlCommand> {
     [
-        OdlCommand { title: "Play/Pause", hint: "Toggle playback", keys: "Space", icon: ICON_PLAY },
-        OdlCommand { title: "Split Clip", hint: "Split clip at playhead", keys: "S", icon: ICON_SCISSORS },
-        OdlCommand { title: "Delete Selected", hint: "Delete selected clip or effect", keys: "Del", icon: ICON_TRASH_2 },
-        OdlCommand { title: "Undo", hint: "Undo last edit", keys: "Ctrl+Z", icon: ICON_UNDO_2 },
-        OdlCommand { title: "Redo", hint: "Redo last edit", keys: "Ctrl+Shift+Z", icon: ICON_REDO_2 },
-        OdlCommand { title: "Import Media", hint: "Import video, image or audio", keys: "Ctrl+I", icon: ICON_UPLOAD },
-        OdlCommand { title: "Export Video", hint: "Open export dialog", keys: "Ctrl+E", icon: ICON_DOWNLOAD },
-        OdlCommand { title: "Start Recording", hint: "Open screen recorder setup", keys: "R", icon: ICON_CIRCLE_DASHED },
-        OdlCommand { title: "New Project", hint: "Create a blank project", keys: "Ctrl+N", icon: ICON_PLUS },
-        OdlCommand { title: "Open Demo", hint: "Load the demo project", keys: "", icon: ICON_SPARKLES },
-        OdlCommand { title: "Add Zoom", hint: "Add zoom at playhead", keys: "", icon: ICON_ZOOM_IN },
-        OdlCommand { title: "Add Blur", hint: "Add blur region at playhead", keys: "", icon: ICON_EYE },
-        OdlCommand { title: "Add Caption", hint: "Add caption at playhead", keys: "", icon: ICON_CAPTIONS },
-        OdlCommand { title: "Toggle Sidebar", hint: "Show or hide media sidebar", keys: "", icon: ICON_PANEL_LEFT },
-        OdlCommand { title: "Toggle Timeline", hint: "Show or hide timeline", keys: "", icon: ICON_PANEL_BOTTOM },
-        OdlCommand { title: "Toggle Perf HUD", hint: "Toggle performance overlay", keys: "F12", icon: ICON_GAUGE },
+        OdlCommand { id: "play", title: "Play / pause", hint: "Transport", keys: "Space", icon: ICON_PLAY },
+        OdlCommand { id: "export", title: "Export MP4", hint: "File", keys: "Ctrl+E", icon: ICON_DOWNLOAD },
+        OdlCommand { id: "import", title: "Import media", hint: "File", keys: "Ctrl+O", icon: ICON_UPLOAD },
+        OdlCommand { id: "youtube-import", title: "Import from YouTube", hint: "File", keys: "Ctrl+Shift+Y", icon: ICON_YOUTUBE },
+        OdlCommand { id: "media", title: "Toggle media panel", hint: "View", keys: "Ctrl+B", icon: ICON_PANEL_LEFT },
+        OdlCommand { id: "inspector", title: "Toggle inspector", hint: "View", keys: "Ctrl+I", icon: ICON_PANEL_RIGHT },
+        OdlCommand { id: "timeline", title: "Toggle timeline", hint: "View", keys: "Ctrl+J", icon: ICON_ROWS_3 },
+        OdlCommand { id: "shortcuts", title: "Keyboard shortcuts", hint: "Help", keys: "Ctrl+/", icon: ICON_KEYBOARD },
+        OdlCommand { id: "perf", title: "Toggle performance overlay", hint: "Developer", keys: "F12", icon: ICON_GAUGE },
+        OdlCommand { id: "undo", title: "Undo", hint: "Edit", keys: "Ctrl+Z", icon: ICON_UNDO_2 },
+        OdlCommand { id: "redo", title: "Redo", hint: "Edit", keys: "Ctrl+Shift+Z", icon: ICON_REDO_2 },
+        OdlCommand { id: "captions", title: "Generate captions", hint: "ML", keys: "Ctrl+Shift+C", icon: ICON_CAPTIONS },
+        OdlCommand { id: "voiceover", title: "Record voiceover", hint: "Audio", keys: "Ctrl+Shift+V", icon: ICON_MIC },
+        OdlCommand { id: "record", title: "Record screen", hint: "Capture", keys: "REC", icon: ICON_VIDEO },
+        OdlCommand { id: "settings", title: "Settings", hint: "App", keys: "Ctrl+,", icon: ICON_SETTINGS },
+        OdlCommand { id: "save", title: "Save project now", hint: "File", keys: "Ctrl+S", icon: ICON_CHECK },
     ]
 }
 
@@ -368,114 +733,374 @@ priv fn odl_draw_project_menu(
     gfx: GfxCanvas,
     mut hits: HitList,
     app: EditorApp,
+    now_ms: f64,
     mx: f32,
     my: f32,
 ) needs { GfxRaw } {
     let x: f32 = 132.0
     let y = M_HEADER_H + 4.0
-    let w: f32 = 280.0
-    let max_recent: u64 = if app.recent_projects.len() > 7 { 7 } else { app.recent_projects.len() }
-    let recent_block_h: f32 = if max_recent == 0 { 30.0 } else { odl_f(max_recent) * 38.0 + 4.0 }
-    let h = 8.0 + 4.0 * 36.0 + 10.0 + 26.0 + recent_block_h + 8.0
+    let w: f32 = 320.0
+    let max_recent: u64 = if app.recent_projects.len() > 6 { 6 } else { app.recent_projects.len() }
+    let recent_h: f32 = if max_recent == 0 { 30.0 } else { odl_f(max_recent) * 38.0 + 4.0 }
+    let list_y = y + 244.0
+    let div_y = list_y + recent_h + 4.0
+    let h = (div_y - y) + 42.0
+    let z = ODL_CZ_PROJECT
 
-    odl_card(gfx, mut hits, x, y, w, h, PAL_PANEL_RAISED, "Project menu", ODL_CZ_PROJECT)
+    odl_card(gfx, mut hits, x, y, w, h, PAL_PANEL_RAISED, "Project menu", z)
+    odl_named_zone(mut hits, "project-menu", "dialog", "Project menu", x, y, w, h, z - 1)
     let cur_id = app.store.project().id.clone()
-    let ry = y + 8.0
+    let cur_name = app.store.project().name.clone()
 
-    odl_menu_row(gfx, mut hits, "pm/new", x + 8.0, ry, w - 16.0, 34.0, ICON_PLUS, "New project", "", false, false, ODL_CZ_PROJECT + 1, mx, my)
-    ry += 36.0
-    odl_menu_row(
+    // Header: film icon, PROJECT label, current name, reveal icon button.
+    odl_fill_border(gfx, x + 12.0, y + 9.0, 30.0, 30.0, 7.0, PAL_FIELD, PAL_LINE_STRONG)
+    gfx_draw_icon(gfx, ICON_FILM, x + 21.0, y + 17.0, 13.0, PAL_MUTED)
+    odl_group_heading(gfx, x + 51.0, y + 11.0, w - 100.0, "PROJECT")
+    gfx_draw_text(gfx, cur_name, x + 51.0, y + 24.0, w - 104.0, FONT_GEIST, 12.0, WEIGHT_MEDIUM, PAL_INK, ALIGN_LEFT)
+    w_icon_btn(gfx, mut hits, "project-menu/reveal-icon", x + w - 40.0, y + 10.0, 28.0, ICON_FOLDER_OPEN, false, true, z + 2, mx, my)
+    odl_alias_zone(mut hits, "pm/reveal-icon", "button", "Show in file manager", x + w - 40.0, y + 10.0, 28.0, 28.0, z + 1, false)
+    w_h_divider(gfx, x, y + 48.0, w)
+
+    // Rename block.
+    odl_group_heading(gfx, x + 12.0, y + 58.0, w - 24.0, "PROJECT NAME")
+    let name_focused = app.focused_input == "project-menu/name"
+    let draft = if name_focused { app.palette_ui.query.clone() } else { cur_name.clone() }
+    let trimmed = draft.trim()
+    let changed = !trimmed.is_empty() && trimmed != cur_name
+    let field_w = w - 24.0 - 70.0 - 6.0
+    w_text_field(
         gfx,
         mut hits,
-        "pm/demo",
-        x + 8.0,
-        ry,
-        w - 16.0,
-        34.0,
-        ICON_SPARKLES,
-        "Open demo — Ship faster",
-        "",
-        false,
-        false,
-        ODL_CZ_PROJECT + 1,
+        "project-menu/name",
+        x + 12.0,
+        y + 74.0,
+        field_w,
+        30.0,
+        draft,
+        "Project name",
+        name_focused,
+        z + 3,
         mx,
         my,
     )
-    ry += 36.0
+    odl_alias_zone(mut hits, "pm/name", "input", "Project name", x + 12.0, y + 74.0, field_w, 30.0, z + 2, false)
+    w_button(
+        gfx,
+        mut hits,
+        "project-menu/rename",
+        x + 12.0 + field_w + 6.0,
+        y + 74.0,
+        70.0,
+        30.0,
+        -1,
+        "Rename",
+        1,
+        changed,
+        z + 4,
+        mx,
+        my,
+    )
+    odl_alias_zone(
+        mut hits,
+        "pm/rename",
+        "button",
+        "Rename",
+        x + 12.0 + field_w + 6.0,
+        y + 74.0,
+        70.0,
+        30.0,
+        z + 3,
+        changed,
+    )
+
+    // New project / Duplicate row.
+    let bw = (w - 20.0 - 6.0) * 0.5
+    w_button(
+        gfx,
+        mut hits,
+        "project-menu/new",
+        x + 10.0,
+        y + 118.0,
+        bw,
+        30.0,
+        ICON_PLUS,
+        "New project",
+        1,
+        true,
+        z + 5,
+        mx,
+        my,
+    )
+    odl_alias_zone(mut hits, "pm/new", "button", "New project", x + 10.0, y + 118.0, bw, 30.0, z + 4, false)
+    w_button(
+        gfx,
+        mut hits,
+        "project-menu/duplicate",
+        x + 16.0 + bw,
+        y + 118.0,
+        bw,
+        30.0,
+        ICON_LAYERS,
+        "Duplicate",
+        1,
+        true,
+        z + 6,
+        mx,
+        my,
+    )
+    odl_alias_zone(
+        mut hits,
+        "pm/duplicate",
+        "button",
+        "Duplicate",
+        x + 16.0 + bw,
+        y + 118.0,
+        bw,
+        30.0,
+        z + 5,
+        false,
+    )
+
+    // Reveal / Settings rows.
     odl_menu_row(
         gfx,
         mut hits,
-        "pm/open",
+        "project-menu/reveal",
         x + 8.0,
-        ry,
+        y + 154.0,
         w - 16.0,
-        34.0,
+        30.0,
         ICON_FOLDER_OPEN,
-        "Open .ezdit folder…",
+        "Reveal in folder",
         "",
         false,
         false,
-        ODL_CZ_PROJECT + 1,
+        z + 7,
         mx,
         my,
     )
-    ry += 36.0
+    odl_alias_zone(mut hits, "pm/reveal", "button", "Reveal in folder", x + 8.0, y + 154.0, w - 16.0, 30.0, z + 6, false)
     odl_menu_row(
         gfx,
         mut hits,
-        "pm/save",
+        "project-menu/settings",
         x + 8.0,
-        ry,
+        y + 188.0,
         w - 16.0,
-        34.0,
-        ICON_CHECK,
-        "Save now",
+        30.0,
+        ICON_SETTINGS,
+        "Settings",
         "",
         false,
         false,
-        ODL_CZ_PROJECT + 1,
+        z + 8,
         mx,
         my,
     )
+    odl_alias_zone(mut hits, "pm/settings", "button", "Settings", x + 8.0, y + 188.0, w - 16.0, 30.0, z + 7, false)
 
-    let div_y = y + 8.0 + 4.0 * 36.0 + 4.0
-    w_h_divider(gfx, x + 10.0, div_y, w - 20.0)
-    w_section_header(gfx, x + 14.0, div_y + 2.0, w - 28.0, -1, "RECENT PROJECTS")
+    // Recent projects.
+    odl_group_heading(gfx, x + 14.0, y + 224.0, w - 28.0, "RECENT PROJECTS")
     let count_txt = "${app.recent_projects.len()}"
-    gfx_draw_text(gfx, count_txt, x + w - 44.0, div_y + 8.0, 28.0, FONT_MONO, 10.0, WEIGHT_REGULAR, PAL_GHOST, ALIGN_RIGHT)
-
-    let list_y = div_y + 28.0
+    gfx_draw_text(gfx, count_txt, x + w - 54.0, y + 224.0, 40.0, FONT_MONO, 9.5, WEIGHT_REGULAR, PAL_GHOST, ALIGN_RIGHT)
     if max_recent == 0 {
-        gfx_draw_text(gfx, "No saved projects yet.", x + 14.0, list_y + 6.0, w - 28.0, FONT_GEIST, 11.0, WEIGHT_REGULAR, PAL_FAINT, ALIGN_LEFT)
-        return
+        gfx_draw_text(
+            gfx,
+            "No saved projects yet. Create one to start editing.",
+            x + 14.0,
+            list_y + 4.0,
+            w - 28.0,
+            FONT_GEIST,
+            10.5,
+            WEIGHT_REGULAR,
+            PAL_FAINT,
+            ALIGN_LEFT,
+        )
     }
     for i in 0..max_recent {
         let entry = app.recent_projects[i].clone()
         let is_current = entry.id == cur_id || (!app.bundle_path.is_empty() && entry.path == app.bundle_path)
-        let full_sub = if is_current { "Open now" } else { entry.updated_at.clone() }
-        let sub = if full_sub.len() > 10 { full_sub[0..10].clone() } else { full_sub }
+        let sub = if is_current { "Open now" } else { odl_updated_label(entry.updated_at.clone(), now_ms) }
+        let row_x = x + 8.0
+        let row_w = w - 16.0
         let row_y = list_y + odl_f(i) * 38.0
-        odl_menu_row(
+        let hovered = is_hovered(mx, my, row_x, row_y, row_w, 36.0)
+        let bg = if is_current { PAL_RAISED } else if hovered { PAL_HOVER } else { PAL_TRANSPARENT }
+        let border = if is_current { with_alpha(PAL_STEEL, 0x44u8) } else { PAL_TRANSPARENT }
+        odl_fill_border(gfx, row_x, row_y, row_w, 36.0, 6.0, bg, border)
+        odl_fill_border(
+            gfx,
+            row_x + 6.0,
+            row_y + 7.0,
+            22.0,
+            22.0,
+            5.0,
+            if is_current { PAL_STEEL_SOFT } else { PAL_SUNKEN },
+            if is_current { with_alpha(PAL_STEEL, 0x66u8) } else { PAL_LINE },
+        )
+        gfx_draw_icon(gfx, ICON_FILM, row_x + 11.5, row_y + 12.5, 11.0, if is_current { PAL_STEEL } else { PAL_FAINT })
+        gfx_draw_text(
+            gfx,
+            entry.name.clone(),
+            row_x + 34.0,
+            row_y + 6.0,
+            row_w - 90.0,
+            FONT_GEIST,
+            11.5,
+            WEIGHT_MEDIUM,
+            PAL_INK,
+            ALIGN_LEFT,
+        )
+        gfx_draw_text(
+            gfx,
+            sub,
+            row_x + 34.0,
+            row_y + 21.0,
+            row_w - 90.0,
+            FONT_GEIST,
+            9.5,
+            WEIGHT_REGULAR,
+            PAL_FAINT,
+            ALIGN_LEFT,
+        )
+        if is_current {
+            gfx_draw_icon(gfx, ICON_CHECK, row_x + row_w - 44.0, row_y + 12.0, 12.0, PAL_STEEL)
+        }
+        w_icon_btn(
             gfx,
             mut hits,
-            "pm/recent/$i",
-            x + 8.0,
-            row_y,
-            w - 16.0,
-            36.0,
-            ICON_FILM,
-            entry.name,
-            sub,
-            is_current,
-            is_current,
-            ODL_CZ_PROJECT + 2 + i.to_i32(),
+            "project-menu/reveal/$i",
+            row_x + row_w - 32.0,
+            row_y + 6.0,
+            24.0,
+            ICON_FOLDER_OPEN,
+            false,
+            true,
+            z + 20 + i.to_i32(),
             mx,
             my,
         )
+        odl_alias_zone(
+            mut hits,
+            "pm/reveal-row/$i",
+            "button",
+            "Show in file manager",
+            row_x + row_w - 32.0,
+            row_y + 6.0,
+            24.0,
+            24.0,
+            z + 19 + i.to_i32(),
+            false,
+        )
+        odl_card_zone(
+            mut hits,
+            "project-menu/open/$i",
+            "option",
+            entry.name.clone(),
+            row_x,
+            row_y,
+            row_w,
+            36.0,
+            z + 10 + i.to_i32(),
+            true,
+        )
+        odl_alias_zone(
+            mut hits,
+            "pm/recent/$i",
+            "option",
+            entry.name.clone(),
+            row_x,
+            row_y,
+            row_w,
+            36.0,
+            z + 9 + i.to_i32(),
+            false,
+        )
+    }
+
+    // Footer.
+    w_h_divider(gfx, x, div_y, w)
+    let confirming = app.focused_input == "project-menu/confirm-delete"
+    if confirming {
+        gfx_draw_text(
+            gfx,
+            "Delete this project?",
+            x + 12.0,
+            div_y + 8.0,
+            150.0,
+            FONT_GEIST,
+            10.0,
+            WEIGHT_REGULAR,
+            PAL_FAINT,
+            ALIGN_LEFT,
+        )
+        gfx_draw_text(
+            gfx,
+            "This cannot be undone.",
+            x + 12.0,
+            div_y + 21.0,
+            150.0,
+            FONT_GEIST,
+            10.0,
+            WEIGHT_REGULAR,
+            PAL_FAINT,
+            ALIGN_LEFT,
+        )
+        w_button(gfx, mut hits, "project-menu/keep", x + w - 132.0, div_y + 6.0, 56.0, 30.0, -1, "Keep", 2, true, z + 30, mx, my)
+        odl_alias_zone(mut hits, "pm/keep", "button", "Keep", x + w - 132.0, div_y + 6.0, 56.0, 30.0, z + 29, false)
+        w_button(gfx, mut hits, "project-menu/delete", x + w - 70.0, div_y + 6.0, 58.0, 30.0, -1, "Delete", 3, true, z + 32, mx, my)
+        odl_alias_zone(mut hits, "pm/delete", "button", "Delete", x + w - 70.0, div_y + 6.0, 58.0, 30.0, z + 31, false)
+    } else {
+        gfx_draw_text(
+            gfx,
+            "Saved on this device only",
+            x + 12.0,
+            div_y + 15.0,
+            140.0,
+            FONT_GEIST,
+            9.5,
+            WEIGHT_REGULAR,
+            PAL_FAINT,
+            ALIGN_LEFT,
+        )
+        w_button(
+            gfx,
+            mut hits,
+            "project-menu/delete",
+            x + w - 150.0,
+            div_y + 6.0,
+            78.0,
+            30.0,
+            ICON_TRASH_2,
+            "Delete",
+            2,
+            true,
+            z + 30,
+            mx,
+            my,
+        )
+        odl_alias_zone(mut hits, "pm/delete", "button", "Delete", x + w - 150.0, div_y + 6.0, 78.0, 30.0, z + 29, false)
+        w_button(gfx, mut hits, "project-menu/close", x + w - 66.0, div_y + 6.0, 54.0, 30.0, -1, "Close", 2, true, z + 32, mx, my)
+        odl_alias_zone(mut hits, "pm/close", "button", "Close", x + w - 66.0, div_y + 6.0, 54.0, 30.0, z + 31, false)
     }
 }
 
 // -- Export Dialog -----------------------------------------------------------------------------
+
+priv fn odl_basename(path: str) -> str {
+    let cut: u64 = 0
+    let i: u64 = 0
+    while i < path.len() {
+        if path.byte(i) == '/' || path.byte(i) == '\\' {
+            cut = i + 1
+        }
+        i += 1
+    }
+    if cut >= path.len() {
+        return path.clone()
+    }
+    path[cut..path.len()].clone()
+}
 
 priv fn odl_draw_export_dialog(
     gfx: GfxCanvas,
@@ -486,63 +1111,292 @@ priv fn odl_draw_export_dialog(
     mx: f32,
     my: f32,
 ) needs { GfxRaw } {
-    let dw: f32 = 460.0
-    let dh: f32 = 430.0
+    let dw: f32 = 540.0
+    let eu = app.export_ui
+    let proj = app.store.project()
+    let dur = proj.duration()
+    let canvas_fps = if proj.canvas.fps > 0.0 { proj.canvas.fps } else { 60.0 }
+    let fps_val = match eu.fps_idx {
+        1 => 60.0,
+        2 => 30.0,
+        3 => 24.0,
+        _ => canvas_fps,
+    }
+    let fps_label = match eu.fps_idx {
+        1 => "60 fps",
+        2 => "30 fps",
+        3 => "24 fps",
+        _ => "Canvas fps",
+    }
+    let frames = (dur * fps_val).round().to_u64()
+    let out_w: u32 = match eu.preset_idx {
+        1 => 1280,
+        2 => 3840,
+        3 => 1280,
+        _ => 1920,
+    }
+    let out_h: u32 = match eu.preset_idx {
+        1 => 720,
+        2 => 2160,
+        3 => 720,
+        _ => 1080,
+    }
+    let is_gif = eu.format_idx == 2 || eu.preset_idx == 3
+    let fmt_name = if is_gif {
+        "GIF"
+    } else if eu.format_idx == 1 {
+        "WebM"
+    } else {
+        "MP4"
+    }
+    let preset_label = match eu.preset_idx {
+        1 => "720p",
+        2 => "4K",
+        3 => "GIF",
+        _ => "1080p",
+    }
+    let captions = proj.captions.len()
+    let exporting = eu.status_msg == "Exporting..." && !eu.last_ok
+    let done = eu.last_ok && !eu.status_msg.is_empty()
+    let failed = !eu.status_msg.is_empty() && !eu.last_ok && !exporting
+    let title = if done {
+        "Export complete"
+    } else if failed {
+        "Export failed"
+    } else if exporting {
+        "Exporting video"
+    } else {
+        "Export video"
+    }
+    let dh: f32 = if done {
+        330.0
+    } else if failed {
+        290.0
+    } else if exporting {
+        270.0
+    } else {
+        536.0
+    }
     let x = (w - dw) * 0.5
     let y = (h - dh) * 0.5
     let z = ODL_CZ_EXPORT
     let cx = x + 20.0
     let cw = dw - 40.0
-
-    odl_card(gfx, mut hits, x, y, dw, dh, PAL_PANEL_RAISED, "Export video", z)
-    odl_dialog_header(gfx, mut hits, x, y, dw, ICON_DOWNLOAD, "Export video", z + 1, mx, my)
-    let eu = app.export_ui
-
-    odl_section_label(gfx, cx, y + 62.0, cw, "FORMAT")
-    odl_pill_row(gfx, mut hits, "exp/fmt", ["MP4", "WebM", "GIF"], eu.format_idx, cx, y + 80.0, cw, 26.0, z + 2, mx, my)
-
-    odl_section_label(gfx, cx, y + 112.0, cw, "RESOLUTION")
-    odl_pill_row(gfx, mut hits, "exp/preset", ["1080p", "720p", "4K", "GIF"], eu.preset_idx, cx, y + 130.0, cw, 26.0, z + 3, mx, my)
-
-    odl_section_label(gfx, cx, y + 162.0, cw, "FRAME RATE")
-    odl_pill_row(gfx, mut hits, "exp/fps", ["Canvas", "60", "30", "24"], eu.fps_idx, cx, y + 180.0, cw, 26.0, z + 4, mx, my)
-
-    odl_section_label(gfx, cx, y + 212.0, cw, "QUALITY")
-    odl_pill_row(gfx, mut hits, "exp/qual", ["Low", "Medium", "High", "Lossless"], eu.quality_idx, cx, y + 230.0, cw, 26.0, z + 5, mx, my)
-
-    w_toggle(gfx, mut hits, "exp/srt", cx, y + 268.0, cw, "Export SRT subtitles sidecar", eu.captions_srt, z + 6, mx, my)
-
-    let path_y = y + 294.0
-    odl_fill_border(gfx, cx, path_y, cw - 86.0, 28.0, 6.0, PAL_FIELD, PAL_LINE)
-    gfx_draw_text(gfx, eu.output_path, cx + 10.0, odl_text_y(path_y, 28.0, 11.0), cw - 106.0, FONT_MONO, 11.0, WEIGHT_REGULAR, PAL_MUTED, ALIGN_LEFT)
-    odl_card_zone(mut hits, "exp/output-path", "readout", eu.output_path, cx, path_y, cw - 86.0, 28.0, z + 7, false)
-    w_button(gfx, mut hits, "exp/browse", cx + cw - 80.0, path_y, 80.0, 28.0, -1, "Browse…", 1, true, z + 8, mx, my)
-
-    let banner_y = y + 330.0
-    if !eu.status_msg.is_empty() {
-        let bg = if eu.last_ok { PAL_SUCCESS_SOFT } else { PAL_RAISED }
-        let border = if eu.last_ok { with_alpha(PAL_SUCCESS, 0x44u8) } else { PAL_LINE }
-        odl_fill_border(gfx, cx, banner_y, cw, 36.0, 7.0, bg, border)
-        let btn_space: f32 = if eu.last_ok { 112.0 } else { 12.0 }
-        let fg = if eu.last_ok { PAL_SUCCESS } else { PAL_INK }
-        gfx_draw_text(gfx, eu.status_msg, cx + 10.0, odl_text_y(banner_y, 36.0, 11.0), cw - 20.0 - btn_space, FONT_GEIST, 11.0, WEIGHT_MEDIUM, fg, ALIGN_LEFT)
-        odl_card_zone(mut hits, "exp/status", "status", eu.status_msg, cx, banner_y, cw, 36.0, z + 9, false)
-        if eu.last_ok {
-            w_button(gfx, mut hits, "exp/open-dir", cx + cw - 104.0, banner_y + 5.0, 98.0, 26.0, -1, "Open folder", 1, true, z + 10, mx, my)
-        }
+    let out_name = if eu.last_out_path.is_empty() {
+        odl_basename(eu.output_path.clone())
     } else {
-        let fps_label = match eu.fps_idx {
-            1 => "60 fps",
-            2 => "30 fps",
-            3 => "24 fps",
-            _ => "Canvas fps",
-        }
-        gfx_draw_text(gfx, "Ready · $fps_label · saved on this device", cx, banner_y + 9.0, cw, FONT_GEIST, 11.0, WEIGHT_REGULAR, PAL_FAINT, ALIGN_LEFT)
+        odl_basename(eu.last_out_path.clone())
+    }
+    let shown_name = if out_name.trim().is_empty() { "untitled.mp4" } else { out_name }
+    let qual_mult: f64 = match eu.quality_idx {
+        0 => 0.6,
+        1 => 1.0,
+        3 => 1.8,
+        _ => 1.4,
+    }
+    let base_mbps: f64 = if is_gif {
+        2.0
+    } else if out_w >= 3800 {
+        35.0
+    } else if out_w >= 1900 {
+        12.0
+    } else {
+        6.0
+    }
+    let fmt_mult: f64 = if eu.format_idx == 1 { 0.78 } else if is_gif { 0.55 } else { 1.0 }
+    let est_bytes = (base_mbps * 1_000_000.0 / 8.0 * dur * qual_mult * fmt_mult * (fps_val / 30.0)).to_u64()
+    let est_label = "~ ${odl_bytes(est_bytes)}"
+
+    odl_card(gfx, mut hits, x, y, dw, dh, PAL_PANEL_RAISED, title.clone(), z)
+    odl_named_zone(mut hits, "dialog/$title", "dialog", title.clone(), x, y, dw, dh, z - 1)
+    odl_dialog_header(gfx, mut hits, x, y, dw, ICON_DOWNLOAD, title.clone(), z + 1, mx, my)
+
+    if done {
+        // Done phase: success icon, filename, stats and warnings.
+        let ccx = x + dw * 0.5
+        gfx_fill_circle(gfx, ccx, y + 92.0, 20.0, PAL_SUCCESS_SOFT)
+        gfx_stroke_rect(gfx, ccx - 20.0, y + 72.0, 40.0, 40.0, 20.0, 1.0, with_alpha(PAL_SUCCESS, 0x59u8))
+        gfx_draw_icon(gfx, ICON_CHECK, ccx - 9.0, y + 83.0, 18.0, PAL_SUCCESS)
+        gfx_draw_text(gfx, shown_name.clone(), cx, y + 102.0, cw, FONT_GEIST, 14.0, WEIGHT_SEMIBOLD, PAL_INK, ALIGN_CENTER)
+        gfx_draw_text(gfx, "Exported ${out_w}×${out_h} · ${frames} frames · ${fmt_name}", cx, y + 122.0, cw, FONT_GEIST, 11.0, WEIGHT_REGULAR, PAL_MUTED, ALIGN_CENTER)
+        odl_stat_row(
+            gfx,
+            cx,
+            y + 154.0,
+            cw,
+            ["Resolution", "Frames", "Duration", "Format"],
+            ["${out_w}×${out_h}", "$frames", odl_clock(dur), fmt_name.clone()],
+        )
+        let _ = odl_note_panel(gfx, "The file is on disk. Reveal opens the containing folder.", cx, y + 208.0, cw, z + 3)
+        odl_named_zone(mut hits, "exp/status", "status", eu.status_msg.clone(), cx, y + 208.0, cw, 32.0, z + 3)
+        w_h_divider(gfx, x, y + dh - 56.0, dw)
+        w_button(gfx, mut hits, "export/again", cx, y + dh - 45.0, 122.0, 34.0, -1, "Export another", 2, true, z + 11, mx, my)
+        w_button(gfx, mut hits, "export/done", x + dw - 202.0, y + dh - 45.0, 78.0, 34.0, -1, "Done", 2, true, z + 12, mx, my)
+        w_button(gfx, mut hits, "export/show", x + dw - 118.0, y + dh - 45.0, 98.0, 34.0, ICON_FOLDER_OPEN, "Reveal", 0, true, z + 13, mx, my)
+        return
+    }
+    if failed {
+        let _ = odl_alert_panel(gfx, eu.status_msg.clone(), cx, y + 70.0, cw, z + 2)
+        let _ = odl_note_panel(
+            gfx,
+            "Try a smaller preset or H.264. If the encoder is unavailable, switch to software encoding and export again.",
+            cx,
+            y + 126.0,
+            cw,
+            z + 3,
+        )
+        w_h_divider(gfx, x, y + dh - 56.0, dw)
+        w_button(gfx, mut hits, "export/close", cx, y + dh - 45.0, 86.0, 34.0, -1, "Close", 2, true, z + 11, mx, my)
+        w_button(gfx, mut hits, "export/retry", x + dw - 152.0, y + dh - 45.0, 132.0, 34.0, ICON_UNDO_2, "Try again", 0, true, z + 12, mx, my)
+        return
+    }
+    if exporting {
+        gfx_fill_circle(gfx, cx + 4.0, y + 80.0, 3.0, PAL_STEEL)
+        gfx_draw_text(gfx, "Exporting ${preset_label} · ${fps_label} · ${fmt_name}", cx + 16.0, y + 72.0, cw - 16.0, FONT_GEIST, 11.5, WEIGHT_MEDIUM, PAL_INK, ALIGN_LEFT)
+        let py = odl_progress_bar(gfx, mut hits, "export/progress", "Export progress", 0.0, cx, y + 100.0, cw, z + 3)
+        gfx_draw_text(gfx, "estimating…", cx, py + 2.0, cw * 0.5, FONT_GEIST, 10.5, WEIGHT_REGULAR, PAL_FAINT, ALIGN_LEFT)
+        gfx_draw_text(gfx, "0 / $frames frames", cx + cw * 0.5, py + 2.0, cw * 0.5, FONT_MONO, 10.5, WEIGHT_MEDIUM, PAL_FAINT, ALIGN_RIGHT)
+        let _ = odl_note_panel(
+            gfx,
+            "Every frame is composited at its exact timestamp. Cancelling stops the worker and leaves the project untouched.",
+            cx,
+            py + 22.0,
+            cw,
+            z + 4,
+        )
+        w_h_divider(gfx, x, y + dh - 56.0, dw)
+        gfx_fill_circle(gfx, cx + 4.0, y + dh - 33.0, 3.0, PAL_STEEL)
+        gfx_draw_text(gfx, "Rendering offline · cancelling keeps the project untouched", cx + 16.0, odl_text_y(y + dh - 45.0, 34.0, 10.0), cw - 180.0, FONT_GEIST, 10.0, WEIGHT_REGULAR, PAL_FAINT, ALIGN_LEFT)
+        w_button(gfx, mut hits, "export/cancel", x + dw - 134.0, y + dh - 45.0, 114.0, 34.0, -1, "Cancel export", 3, true, z + 12, mx, my)
+        return
     }
 
+    // Setup phase.
+    odl_fill_border(gfx, cx, y + 66.0, 44.0, 32.0, 4.0, PAL_PANEL, PAL_LINE_STRONG)
+    gfx_draw_icon(gfx, ICON_FILM, cx + 14.5, y + 74.5, 15.0, PAL_FAINT)
+    gfx_draw_text(gfx, shown_name.clone(), cx + 54.0, y + 67.0, cw - 54.0, FONT_GEIST, 11.5, WEIGHT_MEDIUM, PAL_INK, ALIGN_LEFT)
+    gfx_draw_text(
+        gfx,
+        "${odl_clock(dur)} · ${out_w}×${out_h} · ${fmt_name} · ${fps_label} · $est_label",
+        cx + 54.0,
+        y + 83.0,
+        cw - 54.0,
+        FONT_GEIST,
+        10.0,
+        WEIGHT_REGULAR,
+        PAL_FAINT,
+        ALIGN_LEFT,
+    )
+
+    odl_section_label(gfx, cx, y + 112.0, cw, "FORMAT")
+    odl_pill_row(gfx, mut hits, "exp/fmt", ["MP4", "WebM", "GIF"], eu.format_idx, cx, y + 130.0, cw, 26.0, z + 2, mx, my)
+
+    odl_section_label(gfx, cx, y + 166.0, cw, "RESOLUTION")
+    odl_pill_row(gfx, mut hits, "exp/preset", ["1080p", "720p", "4K", "GIF"], eu.preset_idx, cx, y + 184.0, cw, 26.0, z + 3, mx, my)
+
+    odl_section_label(gfx, cx, y + 220.0, cw, "FRAME RATE")
+    odl_pill_row(gfx, mut hits, "exp/fps", ["Canvas", "60", "30", "24"], eu.fps_idx, cx, y + 238.0, cw, 26.0, z + 4, mx, my)
+
+    odl_section_label(gfx, cx, y + 274.0, cw, "QUALITY")
+    odl_pill_row(gfx, mut hits, "exp/qual", ["Compact", "Balanced", "Best", "Lossless"], eu.quality_idx, cx, y + 292.0, cw, 26.0, z + 5, mx, my)
+
+    // Captions sidecar: only offered for MP4/WebM with captions present.
+    let cap_y = y + 330.0
+    if is_gif {
+        gfx_draw_text(
+            gfx,
+            "GIF exports have no caption track — export MP4 for an .srt sidecar.",
+            cx,
+            cap_y + 4.0,
+            cw,
+            FONT_GEIST,
+            10.0,
+            WEIGHT_REGULAR,
+            PAL_FAINT,
+            ALIGN_LEFT,
+        )
+    } else if captions > 0 {
+        w_toggle(gfx, mut hits, "exp/srt", cx, cap_y, cw, "Export captions (.srt)", eu.captions_srt, z + 6, mx, my)
+        odl_alias_zone(mut hits, "export/captions", "switch", "Export captions (.srt)", cx, cap_y, cw, 18.0, z + 5, false)
+    } else {
+        gfx_draw_text(
+            gfx,
+            "No captions yet — add captions to export an .srt sidecar.",
+            cx,
+            cap_y + 4.0,
+            cw,
+            FONT_GEIST,
+            10.0,
+            WEIGHT_REGULAR,
+            PAL_FAINT,
+            ALIGN_LEFT,
+        )
+    }
+
+    odl_section_label(gfx, cx, y + 356.0, cw, "OUTPUT FILE")
+    let path_y = y + 374.0
+    let field_w = cw - 78.0 - 82.0 - 12.0
+    w_text_field(
+        gfx,
+        mut hits,
+        "exp/output-path",
+        cx,
+        path_y,
+        field_w,
+        28.0,
+        eu.output_path.clone(),
+        "Export path",
+        app.focused_input == "exp/output-path",
+        z + 7,
+        mx,
+        my,
+    )
+    odl_alias_zone(mut hits, "export/filename", "input", "File name", cx, path_y, field_w, 28.0, z + 6, false)
+    w_button(gfx, mut hits, "exp/browse", cx + field_w + 6.0, path_y, 78.0, 28.0, -1, "Choose…", 1, true, z + 8, mx, my)
+    odl_alias_zone(mut hits, "export/choose", "button", "Choose…", cx + field_w + 6.0, path_y, 78.0, 28.0, z + 7, false)
+    w_button(
+        gfx,
+        mut hits,
+        "exp/reveal",
+        cx + field_w + 90.0,
+        path_y,
+        82.0,
+        28.0,
+        ICON_FOLDER_OPEN,
+        "Reveal",
+        2,
+        true,
+        z + 9,
+        mx,
+        my,
+    )
+    odl_alias_zone(mut hits, "export/reveal", "button", "Reveal", cx + field_w + 90.0, path_y, 82.0, 28.0, z + 8, false)
+
+    odl_stat_row(
+        gfx,
+        cx,
+        y + 412.0,
+        cw,
+        ["Duration", "Frames", "Resolution", "Range"],
+        [odl_clock(dur), "$frames", "${out_w}×${out_h}", "SDR · Rec.709"],
+    )
+    gfx_draw_text(
+        gfx,
+        "Ready · ${fmt_name} · ${preset_label} · ${fps_label} · deterministic offline render",
+        cx,
+        y + 464.0,
+        cw,
+        FONT_GEIST,
+        10.0,
+        WEIGHT_REGULAR,
+        PAL_FAINT,
+        ALIGN_LEFT,
+    )
+
     w_h_divider(gfx, x, y + dh - 56.0, dw)
-    w_button(gfx, mut hits, "dlg/close", x + dw - 232.0, y + dh - 45.0, 92.0, 34.0, -1, "Cancel", 1, true, z + 11, mx, my)
-    w_button(gfx, mut hits, "exp/run", x + dw - 130.0, y + dh - 45.0, 110.0, 34.0, ICON_DOWNLOAD, "Export", 0, true, z + 12, mx, my)
+    w_button(gfx, mut hits, "dlg/close", x + dw - 236.0, y + dh - 45.0, 92.0, 34.0, -1, "Cancel", 1, true, z + 11, mx, my)
+    let start_label = if is_gif { "Export GIF" } else { "Export MP4" }
+    w_button(gfx, mut hits, "exp/run", x + dw - 134.0, y + dh - 45.0, 114.0, 34.0, ICON_DOWNLOAD, start_label, 0, true, z + 12, mx, my)
 }
 
 // -- Recorder Setup Dialog, Countdown & Live Strip ----------------------------------------------
@@ -556,39 +1410,114 @@ priv fn odl_draw_recorder_setup(
     mx: f32,
     my: f32,
 ) needs { GfxRaw } {
-    let dw: f32 = 420.0
-    let dh: f32 = 370.0
+    let dw: f32 = 540.0
+    let dh: f32 = 440.0
     let x = (w - dw) * 0.5
     let y = (h - dh) * 0.5
     let z = ODL_CZ_RECORDER
     let r = app.recorder_ui
+    let cx = x + 20.0
+    let cw = dw - 40.0
 
-    odl_card(gfx, mut hits, x, y, dw, dh, PAL_PANEL_RAISED, "Record screen", z)
-    odl_dialog_header(gfx, mut hits, x, y, dw, ICON_CIRCLE_DASHED, "Record screen", z + 1, mx, my)
+    odl_card(gfx, mut hits, x, y, dw, dh, PAL_PANEL_RAISED, "New recording", z)
+    odl_named_zone(mut hits, "dialog/New recording", "dialog", "New recording", x, y, dw, dh, z - 1)
+    odl_named_zone(mut hits, "recorder/setup", "dialog", "New recording", x, y, dw, dh, z - 1)
+    odl_dialog_header(gfx, mut hits, x, y, dw, ICON_CIRCLE_DASHED, "New recording", z + 1, mx, my)
 
-    let tx = x + 24.0
-    let tw = dw - 48.0
-    w_toggle(gfx, mut hits, "rec/toggle/screen", tx, y + 70.0, tw, "Screen", r.want_screen, z + 2, mx, my)
-    w_toggle(gfx, mut hits, "rec/toggle/webcam", tx, y + 104.0, tw, "Webcam", r.want_webcam, z + 3, mx, my)
-    w_toggle(gfx, mut hits, "rec/toggle/mic", tx, y + 138.0, tw, "Microphone", r.want_mic, z + 4, mx, my)
-    w_toggle(gfx, mut hits, "rec/toggle/sys", tx, y + 172.0, tw, "System audio", r.want_sys, z + 5, mx, my)
-    w_toggle(gfx, mut hits, "rec/toggle/autozoom", tx, y + 206.0, tw, "Auto-zoom clicks", r.auto_zoom, z + 6, mx, my)
-
-    odl_section_label(gfx, tx, y + 238.0, 110.0, "COUNTDOWN")
-    odl_fill_border(gfx, tx + 112.0, y + 232.0, 140.0, 30.0, 15.0, PAL_FIELD, PAL_LINE)
-    w_pill(gfx, mut hits, "rec/cd/0", tx + 116.0, y + 234.0, 64.0, 26.0, "Off", r.countdown_secs == 0, true, z + 7, mx, my)
-    w_pill(gfx, mut hits, "rec/cd/3", tx + 184.0, y + 234.0, 64.0, 26.0, "3s", r.countdown_secs == 3, true, z + 8, mx, my)
+    // Capture heading + automatic Share screen source tile with refresh action.
+    odl_group_heading(gfx, cx, y + 66.0, cw, "Capture")
+    let screen_y = y + 84.0
+    let screen_hovered = is_hovered(mx, my, cx, screen_y, cw, 54.0)
+    let sbg = if r.want_screen { PAL_STEEL_SOFT } else if screen_hovered { PAL_HOVER } else { PAL_SURFACE }
+    let sborder = if r.want_screen { with_alpha(PAL_STEEL, 0x88u8) } else if screen_hovered { PAL_LINE_CONTROL } else { PAL_LINE }
+    odl_fill_border(gfx, cx, screen_y, cw, 54.0, 8.0, sbg, sborder)
+    gfx_draw_icon(gfx, ICON_MONITOR, cx + 12.0, screen_y + 18.0, 18.0, if r.want_screen { PAL_STEEL } else { PAL_GHOST })
+    gfx_draw_text(gfx, "Share screen", cx + 40.0, screen_y + 9.0, cw - 90.0, FONT_GEIST, 11.5, WEIGHT_MEDIUM, PAL_INK, ALIGN_LEFT)
     gfx_draw_text(
         gfx,
-        "Screen audio & mic capture locally",
-        tx,
-        y + 270.0,
-        tw,
+        "System picker · pick a screen or window when recording starts.",
+        cx + 40.0,
+        screen_y + 27.0,
+        cw - 90.0,
         FONT_GEIST,
-        10.5,
+        10.0,
         WEIGHT_REGULAR,
         PAL_FAINT,
         ALIGN_LEFT,
+    )
+    if r.want_screen {
+        gfx_draw_icon(gfx, ICON_CHECK, cx + cw - 76.0, screen_y + 20.0, 13.0, PAL_STEEL)
+    }
+    odl_card_zone(mut hits, "rec/toggle/screen", "switch", "Share screen", cx, screen_y, cw, 54.0, z + 3, true)
+    odl_alias_zone(mut hits, "recorder/surface/screen", "option", "Share screen", cx, screen_y, cw, 54.0, z + 2, false)
+    w_icon_btn(gfx, mut hits, "rec/refresh", cx + cw - 36.0, screen_y + 13.0, 28.0, ICON_LOADER_CIRCLE, false, true, z + 5, mx, my)
+    odl_alias_zone(mut hits, "recorder/refresh", "button", "Refresh sources", cx + cw - 36.0, screen_y + 13.0, 28.0, 28.0, z + 4, false)
+
+    // Two-column device / telemetry area.
+    let col_w = (cw - 14.0) * 0.5
+    let rx = cx + col_w + 14.0
+    odl_group_heading(gfx, cx, y + 150.0, col_w, "Devices")
+    odl_group_heading(gfx, rx, y + 150.0, col_w, "Telemetry & Controls")
+
+    w_toggle(gfx, mut hits, "rec/toggle/webcam", cx, y + 168.0, col_w, "Camera", r.want_webcam, z + 6, mx, my)
+    w_toggle(gfx, mut hits, "rec/toggle/mic", cx, y + 198.0, col_w, "Microphone", r.want_mic, z + 7, mx, my)
+    w_toggle(gfx, mut hits, "rec/toggle/sys", cx, y + 228.0, col_w, "System audio", r.want_sys, z + 8, mx, my)
+    let _ = odl_draw_lines(
+        gfx,
+        odl_wrap("Include the sound playing on this device.", 42),
+        cx,
+        y + 250.0,
+        col_w,
+        10.0,
+        WEIGHT_REGULAR,
+        PAL_FAINT,
+        13.0,
+    )
+
+    odl_group_heading(gfx, cx, y + 282.0, col_w, "Countdown")
+    odl_fill_border(gfx, cx, y + 296.0, col_w, 32.0, 16.0, PAL_SUNKEN, PAL_LINE)
+    let pw = (col_w - 8.0 - 4.0) / 3.0
+    w_pill(gfx, mut hits, "rec/cd/0", cx + 4.0, y + 299.0, pw, 26.0, "Off", r.countdown_secs == 0, true, z + 9, mx, my)
+    w_pill(gfx, mut hits, "rec/cd/3", cx + 6.0 + pw, y + 299.0, pw, 26.0, "3s", r.countdown_secs == 3, true, z + 10, mx, my)
+    w_pill(gfx, mut hits, "rec/cd/5", cx + 8.0 + pw * 2.0, y + 299.0, pw, 26.0, "5s", r.countdown_secs == 5, true, z + 11, mx, my)
+    odl_alias_zone(mut hits, "recorder/countdown/0", "radio", "Off", cx + 4.0, y + 299.0, pw, 26.0, z + 8, false)
+    odl_alias_zone(mut hits, "recorder/countdown/1", "radio", "3s", cx + 6.0 + pw, y + 299.0, pw, 26.0, z + 8, false)
+    odl_alias_zone(mut hits, "recorder/countdown/2", "radio", "5s", cx + 8.0 + pw * 2.0, y + 299.0, pw, 26.0, z + 8, false)
+
+    w_toggle(gfx, mut hits, "rec/toggle/autozoom", rx, y + 168.0, col_w, "Auto-zoom", r.auto_zoom, z + 12, mx, my)
+    let _ = odl_draw_lines(
+        gfx,
+        odl_wrap("Add zoom blocks from recorded clicks.", 42),
+        rx,
+        y + 190.0,
+        col_w,
+        10.0,
+        WEIGHT_REGULAR,
+        PAL_FAINT,
+        13.0,
+    )
+    let _ = odl_draw_lines(
+        gfx,
+        odl_wrap("Capture keeps the project on this device. Nothing is uploaded.", 42),
+        rx,
+        y + 224.0,
+        col_w,
+        10.0,
+        WEIGHT_REGULAR,
+        PAL_FAINT,
+        13.0,
+    )
+
+    let _ = odl_draw_lines(
+        gfx,
+        odl_wrap("Screen, camera, microphone and system audio capture locally. Recording starts after the countdown.", 78),
+        cx,
+        y + 344.0,
+        cw,
+        10.0,
+        WEIGHT_REGULAR,
+        PAL_FAINT,
+        13.0,
     )
 
     w_h_divider(gfx, x, y + dh - 56.0, dw)
@@ -602,60 +1531,41 @@ priv fn odl_draw_recorder_setup(
         162.0,
         34.0,
         ICON_CIRCLE_DASHED,
-        "Start Recording",
+        "Start recording",
         0,
         true,
         z + 10,
         mx,
         my,
     )
+    odl_alias_zone(mut hits, "recorder/start", "button", "Start recording", x + dw - 182.0, y + dh - 45.0, 162.0, 34.0, z + 9, false)
 }
 
 priv fn odl_draw_countdown(gfx: GfxCanvas, mut hits: HitList, app: EditorApp, w: f32, h: f32, now_ms: f64, mx: f32, my: f32) needs { GfxRaw } {
     let rem = app.recorder_ui.countdown_end_ms - now_ms
-    if rem <= 0.0 {
-        return
-    }
     gfx_fill_rect(gfx, 0.0, 0.0, w, h, 0.0, PAL_SCRIM)
-    let secs_f = (rem / 1000.0).ceil()
-    let secs: i32 = if secs_f < 1.0 { 1 } else if secs_f > 9.0 { 9 } else { secs_f.to_i32() }
-    let num_txt = "$secs"
+    let (num_txt, label_txt) = if rem > 0.0 {
+        let secs_f = (rem / 1000.0).ceil()
+        let secs: i32 = if secs_f < 1.0 { 1 } else if secs_f > 9.0 { 9 } else { secs_f.to_i32() }
+        ("$secs", "Get ready to record")
+    } else {
+        ("GO", "Recording starts now")
+    }
 
     let cx = w * 0.5
     let cy = h * 0.5
     // Outer steel ring + inner raised dark disc (countdown.rs 144px ring / 104px inner).
     gfx_fill_circle(gfx, cx, cy, 76.0, with_alpha(PAL_PANEL_RAISED, 0x66u8))
-    gfx_stroke_rect(gfx, cx - 72.0, cy - 72.0, 144.0, 144.0, 72.0, 2.0, with_alpha(PAL_STEEL, 0x59u8))
+    gfx_stroke_rect(gfx, cx - 72.0, cy - 72.0, 144.0, 144.0, 72.0, 1.0, with_alpha(PAL_STEEL, 0x59u8))
     gfx_fill_circle(gfx, cx, cy, 52.0, PAL_PANEL_RAISED)
     gfx_stroke_rect(gfx, cx - 52.0, cy - 52.0, 104.0, 104.0, 52.0, 1.0, PAL_LINE_STRONG)
-    gfx_draw_text(gfx, num_txt, cx - 60.0, cy - 38.0, 120.0, FONT_MONO, 56.0, WEIGHT_SEMIBOLD, PAL_BONE, ALIGN_CENTER)
-    gfx_draw_text(gfx, "Get ready to record", cx - 140.0, cy + 88.0, 280.0, FONT_GEIST, 12.0, WEIGHT_REGULAR, PAL_MUTED, ALIGN_CENTER)
-    w_button(gfx, mut hits, "rec/cancel", cx - 56.0, cy + 116.0, 112.0, 34.0, -1, "Cancel", 1, true, ODL_CZ_COUNTDOWN + 1, mx, my)
+    gfx_draw_text(gfx, num_txt.clone(), cx - 80.0, cy - 40.0, 160.0, FONT_MONO, 64.0, WEIGHT_SEMIBOLD, PAL_BONE, ALIGN_CENTER)
+    gfx_draw_text(gfx, label_txt, cx - 140.0, cy + 86.0, 280.0, FONT_GEIST, 10.0, WEIGHT_SEMIBOLD, PAL_MUTED, ALIGN_CENTER)
+    w_button(gfx, mut hits, "rec/cancel", cx - 50.0, cy + 108.0, 100.0, 30.0, -1, "Cancel", 1, true, ODL_CZ_COUNTDOWN + 1, mx, my)
+    odl_alias_zone(mut hits, "recorder/countdown/cancel", "button", "Cancel", cx - 50.0, cy + 108.0, 100.0, 30.0, ODL_CZ_COUNTDOWN, false)
     odl_card_zone(mut hits, "rec/countdown", "dialog", "Recording countdown", cx - 80.0, cy - 80.0, 160.0, 236.0, ODL_CZ_COUNTDOWN, true)
-}
-
-priv fn odl_draw_live_strip(gfx: GfxCanvas, mut hits: HitList, app: EditorApp, w: f32, mx: f32, my: f32) needs { GfxRaw } {
-    let r = app.recorder_ui
-    if !r.recording {
-        return
-    }
-    let sw: f32 = 296.0
-    let sh: f32 = 32.0
-    let sx = (w - sw) * 0.5
-    let sy = 8.0
-    let z: i32 = 90
-    gfx_shadow(gfx, sx, sy, sw, sh, 7.0, 12.0, PAL_SCRIM)
-    odl_fill_border(gfx, sx, sy, sw, sh, 7.0, PAL_PANEL_RAISED, PAL_LINE_STRONG)
-
-    let dot_col = if r.paused { PAL_WARNING } else { PAL_DANGER }
-    gfx_fill_circle(gfx, sx + 14.0, sy + 16.0, 3.5, dot_col)
-    let state_txt = if r.paused { "PAUSED" } else { "REC" }
-    gfx_draw_text(gfx, state_txt, sx + 24.0, odl_text_y(sy, sh, 10.5), 130.0, FONT_GEIST, 10.5, WEIGHT_SEMIBOLD, dot_col, ALIGN_LEFT)
-
-    let pause_label = if r.paused { "Resume" } else { "Pause" }
-    w_button(gfx, mut hits, "rec/pause", sx + sw - 128.0, sy + 3.0, 60.0, 26.0, if r.paused { ICON_PLAY } else { ICON_PAUSE }, pause_label, 2, true, z, mx, my)
-    w_button(gfx, mut hits, "rec/stop", sx + sw - 62.0, sy + 3.0, 56.0, 26.0, ICON_X, "Stop", 3, true, z, mx, my)
-    odl_card_zone(mut hits, "rec/strip", "group", state_txt, sx, sy, sw, sh, z - 1, false)
+    odl_named_zone(mut hits, "recorder/countdown", "dialog", "Recording countdown", cx - 80.0, cy - 80.0, 160.0, 236.0, ODL_CZ_COUNTDOWN - 1)
+    odl_named_zone(mut hits, "recorder/countdown/$num_txt", "dialog", "Recording countdown", cx - 80.0, cy - 80.0, 160.0, 236.0, ODL_CZ_COUNTDOWN - 2)
 }
 
 // -- Captions & Hex Dialog ---------------------------------------------------------------------
@@ -669,67 +1579,186 @@ priv fn odl_draw_captions_dialog(
     mx: f32,
     my: f32,
 ) needs { GfxRaw } {
-    let dw: f32 = 440.0
-    let dh: f32 = 320.0
+    let dw: f32 = 540.0
+    let cu = app.captions_ui
+    let proj = app.store.project()
+    // Audio summary calculated from audible clips on the timeline.
+    let audible_count: u64 = 0
+    let audible_dur: f64 = 0.0
+    for track in proj.tracks {
+        if track.muted {
+            continue
+        }
+        for clip in track.clips {
+            if clip.muted || clip.kind == sf_core.ClipKind.Image || clip.volume <= 0.0 {
+                continue
+            }
+            audible_count += 1
+            audible_dur += clip.duration
+        }
+    }
+    let has_audio = audible_count > 0
+    let dh: f32 = if has_audio { 520.0 } else { 592.0 }
     let x = (w - dw) * 0.5
     let y = (h - dh) * 0.5
     let z = ODL_CZ_CAPTIONS
     let cx = x + 20.0
     let cw = dw - 40.0
-    let cu = app.captions_ui
 
     odl_card(gfx, mut hits, x, y, dw, dh, PAL_PANEL_RAISED, "Captions & Transcription", z)
+    odl_named_zone(mut hits, "dialog/Captions & Transcription", "dialog", "Captions & Transcription", x, y, dw, dh, z - 1)
     odl_dialog_header(gfx, mut hits, x, y, dw, ICON_CAPTIONS, "Captions & Transcription", z + 1, mx, my)
 
-    if cu.hex_available {
-        w_badge(gfx, cx, y + 70.0, "Hex detected", PAL_SUCCESS_SOFT, PAL_SUCCESS)
-        odl_card_zone(mut hits, "cap/hex-status", "status", "Hex detected", cx, y + 70.0, 110.0, 18.0, z + 2, false)
+    let sum_y = y + 66.0
+    odl_fill_border(gfx, cx, sum_y, cw, 54.0, 6.0, PAL_SURFACE, PAL_LINE)
+    odl_fill_border(gfx, cx + 8.0, sum_y + 10.0, 34.0, 34.0, 6.0, PAL_PANEL, PAL_LINE_STRONG)
+    gfx_draw_icon(gfx, ICON_MUSIC, cx + 18.5, sum_y + 20.5, 15.0, PAL_MUTED)
+    let sum_title = if has_audio {
+        "$audible_count audible clip(s) · ${odl_clock(audible_dur)}"
     } else {
-        w_badge(gfx, cx, y + 70.0, "Hex not running — install anoma.ly/hex", PAL_WARNING_SOFT, PAL_WARNING)
-        odl_card_zone(
-            mut hits,
-            "cap/hex-status",
-            "status",
-            "Hex not running — install anoma.ly/hex",
+        "No audible audio on the timeline"
+    }
+    let sum_detail = if has_audio {
+        "The full timeline is mixed to 16 kHz mono before transcription."
+    } else {
+        "Import a recording with a microphone or system audio, add a voiceover, or unmute the audio track."
+    }
+    gfx_draw_text(gfx, sum_title.clone(), cx + 50.0, sum_y + 11.0, cw - 170.0, FONT_GEIST, 11.5, WEIGHT_MEDIUM, PAL_INK, ALIGN_LEFT)
+    let sum_lines = odl_wrap(sum_detail.clone(), 58)
+    let _ = odl_draw_lines(gfx, sum_lines, cx + 50.0, sum_y + 27.0, cw - 170.0, 10.0, WEIGHT_REGULAR, PAL_FAINT, 13.0)
+    let existing = proj.captions.len()
+    if existing > 0 {
+        let badge_txt = "$existing existing"
+        let bw = gfx_measure_text(gfx, badge_txt, FONT_GEIST, 10.0, WEIGHT_SEMIBOLD) + 12.0
+        w_badge(gfx, cx + cw - bw - 10.0, sum_y + 8.0, badge_txt, PAL_WARNING_SOFT, PAL_WARNING)
+    }
+    odl_named_zone(mut hits, "captions/summary", "group", sum_title.clone(), cx, sum_y, cw, 54.0, z + 2)
+
+    if !has_audio {
+        let _ = odl_alert_panel(
+            gfx,
+            "There is nothing to transcribe yet. A screen-only capture with no microphone has no audio; record again with the mic on, or import a voiceover.",
             cx,
-            y + 70.0,
-            240.0,
-            18.0,
-            z + 2,
-            false,
+            y + 128.0,
+            cw,
+            z + 3,
         )
     }
-    w_button(gfx, mut hits, "cap/check-hex", x + dw - 112.0, y + 65.0, 92.0, 28.0, -1, "Check Hex", 1, true, z + 3, mx, my)
 
-    let count = app.store.project().captions.len()
-    gfx_draw_text(gfx, "$count caption(s) on timeline", cx, y + 100.0, cw, FONT_GEIST, 12.0, WEIGHT_MEDIUM, PAL_MUTED, ALIGN_LEFT)
+    // Hex status card: Checking / Connected / Not found.
+    let hex_y = if has_audio { y + 128.0 } else { y + 190.0 }
+    let (badge, tone_bg, tone_fg, detail) = if !cu.hex_checked {
+        ("Checking", PAL_RAISED, PAL_FAINT, "Looking for the Hex app on PATH…")
+    } else if cu.hex_available {
+        ("Connected", PAL_SUCCESS_SOFT, PAL_SUCCESS, "Hex is running locally and ready to transcribe.")
+    } else {
+        (
+            "Not found",
+            PAL_WARNING_SOFT,
+            PAL_WARNING,
+            "ScreenFast uses Hex for local, GPU-accelerated transcription, and Hex isn't installed yet. Download Hex, open it once to install a speech model, then press Check again.",
+        )
+    }
+    odl_fill_border(gfx, cx, hex_y, cw, 64.0, 6.0, PAL_SURFACE, PAL_LINE)
+    odl_fill_border(gfx, cx + 8.0, hex_y + 15.0, 34.0, 34.0, 6.0, PAL_PANEL, PAL_LINE_STRONG)
+    gfx_draw_icon(gfx, ICON_SPARKLES, cx + 18.5, hex_y + 25.5, 15.0, PAL_MUTED)
+    gfx_draw_text(gfx, "Hex", cx + 50.0, hex_y + 9.0, 60.0, FONT_GEIST, 11.5, WEIGHT_SEMIBOLD, PAL_INK, ALIGN_LEFT)
+    w_badge(gfx, cx + 86.0, hex_y + 8.0, badge, tone_bg, tone_fg)
+    let detail_lines = odl_wrap(detail.clone(), 74)
+    let _ = odl_draw_lines(gfx, detail_lines, cx + 50.0, hex_y + 25.0, cw - 60.0, 10.0, WEIGHT_REGULAR, PAL_FAINT, 12.0)
+    odl_named_zone(mut hits, "hex/status", "group", "Hex status", cx, hex_y, cw, 64.0, z + 4)
+    odl_alias_zone(mut hits, "cap/hex-status", "status", "Hex status", cx, hex_y, cw, 64.0, z + 3, false)
+    odl_named_zone(mut hits, "captions/hex-status", "status", "Hex status", cx, hex_y, cw, 64.0, z + 3)
+
+    let actions_y = hex_y + 72.0
+    let mut_ax = cx
+    if cu.hex_checked && !cu.hex_available {
+        w_button(
+            gfx,
+            mut hits,
+            "captions/hex-download",
+            mut_ax,
+            actions_y,
+            118.0,
+            28.0,
+            ICON_DOWNLOAD,
+            "Download Hex",
+            0,
+            true,
+            z + 5,
+            mx,
+            my,
+        )
+        mut_ax += 124.0
+    }
+    w_button(
+        gfx,
+        mut hits,
+        "cap/check-hex",
+        mut_ax,
+        actions_y,
+        104.0,
+        28.0,
+        -1,
+        "Check again",
+        2,
+        true,
+        z + 6,
+        mx,
+        my,
+    )
+    odl_alias_zone(mut hits, "captions/hex-refresh", "button", "Check again", mut_ax, actions_y, 104.0, 28.0, z + 5, false)
+
+    // Spoken language readout (auto-detect default).
+    let lang_y = actions_y + 38.0
+    odl_section_label(gfx, cx, lang_y, cw, "SPOKEN LANGUAGE")
+    odl_fill_border(gfx, cx, lang_y + 16.0, cw, 30.0, 6.0, PAL_FIELD, PAL_LINE)
+    gfx_draw_text(gfx, "Auto detect", cx + 10.0, odl_text_y(lang_y + 16.0, 30.0, 11.5), cw - 40.0, FONT_GEIST, 11.5, WEIGHT_REGULAR, PAL_INK, ALIGN_LEFT)
+    gfx_draw_icon(gfx, ICON_CHEVRON_DOWN, cx + cw - 20.0, lang_y + 26.0, 12.0, PAL_FAINT)
+    gfx_draw_text(
+        gfx,
+        "Auto detect works for most takes. Choose a language if the result mixes them.",
+        cx,
+        lang_y + 52.0,
+        cw,
+        FONT_GEIST,
+        10.0,
+        WEIGHT_REGULAR,
+        PAL_FAINT,
+        ALIGN_LEFT,
+    )
+
+    let count = proj.captions.len()
+    let cap_y = lang_y + 76.0
+    gfx_draw_text(gfx, "$count caption(s) on timeline", cx, cap_y, cw, FONT_GEIST, 11.5, WEIGHT_MEDIUM, PAL_MUTED, ALIGN_LEFT)
 
     w_button(
         gfx,
         mut hits,
         "cap/add",
         cx,
-        y + 128.0,
+        cap_y + 20.0,
         cw,
         34.0,
-        -1,
+        ICON_PLUS,
         "+ Add caption at playhead",
         0,
         true,
-        z + 4,
+        z + 7,
         mx,
         my,
     )
 
     let half_w = (cw - 10.0) * 0.5
-    w_button(gfx, mut hits, "cap/export-srt", cx, y + 172.0, half_w, 32.0, ICON_DOWNLOAD, "Export .srt", 1, true, z + 5, mx, my)
-    w_button(gfx, mut hits, "cap/export-vtt", cx + half_w + 10.0, y + 172.0, half_w, 32.0, ICON_DOWNLOAD, "Export .vtt", 1, true, z + 6, mx, my)
+    let exp_y = cap_y + 64.0
+    w_button(gfx, mut hits, "cap/export-srt", cx, exp_y, half_w, 32.0, ICON_DOWNLOAD, "Export .srt", 1, true, z + 8, mx, my)
+    w_button(gfx, mut hits, "cap/export-vtt", cx + half_w + 10.0, exp_y, half_w, 32.0, ICON_DOWNLOAD, "Export .vtt", 1, true, z + 9, mx, my)
 
     gfx_draw_text(
         gfx,
         "Local transcription on this device. Nothing is uploaded.",
         cx,
-        y + 214.0,
+        exp_y + 42.0,
         cw,
         FONT_GEIST,
         10.5,
@@ -738,64 +1767,155 @@ priv fn odl_draw_captions_dialog(
         ALIGN_LEFT,
     )
     if !cu.status_msg.is_empty() {
-        gfx_draw_text(gfx, cu.status_msg, cx, y + 236.0, cw, FONT_GEIST, 11.0, WEIGHT_MEDIUM, PAL_STEEL, ALIGN_LEFT)
+        gfx_draw_text(gfx, cu.status_msg, cx, exp_y + 58.0, cw, FONT_GEIST, 11.0, WEIGHT_MEDIUM, PAL_STEEL, ALIGN_LEFT)
     }
 
-    w_h_divider(gfx, x, y + dh - 48.0, dw)
-    w_button(gfx, mut hits, "dlg/close", x + dw - 110.0, y + dh - 38.0, 90.0, 30.0, -1, "Close", 1, true, z + 7, mx, my)
+    w_h_divider(gfx, x, y + dh - 52.0, dw)
+    w_button(gfx, mut hits, "dlg/close", x + dw - 110.0, y + dh - 41.0, 90.0, 30.0, -1, "Close", 1, true, z + 10, mx, my)
+    odl_alias_zone(mut hits, "captions/close", "button", "Close", x + dw - 110.0, y + dh - 41.0, 90.0, 30.0, z + 9, false)
 }
 
 // -- Shortcuts Cheatsheet ----------------------------------------------------------------------
 
-priv fn odl_shortcut_row(gfx: GfxCanvas, mut hits: HitList, x: f32, y: f32, w: f32, label: str, keys: str, row_idx: u64) needs { GfxRaw } {
-    let kx = odl_kbd(gfx, keys, x + w, y + 6.0)
-    let label_w = (kx - x) - 8.0
-    gfx_draw_text(gfx, label, x + 4.0, odl_text_y(y, 34.0, 12.0), label_w, FONT_GEIST, 12.0, WEIGHT_REGULAR, PAL_MUTED, ALIGN_LEFT)
-    odl_card_zone(mut hits, "cheatsheet/row/$row_idx", "row", "$keys · $label", x, y, w, 34.0, ODL_CZ_CHEATSHEET, false)
+priv fn odl_shortcut_row(
+    gfx: GfxCanvas,
+    mut hits: HitList,
+    x: f32,
+    y: f32,
+    w: f32,
+    label: str,
+    keys: [str],
+    group_idx: u64,
+    row_idx: u64,
+) needs { GfxRaw } {
+    let right = x + w
+    let ki = keys.len()
+    while ki > 0 {
+        ki -= 1
+        let token = keys[ki].clone()
+        let kw = gfx_measure_text(gfx, token, FONT_MONO, 10.0, WEIGHT_MEDIUM) + 12.0
+        let kx = right - kw
+        odl_fill_border(gfx, kx, y + 4.0, kw, 20.0, 5.0, PAL_SUNKEN, PAL_LINE_STRONG)
+        gfx_draw_text(gfx, token, kx + 6.0, odl_text_y(y + 4.0, 20.0, 10.0), kw - 12.0, FONT_MONO, 10.0, WEIGHT_MEDIUM, PAL_FAINT, ALIGN_CENTER)
+        right = kx - 4.0
+    }
+    let label_w = (right - x) - 8.0
+    if label_w > 4.0 {
+        gfx_draw_text(gfx, label, x + 4.0, odl_text_y(y, 28.0, 11.5), label_w, FONT_GEIST, 11.5, WEIGHT_REGULAR, PAL_MUTED, ALIGN_LEFT)
+    }
+    let joined = ""
+    for k in keys {
+        if joined.is_empty() {
+            joined = k.clone()
+        } else {
+            joined = "$joined+$k"
+        }
+    }
+    odl_card_zone(mut hits, "cheatsheet/$group_idx/$row_idx", "row", "$joined · $label", x, y, w, 28.0, ODL_CZ_CHEATSHEET, false)
+}
+
+priv fn odl_cheat_group(
+    gfx: GfxCanvas,
+    mut hits: HitList,
+    x: f32,
+    y: f32,
+    w: f32,
+    index: u64,
+    title: str,
+) needs { GfxRaw } {
+    odl_group_heading(gfx, x + 4.0, y + 5.0, w - 8.0, title)
+    odl_card_zone(mut hits, "cheatsheet/group/$index", "group", title, x, y, w, 24.0, ODL_CZ_CHEATSHEET, false)
 }
 
 priv fn odl_draw_cheatsheet(gfx: GfxCanvas, mut hits: HitList, app: EditorApp, w: f32, h: f32, mx: f32, my: f32) needs { GfxRaw } {
     if !app.cheatsheet_open {
         return
     }
-    let dw: f32 = 520.0
-    let dh: f32 = 360.0
+    let dw: f32 = 660.0
+    let dh: f32 = if h < 726.0 { h - 20.0 } else { 706.0 }
     let x = (w - dw) * 0.5
     let y = (h - dh) * 0.5
     let z = ODL_CZ_CHEATSHEET
-    let cx = x + 24.0
-    let cw = dw - 48.0
+    let cx = x + 20.0
+    let cw = dw - 40.0
 
     odl_card(gfx, mut hits, x, y, dw, dh, PAL_PANEL_RAISED, "Keyboard shortcuts", z)
+    odl_named_zone(mut hits, "dialog/Keyboard shortcuts", "dialog", "Keyboard shortcuts", x, y, dw, dh, z - 1)
     odl_dialog_header(gfx, mut hits, x, y, dw, ICON_KEYBOARD, "Keyboard shortcuts", z + 1, mx, my)
 
-    let col_w = (cw - 28.0) * 0.5
+    let col_w = (cw - 24.0) * 0.5
     let lx = cx
-    let rx = cx + col_w + 28.0
-    let top = y + 68.0
-    let step: f32 = 42.0
+    let rx = cx + col_w + 24.0
+    let top = y + 64.0
+    let group_step: f32 = 180.0
+    let row_step: f32 = 28.0
 
-    odl_shortcut_row(gfx, mut hits, lx, top + 0.0 * step, col_w, "Play/Pause", "Space", 0)
-    odl_shortcut_row(gfx, mut hits, lx, top + 1.0 * step, col_w, "Split", "S", 1)
-    odl_shortcut_row(gfx, mut hits, lx, top + 2.0 * step, col_w, "Delete", "Del", 2)
-    odl_shortcut_row(gfx, mut hits, lx, top + 3.0 * step, col_w, "Undo/Redo", "Ctrl+Z / Shift+Z", 3)
-    odl_shortcut_row(gfx, mut hits, lx, top + 4.0 * step, col_w, "Export", "Ctrl+E", 4)
+    // Column 1.
+    odl_cheat_group(gfx, mut hits, lx, top, col_w, 0, "Project")
+    odl_shortcut_row(gfx, mut hits, lx, top + 24.0 + 0.0 * row_step, col_w, "New project", ["Ctrl", "N"], 0, 0)
+    odl_shortcut_row(gfx, mut hits, lx, top + 24.0 + 1.0 * row_step, col_w, "Open project", ["Ctrl", "O"], 0, 1)
+    odl_shortcut_row(gfx, mut hits, lx, top + 24.0 + 2.0 * row_step, col_w, "Save", ["Ctrl", "S"], 0, 2)
+    odl_shortcut_row(gfx, mut hits, lx, top + 24.0 + 3.0 * row_step, col_w, "Import media", ["Ctrl", "I"], 0, 3)
+    odl_shortcut_row(gfx, mut hits, lx, top + 24.0 + 4.0 * row_step, col_w, "Export video", ["Ctrl", "E"], 0, 4)
 
-    odl_shortcut_row(gfx, mut hits, rx, top + 0.0 * step, col_w, "Command Palette", "Ctrl+K", 5)
-    odl_shortcut_row(gfx, mut hits, rx, top + 1.0 * step, col_w, "Record", "R", 6)
-    odl_shortcut_row(gfx, mut hits, rx, top + 2.0 * step, col_w, "Step frame", "← / →", 7)
-    odl_shortcut_row(gfx, mut hits, rx, top + 3.0 * step, col_w, "Perf overlay", "F12", 8)
-    odl_shortcut_row(gfx, mut hits, rx, top + 4.0 * step, col_w, "Close", "Esc", 9)
+    odl_cheat_group(gfx, mut hits, lx, top + group_step, col_w, 1, "Playback")
+    let g1 = top + group_step
+    odl_shortcut_row(gfx, mut hits, lx, g1 + 24.0 + 0.0 * row_step, col_w, "Play / pause", ["Space"], 1, 0)
+    odl_shortcut_row(gfx, mut hits, lx, g1 + 24.0 + 1.0 * row_step, col_w, "Step one frame", ["←", "→"], 1, 1)
+    odl_shortcut_row(gfx, mut hits, lx, g1 + 24.0 + 2.0 * row_step, col_w, "Jump to start", ["Home"], 1, 2)
+    odl_shortcut_row(gfx, mut hits, lx, g1 + 24.0 + 3.0 * row_step, col_w, "Jump to end", ["End"], 1, 3)
+    odl_shortcut_row(gfx, mut hits, lx, g1 + 24.0 + 4.0 * row_step, col_w, "Loop selection", ["L"], 1, 4)
+
+    odl_cheat_group(gfx, mut hits, lx, top + group_step * 2.0, col_w, 2, "Editing")
+    let g2 = top + group_step * 2.0
+    odl_shortcut_row(gfx, mut hits, lx, g2 + 24.0 + 0.0 * row_step, col_w, "Undo", ["Ctrl", "Z"], 2, 0)
+    odl_shortcut_row(gfx, mut hits, lx, g2 + 24.0 + 1.0 * row_step, col_w, "Redo", ["Ctrl", "Shift", "Z"], 2, 1)
+    odl_shortcut_row(gfx, mut hits, lx, g2 + 24.0 + 2.0 * row_step, col_w, "Split at playhead", ["S"], 2, 2)
+    odl_shortcut_row(gfx, mut hits, lx, g2 + 24.0 + 3.0 * row_step, col_w, "Delete selection", ["Delete"], 2, 3)
+    odl_shortcut_row(gfx, mut hits, lx, g2 + 24.0 + 4.0 * row_step, col_w, "Ripple delete", ["Shift", "Delete"], 2, 4)
+
+    // Column 2.
+    odl_cheat_group(gfx, mut hits, rx, top, col_w, 3, "Timeline")
+    odl_shortcut_row(gfx, mut hits, rx, top + 24.0 + 0.0 * row_step, col_w, "Zoom in / out", ["Ctrl", "+ / −"], 3, 0)
+    odl_shortcut_row(gfx, mut hits, rx, top + 24.0 + 1.0 * row_step, col_w, "Zoom to fit", ["F"], 3, 1)
+    odl_shortcut_row(gfx, mut hits, rx, top + 24.0 + 2.0 * row_step, col_w, "Add marker", ["M"], 3, 2)
+    odl_shortcut_row(gfx, mut hits, rx, top + 24.0 + 3.0 * row_step, col_w, "Snap toggle", ["N"], 3, 3)
+    odl_shortcut_row(gfx, mut hits, rx, top + 24.0 + 4.0 * row_step, col_w, "Nudge clip", ["Alt", "←", "→"], 3, 4)
+
+    odl_cheat_group(gfx, mut hits, rx, top + group_step, col_w, 4, "View")
+    let g4 = top + group_step
+    odl_shortcut_row(gfx, mut hits, rx, g4 + 24.0 + 0.0 * row_step, col_w, "Command palette", ["Ctrl", "K"], 4, 0)
+    odl_shortcut_row(gfx, mut hits, rx, g4 + 24.0 + 1.0 * row_step, col_w, "Keyboard shortcuts", ["?"], 4, 1)
+    odl_shortcut_row(gfx, mut hits, rx, g4 + 24.0 + 2.0 * row_step, col_w, "Toggle inspector", ["Ctrl", "2"], 4, 2)
+    odl_shortcut_row(gfx, mut hits, rx, g4 + 24.0 + 3.0 * row_step, col_w, "Toggle media bin", ["Ctrl", "1"], 4, 3)
+    odl_shortcut_row(gfx, mut hits, rx, g4 + 24.0 + 4.0 * row_step, col_w, "Full-screen preview", ["Ctrl", "Enter"], 4, 4)
+
+    odl_cheat_group(gfx, mut hits, rx, top + group_step * 2.0, col_w, 5, "Captions & audio")
+    let g5 = top + group_step * 2.0
+    odl_shortcut_row(gfx, mut hits, rx, g5 + 24.0 + 0.0 * row_step, col_w, "Generate captions", ["Ctrl", "Shift", "C"], 5, 0)
+    odl_shortcut_row(gfx, mut hits, rx, g5 + 24.0 + 1.0 * row_step, col_w, "Record voiceover", ["Ctrl", "Shift", "V"], 5, 1)
+    odl_shortcut_row(gfx, mut hits, rx, g5 + 24.0 + 2.0 * row_step, col_w, "Mute / unmute track", ["Shift", "M"], 5, 2)
+    odl_shortcut_row(gfx, mut hits, rx, g5 + 24.0 + 3.0 * row_step, col_w, "Scrub a value", ["Shift", "Alt", "drag"], 5, 3)
+    odl_shortcut_row(gfx, mut hits, rx, g5 + 24.0 + 4.0 * row_step, col_w, "Settings", ["Ctrl", ","], 5, 4)
+
+    // Pro tip card.
+    let tip_y = top + group_step * 3.0 + 2.0
+    odl_fill_border(gfx, cx, tip_y, cw, 42.0, 6.0, PAL_SURFACE, PAL_LINE)
+    let tip_lines = odl_wrap(
+        "Pro tip. Drag any numeric value in the inspector to scrub it. Hold Shift for coarse steps and Alt for fine ones.",
+        88,
+    )
+    let _ = odl_draw_lines(gfx, tip_lines, cx + 10.0, tip_y + 7.0, cw - 20.0, 10.5, WEIGHT_REGULAR, PAL_FAINT, 13.5)
 
     w_h_divider(gfx, x, y + dh - 56.0, dw)
     gfx_draw_text(
         gfx,
-        "Shortcuts pause while a dialog or text field is open.",
+        "Shortcuts pause while you type in a field or a dialog is open.",
         cx,
-        odl_text_y(y + dh - 56.0, 56.0, 11.0),
-        cw - 110.0,
+        odl_text_y(y + dh - 56.0, 56.0, 10.0),
+        cw - 120.0,
         FONT_GEIST,
-        11.0,
+        10.0,
         WEIGHT_REGULAR,
         PAL_FAINT,
         ALIGN_LEFT,
@@ -805,42 +1925,132 @@ priv fn odl_draw_cheatsheet(gfx: GfxCanvas, mut hits: HitList, app: EditorApp, w
 
 // -- Command Palette ---------------------------------------------------------------------------
 
+priv fn odl_palette_row(
+    gfx: GfxCanvas,
+    mut hits: HitList,
+    id: str,
+    alias_id: str,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    icon_id: i32,
+    title: str,
+    hint: str,
+    keys: str,
+    active: bool,
+    z: i32,
+    mx: f32,
+    my: f32,
+) needs { GfxRaw } {
+    let hovered = is_hovered(mx, my, x, y, w, h)
+    let bg = if active { PAL_RAISED } else if hovered { PAL_HOVER } else { PAL_TRANSPARENT }
+    odl_fill_border(gfx, x, y, w, h, 6.0, bg, PAL_TRANSPARENT)
+    gfx_draw_icon(gfx, icon_id, x + 10.0, y + (h - 15.0) * 0.5, 15.0, if active { PAL_STEEL } else { PAL_MUTED })
+    let kw = if keys.is_empty() {
+        0.0
+    } else {
+        gfx_measure_text(gfx, keys, FONT_MONO, 10.0, WEIGHT_MEDIUM) + 14.0
+    }
+    let right_reserve = if keys.is_empty() { 10.0 } else { kw + 14.0 }
+    let content_x = x + 34.0
+    let content_w = w - 34.0 - right_reserve
+    let title_w = gfx_measure_text(gfx, title, FONT_GEIST, 12.0, WEIGHT_MEDIUM)
+    let title_clamped = if title_w > content_w { content_w } else { title_w }
+    gfx_draw_text(gfx, title, content_x, odl_text_y(y, h, 12.0), title_clamped + 2.0, FONT_GEIST, 12.0, WEIGHT_MEDIUM, PAL_INK, ALIGN_LEFT)
+    let hint_x = content_x + title_clamped + 7.0
+    let hint_w = content_x + content_w - hint_x
+    if hint_w > 8.0 && !hint.is_empty() {
+        gfx_draw_text(gfx, hint, hint_x, odl_text_y(y, h, 10.5), hint_w, FONT_GEIST, 10.5, WEIGHT_REGULAR, PAL_FAINT, ALIGN_LEFT)
+    }
+    if !keys.is_empty() {
+        let _ = odl_kbd(gfx, keys, x + w - 8.0, y + (h - 22.0) * 0.5)
+    }
+    if !alias_id.is_empty() {
+        hits.add(HitZone {
+            id: alias_id.clone(),
+            kind: "option",
+            label: title.clone(),
+            x,
+            y,
+            w,
+            h,
+            z: z - 1,
+            cursor: CURSOR_POINTER,
+            selected: active,
+            clickable: true,
+        })
+    }
+    hits.add(HitZone {
+        id: id.clone(),
+        kind: "option",
+        label: title.clone(),
+        x,
+        y,
+        w,
+        h,
+        z,
+        cursor: CURSOR_POINTER,
+        selected: active,
+        clickable: true,
+    })
+}
+
+priv fn odl_footer_hint(
+    gfx: GfxCanvas,
+    key: str,
+    label: str,
+    x: f32,
+    y: f32,
+) -> f32 needs { GfxRaw } {
+    let kw = gfx_measure_text(gfx, key, FONT_MONO, 9.5, WEIGHT_MEDIUM) + 10.0
+    odl_fill_border(gfx, x, y + 7.0, kw, 16.0, 4.0, PAL_SUNKEN, PAL_LINE_STRONG)
+    gfx_draw_text(gfx, key, x + 5.0, y + 10.0, kw - 10.0, FONT_MONO, 9.5, WEIGHT_MEDIUM, PAL_FAINT, ALIGN_CENTER)
+    let lx = x + kw + 4.0
+    let lw = gfx_measure_text(gfx, label, FONT_GEIST, 10.0, WEIGHT_MEDIUM) + 4.0
+    gfx_draw_text(gfx, label, lx, y + 9.0, lw, FONT_GEIST, 10.0, WEIGHT_MEDIUM, PAL_GHOST, ALIGN_LEFT)
+    lx + lw + 10.0
+}
+
 priv fn odl_draw_palette(gfx: GfxCanvas, mut hits: HitList, app: EditorApp, w: f32, h: f32, mx: f32, my: f32) needs { GfxRaw } {
     if !app.palette_ui.open {
         return
     }
-    let pw: f32 = 460.0
+    let pw: f32 = 560.0
     let px = (w - pw) * 0.5
-    let py: f32 = 84.0
+    let py = M_HEADER_H + 56.0
     let z = ODL_CZ_PALETTE
+    let row_h: f32 = 34.0
+    let row_step: f32 = 35.0
 
     let all = odl_all_commands()
     let filtered = palette_filtered_indices(app.palette_ui.query)
     let flen = filtered.len()
     let sel = if flen == 0 { 0u64 } else if app.palette_ui.selected_idx >= flen { flen - 1 } else { app.palette_ui.selected_idx }
 
-    // Show all filtered rows when the window is tall enough, otherwise cap so the card stays on screen.
+    // Show all filtered rows when they fit on screen; otherwise window around the selection.
     let max_rows = if flen == 0 { 0u64 } else {
-        let fit = ((h - py - 130.0) / 31.0).floor().to_u64()
+        let fit = ((h - py - 110.0) / row_step).floor().to_u64()
         let fit_clamped = if fit < 1 { 1u64 } else { fit }
         if flen < fit_clamped { flen } else { fit_clamped }
     }
-    // Window the visible slice around `sel` so keyboard navigation always keeps selection on screen.
     let win_start: u64 = if max_rows == 0 || sel < max_rows { 0 } else { sel - max_rows + 1 }
     let win_end = if win_start + max_rows > flen { flen } else { win_start + max_rows }
     let visible = win_end - win_start
-    let list_h: f32 = if visible == 0 { 52.0 } else { odl_f(visible) * 31.0 + 8.0 }
+    let list_h: f32 = if visible == 0 { 64.0 } else { odl_f(visible) * row_step + 8.0 }
     let card_h = 46.0 + list_h + 30.0
 
     odl_card(gfx, mut hits, px, py, pw, card_h, PAL_OVERLAY, "Command palette", z)
     odl_card_zone(mut hits, "palette/card", "dialog", "Command palette", px, py, pw, card_h, z, true)
+    odl_named_zone(mut hits, "palette", "dialog", "Command palette", px, py, pw, card_h, z - 1)
+    odl_named_zone(mut hits, "palette/field", "group", "Search commands", px, py, pw, 46.0, z)
 
-    // Search bar readout
+    // Search bar readout.
     gfx_draw_icon(gfx, ICON_SEARCH, px + 14.0, py + 15.0, 16.0, PAL_FAINT)
     let has_query = !app.palette_ui.query.is_empty()
-    let shown_text = if has_query { app.palette_ui.query.clone() } else { "Type a command…" }
+    let shown_text = if has_query { app.palette_ui.query.clone() } else { "Search commands" }
     let fg = if has_query { PAL_INK } else { PAL_GHOST }
-    gfx_draw_text(gfx, shown_text, px + 40.0, odl_text_y(py, 46.0, 14.0), pw - 60.0, FONT_GEIST, 14.0, WEIGHT_MEDIUM, fg, ALIGN_LEFT)
+    gfx_draw_text(gfx, shown_text.clone(), px + 40.0, odl_text_y(py, 46.0, 14.0), pw - 60.0, FONT_GEIST, 14.0, WEIGHT_MEDIUM, fg, ALIGN_LEFT)
     if has_query {
         let tw = gfx_measure_text(gfx, app.palette_ui.query, FONT_GEIST, 14.0, WEIGHT_MEDIUM)
         let caret_x = px + 42.0 + (if tw > pw - 80.0 { pw - 80.0 } else { tw })
@@ -849,12 +2059,12 @@ priv fn odl_draw_palette(gfx: GfxCanvas, mut hits: HitList, app: EditorApp, w: f
     hits.add(HitZone {
         id: "palette/input",
         kind: "input",
-        label: shown_text,
+        label: "Search commands",
         x: px,
         y: py,
         w: pw,
         h: 46.0,
-        z: z + 1,
+        z: z + 2,
         cursor: CURSOR_TEXT,
         selected: true,
         clickable: true,
@@ -862,26 +2072,28 @@ priv fn odl_draw_palette(gfx: GfxCanvas, mut hits: HitList, app: EditorApp, w: f
     w_h_divider(gfx, px, py + 46.0, pw)
 
     if flen == 0 {
-        gfx_draw_text(gfx, "No commands match", px + 16.0, py + 46.0 + 18.0, pw - 32.0, FONT_GEIST, 12.0, WEIGHT_REGULAR, PAL_FAINT, ALIGN_LEFT)
+        gfx_draw_text(gfx, "No commands match", px + 16.0, py + 46.0 + 22.0, pw - 32.0, FONT_GEIST, 12.0, WEIGHT_MEDIUM, PAL_FAINT, ALIGN_LEFT)
     } else {
         for pos in win_start..win_end {
             let master_idx = filtered[pos]
             let cmd = all[master_idx]
-            let row_y = py + 50.0 + odl_f(pos - win_start) * 31.0
-            odl_menu_row(
+            let row_y = py + 50.0 + odl_f(pos - win_start) * row_step
+            let alias_id = "palette/row/${cmd.id}"
+            odl_palette_row(
                 gfx,
                 mut hits,
                 "pal/cmd/$pos",
+                alias_id,
                 px + 6.0,
                 row_y,
                 pw - 12.0,
-                30.0,
+                row_h,
                 cmd.icon,
                 cmd.title,
+                cmd.hint,
                 cmd.keys,
-                false,
                 pos == sel,
-                z + 2,
+                z + 3,
                 mx,
                 my,
             )
@@ -890,9 +2102,461 @@ priv fn odl_draw_palette(gfx: GfxCanvas, mut hits: HitList, app: EditorApp, w: f
 
     let foot_y = py + 46.0 + list_h
     w_h_divider(gfx, px, foot_y, pw)
-    gfx_draw_text(gfx, "↑↓ Navigate   ↵ Run   esc Close", px + 14.0, odl_text_y(foot_y, 30.0, 10.5), pw - 130.0, FONT_GEIST, 10.5, WEIGHT_REGULAR, PAL_GHOST, ALIGN_LEFT)
+    odl_named_zone(mut hits, "palette/footer", "group", "↑↓ Navigate   ↵ Run   esc Close", px, foot_y, pw, 30.0, z)
+    let mut_hx = px + 14.0
+    mut_hx = odl_footer_hint(gfx, "↑↓", "Navigate", mut_hx, foot_y)
+    mut_hx = odl_footer_hint(gfx, "↵", "Run", mut_hx, foot_y)
+    let _ = odl_footer_hint(gfx, "esc", "Close", mut_hx, foot_y)
     let count_label = "$flen commands"
-    gfx_draw_text(gfx, count_label, px + pw - 120.0, odl_text_y(foot_y, 30.0, 10.0), 106.0, FONT_MONO, 10.0, WEIGHT_REGULAR, PAL_GHOST, ALIGN_RIGHT)
+    gfx_draw_text(gfx, count_label, px + pw - 130.0, odl_text_y(foot_y, 30.0, 10.0), 116.0, FONT_MONO, 10.0, WEIGHT_MEDIUM, PAL_GHOST, ALIGN_RIGHT)
+}
+
+// -- Perf Overlay (shell.rs exact 184px card) ---------------------------------------------------
+
+// -- Settings Dialog (dialogs/settings.rs) ------------------------------------------------------
+
+priv fn odl_draw_settings_dialog(
+    gfx: GfxCanvas,
+    mut hits: HitList,
+    app: EditorApp,
+    w: f32,
+    h: f32,
+    mx: f32,
+    my: f32,
+) needs { GfxRaw } {
+    if !app.settings_open {
+        return
+    }
+    let dw: f32 = 420.0
+    let dh: f32 = 278.0
+    let x = (w - dw) * 0.5
+    let y = (h - dh) * 0.5
+    let z = ODL_CZ_SETTINGS
+    let cx = x + 20.0
+    let cw = dw - 40.0
+    let su = app.settings_ui
+
+    odl_card(gfx, mut hits, x, y, dw, dh, PAL_PANEL_RAISED, "Settings", z)
+    odl_named_zone(mut hits, "dialog/Settings", "dialog", "Settings", x, y, dw, dh, z - 1)
+    odl_dialog_header(gfx, mut hits, x, y, dw, ICON_SETTINGS, "Settings", z + 1, mx, my)
+
+    odl_section_label(gfx, cx, y + 68.0, cw, "Saving")
+    w_toggle(gfx, mut hits, "settings/autosave", cx, y + 88.0, cw, "Autosave", su.autosave, z + 2, mx, my)
+    odl_alias_zone(mut hits, "toggle/Autosave", "switch", "Autosave", cx, y + 88.0, cw, 18.0, z + 1, false)
+    gfx_draw_text(
+        gfx,
+        "Save changes automatically while you edit.",
+        cx,
+        y + 112.0,
+        cw,
+        FONT_GEIST,
+        10.0,
+        WEIGHT_REGULAR,
+        PAL_FAINT,
+        ALIGN_LEFT,
+    )
+    w_h_divider(gfx, cx, y + 138.0, cw)
+
+    odl_section_label(gfx, cx, y + 150.0, cw, "Preview")
+    w_toggle(gfx, mut hits, "settings/safe-margins", cx, y + 170.0, cw, "Safe margins", su.safe_margins, z + 3, mx, my)
+    odl_alias_zone(mut hits, "toggle/Safe margins", "switch", "Safe margins", cx, y + 170.0, cw, 18.0, z + 2, false)
+    gfx_draw_text(
+        gfx,
+        "Show title-safe guides while framing.",
+        cx,
+        y + 194.0,
+        cw,
+        FONT_GEIST,
+        10.0,
+        WEIGHT_REGULAR,
+        PAL_FAINT,
+        ALIGN_LEFT,
+    )
+
+    w_h_divider(gfx, x, y + dh - 56.0, dw)
+    w_button(gfx, mut hits, "settings/done", x + dw - 110.0, y + dh - 45.0, 90.0, 34.0, -1, "Done", 0, true, z + 4, mx, my)
+}
+
+// -- Voiceover Dialog (dialogs/voiceover.rs) ----------------------------------------------------
+
+priv fn odl_voiceover_bar_height(index: u64, phase: i32, elapsed: f64) -> f32 {
+    let x = index.to_f64()
+    let wave = (x * 0.65).sin().abs() * 0.65 + (x * 0.21).sin().abs()
+    let wave_clamped = if wave > 1.4 { 1.4 } else { wave }
+    let base = 10.0 + wave_clamped * 26.0
+    let height = if phase == 1 {
+        ((x * 0.7 + elapsed * 6.0).sin() * 0.18 + 0.82) * base
+    } else if phase == 2 {
+        base * 0.42
+    } else {
+        base * 0.55
+    }
+    let clamped = if height < 6.0 { 6.0 } else if height > 38.0 { 38.0 } else { height }
+    clamped.to_f32()
+}
+
+priv fn odl_draw_voiceover_dialog(
+    gfx: GfxCanvas,
+    mut hits: HitList,
+    app: EditorApp,
+    w: f32,
+    h: f32,
+    now_ms: f64,
+    mx: f32,
+    my: f32,
+) needs { GfxRaw } {
+    let vu = app.voiceover_ui
+    if !vu.open {
+        return
+    }
+    let dw: f32 = 500.0
+    let dh: f32 = if vu.phase == 2 {
+        if vu.error.is_empty() { 392.0 } else { 436.0 }
+    } else if !vu.error.is_empty() {
+        336.0
+    } else {
+        320.0
+    }
+    let x = (w - dw) * 0.5
+    let y = (h - dh) * 0.5
+    let z = ODL_CZ_VOICEOVER
+    let cx = x + 20.0
+    let cw = dw - 40.0
+    let live_elapsed = if vu.phase == 1 {
+        let e = (now_ms - vu.started_ms.to_f64()) / 1000.0
+        if e > vu.elapsed_s { e } else { vu.elapsed_s }
+    } else {
+        vu.elapsed_s
+    }
+    let elapsed = if live_elapsed.is_finite() && live_elapsed > 0.0 { live_elapsed } else { 0.0 }
+
+    odl_card(gfx, mut hits, x, y, dw, dh, PAL_PANEL_RAISED, "Record voiceover", z)
+    odl_named_zone(mut hits, "dialog/Record voiceover", "dialog", "Record voiceover", x, y, dw, dh, z - 1)
+    odl_dialog_header(gfx, mut hits, x, y, dw, ICON_MIC, "Record voiceover", z + 1, mx, my)
+
+    // Waveform meter panel (36 bars).
+    let panel_y = y + 66.0
+    odl_fill_border(gfx, cx, panel_y, cw, 118.0, 8.0, PAL_SURFACE, PAL_LINE)
+    odl_named_zone(mut hits, "voiceover/meter", "group", "Voiceover meter", cx, panel_y, cw, 118.0, z + 2)
+    let bars_w: f32 = 213.0
+    let bars_x0 = cx + (cw - bars_w) * 0.5
+    let bar_cy = panel_y + 38.0
+    let stored = vu.bars.clone()
+    for i in 0..36u64 {
+        let h = if stored.len() == 36 {
+            let norm = stored[i]
+            let v = if norm < 0.0 { 0.0 } else if norm > 1.0 { 1.0 } else { norm }
+            v * 38.0
+        } else {
+            odl_voiceover_bar_height(i, vu.phase, elapsed)
+        }
+        let bx = bars_x0 + odl_f(i) * 6.0
+        let col = if vu.phase == 1 { PAL_STEEL } else { with_alpha(PAL_STEEL, 0x48u8) }
+        gfx_fill_rect(gfx, bx, bar_cy - h * 0.5, 3.0, h, 2.0, col)
+    }
+    if vu.phase == 0 {
+        gfx_draw_text(gfx, "Ready when you are", cx, panel_y + 80.0, cw, FONT_GEIST, 11.5, WEIGHT_MEDIUM, PAL_MUTED, ALIGN_CENTER)
+        odl_named_zone(mut hits, "voiceover/status", "status", "Ready when you are", cx, panel_y + 74.0, cw, 22.0, z + 3)
+    } else if vu.phase == 1 {
+        let clock = odl_clock_precise(elapsed)
+        let rec_w = 34.0 + gfx_measure_text(gfx, clock, FONT_MONO, 12.0, WEIGHT_MEDIUM)
+        let start_x = cx + (cw - rec_w) * 0.5
+        gfx_fill_circle(gfx, start_x + 3.0, panel_y + 89.0, 3.0, PAL_DANGER)
+        gfx_draw_text(gfx, "REC", start_x + 12.0, panel_y + 80.0, 24.0, FONT_GEIST, 11.0, WEIGHT_SEMIBOLD, PAL_DANGER_INK, ALIGN_LEFT)
+        gfx_draw_text(gfx, clock, start_x + 38.0, panel_y + 78.0, 80.0, FONT_MONO, 12.0, WEIGHT_MEDIUM, PAL_INK, ALIGN_LEFT)
+        odl_named_zone(mut hits, "voiceover/status", "status", "REC $clock", cx, panel_y + 74.0, cw, 22.0, z + 3)
+    } else {
+        gfx_draw_text(gfx, "Take ready", cx, panel_y + 80.0, cw * 0.5, FONT_GEIST, 11.5, WEIGHT_MEDIUM, PAL_INK, ALIGN_LEFT)
+        gfx_draw_text(gfx, odl_clock_precise(elapsed), cx + cw * 0.5, panel_y + 80.0, cw * 0.5, FONT_MONO, 11.0, WEIGHT_MEDIUM, PAL_MUTED, ALIGN_RIGHT)
+        odl_named_zone(mut hits, "voiceover/status", "status", "Take ready", cx, panel_y + 74.0, cw, 22.0, z + 3)
+    }
+
+    let mut_y = y + 194.0
+    if vu.phase == 2 {
+        // Review stats + editable take name.
+        odl_stat_row(
+            gfx,
+            cx,
+            mut_y,
+            cw,
+            ["Length", "Size", "Format"],
+            [odl_clock_precise(vu.elapsed_s), odl_bytes(vu.size_bytes), "Opus · 24 kHz"],
+        )
+        gfx_draw_text(gfx, "Take name", cx, mut_y + 58.0, cw, FONT_GEIST, 10.5, WEIGHT_MEDIUM, PAL_MUTED, ALIGN_LEFT)
+        w_text_field(
+            gfx,
+            mut hits,
+            "voiceover/name",
+            cx,
+            mut_y + 76.0,
+            cw,
+            30.0,
+            vu.take_name.clone(),
+            "Voiceover",
+            app.focused_input == "voiceover/name",
+            z + 4,
+            mx,
+            my,
+        )
+        if !vu.error.is_empty() {
+            let _ = odl_alert_panel(gfx, vu.error.clone(), cx, mut_y + 116.0, cw, z + 5)
+        }
+    } else if !vu.error.is_empty() {
+        let _ = odl_alert_panel(gfx, vu.error.clone(), cx, mut_y, cw, z + 5)
+    } else {
+        let _ = odl_note_panel(
+            gfx,
+            "Uses your default microphone. The timer is measured locally; the file stays on this device until you export.",
+            cx,
+            mut_y,
+            cw,
+            z + 5,
+        )
+    }
+
+    w_h_divider(gfx, x, y + dh - 56.0, dw)
+    let fy = y + dh - 45.0
+    if vu.phase == 0 {
+        w_button(gfx, mut hits, "voiceover/cancel", cx, fy, 88.0, 34.0, -1, "Cancel", 2, true, z + 6, mx, my)
+        w_button(gfx, mut hits, "voiceover/start", x + dw - 182.0, fy, 162.0, 34.0, ICON_MIC, "Start recording", 0, true, z + 7, mx, my)
+    } else if vu.phase == 1 {
+        gfx_fill_circle(gfx, cx + 3.0, fy + 17.0, 3.0, PAL_DANGER)
+        gfx_draw_text(gfx, "Recording", cx + 12.0, odl_text_y(fy, 34.0, 11.0), 120.0, FONT_GEIST, 11.0, WEIGHT_MEDIUM, PAL_MUTED, ALIGN_LEFT)
+        w_button(gfx, mut hits, "voiceover/stop", x + dw - 186.0, fy, 166.0, 34.0, ICON_X, "Stop recording", 3, true, z + 7, mx, my)
+    } else {
+        w_button(gfx, mut hits, "voiceover/retake", cx, fy, 104.0, 34.0, ICON_UNDO_2, "Retake", 2, true, z + 6, mx, my)
+        w_button(gfx, mut hits, "voiceover/cancel", x + dw - 298.0, fy, 86.0, 34.0, -1, "Cancel", 2, true, z + 7, mx, my)
+        w_button(gfx, mut hits, "voiceover/use", x + dw - 202.0, fy, 182.0, 34.0, -1, "Use voiceover", 0, true, z + 8, mx, my)
+    }
+}
+
+// -- YouTube Import Dialog + Floating Progress Card (dialogs/youtube.rs) ------------------------
+
+priv fn odl_youtube_title(phase: i32) -> str {
+    match phase {
+        1 => "Importing from YouTube",
+        2 => "YouTube import failed",
+        3 => "YouTube import ready",
+        _ => "Import from YouTube",
+    }
+}
+
+priv fn odl_draw_youtube_dialog(
+    gfx: GfxCanvas,
+    mut hits: HitList,
+    app: EditorApp,
+    w: f32,
+    h: f32,
+    mx: f32,
+    my: f32,
+) needs { GfxRaw } {
+    let yu = app.youtube_ui
+    if !yu.open {
+        return
+    }
+    let dw: f32 = 520.0
+    let phase = yu.phase
+    let title = odl_youtube_title(phase)
+    let setup_error_lines = odl_wrap(yu.error.clone(), 70)
+    let setup_alert_h: f32 = if yu.error.is_empty() { 0.0 } else { odl_f(setup_error_lines.len()) * 14.0 + 16.0 }
+    let dh: f32 = if phase == 1 {
+        270.0
+    } else if phase == 2 {
+        290.0
+    } else if phase == 3 {
+        240.0
+    } else if !yu.error.is_empty() {
+        288.0 + setup_alert_h
+    } else {
+        280.0
+    }
+    let x = (w - dw) * 0.5
+    let y = (h - dh) * 0.5
+    let z = ODL_CZ_YOUTUBE
+    let cx = x + 20.0
+    let cw = dw - 40.0
+
+    odl_card(gfx, mut hits, x, y, dw, dh, PAL_PANEL_RAISED, title.clone(), z)
+    odl_named_zone(mut hits, "dialog/$title", "dialog", title.clone(), x, y, dw, dh, z - 1)
+    odl_dialog_header(gfx, mut hits, x, y, dw, ICON_YOUTUBE, title.clone(), z + 1, mx, my)
+
+    if phase == 1 {
+        let status_txt = if !yu.detail.is_empty() {
+            yu.detail.clone()
+        } else if !yu.stage.is_empty() {
+            yu.stage.clone()
+        } else {
+            "Downloading…"
+        }
+        gfx_fill_circle(gfx, cx + 4.0, y + 80.0, 3.5, PAL_STEEL)
+        gfx_draw_text(gfx, status_txt.clone(), cx + 16.0, y + 72.0, cw - 16.0, FONT_GEIST, 11.5, WEIGHT_MEDIUM, PAL_INK, ALIGN_LEFT)
+        odl_named_zone(mut hits, "youtube/status", "status", status_txt, cx, y + 66.0, cw, 24.0, z + 2)
+        if yu.progress > 0.0 {
+            let py = odl_progress_bar(gfx, mut hits, "youtube/progress", "YouTube download progress", yu.progress, cx, y + 106.0, cw, z + 3)
+            let _ = odl_note_panel(gfx, "Keep the app open. Cancelling stops the download and removes the partial file.", cx, py + 8.0, cw, z + 4)
+        } else {
+            let ny = odl_note_panel(gfx, "yt-dlp is downloading at the best available quality. Long videos can take a while.", cx, y + 104.0, cw, z + 3)
+            let _ = odl_note_panel(gfx, "Keep the app open. Cancelling stops the download and removes the partial file.", cx, ny, cw, z + 4)
+            odl_named_zone(mut hits, "youtube/progress", "progressbar", "YouTube download progress", cx, y + 104.0, cw, 22.0, z + 3)
+        }
+        w_h_divider(gfx, x, y + dh - 56.0, dw)
+        w_button(gfx, mut hits, "youtube/cancel", cx, y + dh - 45.0, 152.0, 34.0, -1, "Cancel download", 3, true, z + 6, mx, my)
+        return
+    }
+    if phase == 2 {
+        let msg = if yu.error.is_empty() {
+            "The download could not be finished."
+        } else {
+            yu.error.clone()
+        }
+        let _ = odl_alert_panel(gfx, msg, cx, y + 70.0, cw, z + 2)
+        let _ = odl_note_panel(
+            gfx,
+            "Check that yt-dlp is installed and the link is a public YouTube video, then try again.",
+            cx,
+            y + 126.0,
+            cw,
+            z + 3,
+        )
+        w_h_divider(gfx, x, y + dh - 56.0, dw)
+        w_button(gfx, mut hits, "youtube/close", cx, y + dh - 45.0, 86.0, 34.0, -1, "Close", 2, true, z + 5, mx, my)
+        w_button(gfx, mut hits, "youtube/retry", x + dw - 174.0, y + dh - 45.0, 154.0, 34.0, ICON_DOWNLOAD, "Try again", 0, true, z + 6, mx, my)
+        return
+    }
+    if phase == 3 {
+        let _ = odl_note_panel(
+            gfx,
+            "Downloaded. The file is in your media bin and on the timeline.",
+            cx,
+            y + 70.0,
+            cw,
+            z + 2,
+        )
+        if !yu.out_path.is_empty() {
+            gfx_draw_text(gfx, yu.out_path.clone(), cx + 2.0, y + 124.0, cw - 4.0, FONT_MONO, 10.0, WEIGHT_REGULAR, PAL_FAINT, ALIGN_LEFT)
+        }
+        w_h_divider(gfx, x, y + dh - 56.0, dw)
+        w_button(gfx, mut hits, "youtube/close", x + dw - 110.0, y + dh - 45.0, 90.0, 34.0, ICON_CHECK, "Close", 0, true, z + 4, mx, my)
+        return
+    }
+
+    // Setup phase.
+    gfx_draw_text(gfx, "YouTube URL", cx, y + 66.0, cw, FONT_GEIST, 10.5, WEIGHT_MEDIUM, PAL_MUTED, ALIGN_LEFT)
+    w_text_field(
+        gfx,
+        mut hits,
+        "youtube/url",
+        cx,
+        y + 84.0,
+        cw,
+        30.0,
+        yu.url.clone(),
+        "https://www.youtube.com/watch?v=…",
+        app.focused_input == "youtube/url",
+        z + 3,
+        mx,
+        my,
+    )
+    let helper_lines = odl_wrap(
+        "Supports youtube.com/watch, youtu.be and youtube.com/shorts links. The download runs locally with yt-dlp; nothing is uploaded.",
+        80,
+    )
+    let _ = odl_draw_lines(gfx, helper_lines, cx, y + 122.0, cw, 10.0, WEIGHT_REGULAR, PAL_FAINT, 13.0)
+    let tile_y = y + 162.0
+    let tw = (cw - 8.0) * 0.5
+    odl_named_zone(mut hits, "youtube/mode", "radiogroup", "Download mode", cx, tile_y, cw, 48.0, z + 4)
+    odl_option_tile(
+        gfx,
+        mut hits,
+        "youtube/mode/video",
+        "Video (Max quality)",
+        "Best video + audio · MP4",
+        yu.mode == 0,
+        true,
+        cx,
+        tile_y,
+        tw,
+        48.0,
+        z + 5,
+        mx,
+        my,
+    )
+    odl_alias_zone(mut hits, "youtube/mode/0", "radio", "Video (Max quality)", cx, tile_y, tw, 48.0, z + 4, false)
+    odl_option_tile(
+        gfx,
+        mut hits,
+        "youtube/mode/audio",
+        "Audio (Max quality)",
+        "Best audio · M4A",
+        yu.mode == 1,
+        true,
+        cx + tw + 8.0,
+        tile_y,
+        tw,
+        48.0,
+        z + 6,
+        mx,
+        my,
+    )
+    odl_alias_zone(mut hits, "youtube/mode/1", "radio", "Audio (Max quality)", cx + tw + 8.0, tile_y, tw, 48.0, z + 5, false)
+    if !yu.error.is_empty() {
+        let _ = odl_alert_panel(gfx, yu.error.clone(), cx, y + 222.0, cw, z + 7)
+    }
+
+    w_h_divider(gfx, x, y + dh - 56.0, dw)
+    w_button(gfx, mut hits, "youtube/cancel", cx, y + dh - 45.0, 86.0, 34.0, -1, "Cancel", 2, true, z + 8, mx, my)
+    w_button(gfx, mut hits, "youtube/import", x + dw - 126.0, y + dh - 45.0, 106.0, 34.0, ICON_DOWNLOAD, "Import", 0, true, z + 9, mx, my)
+}
+
+priv fn odl_draw_youtube_floating(
+    gfx: GfxCanvas,
+    mut hits: HitList,
+    app: EditorApp,
+    w: f32,
+    mx: f32,
+    my: f32,
+) needs { GfxRaw } {
+    let yu = app.youtube_ui
+    if !yu.floating_open || yu.open {
+        return
+    }
+    let fw: f32 = 360.0
+    let is_error = yu.phase == 2
+    let fh: f32 = if is_error { 132.0 } else { 112.0 }
+    let fx = w - fw - 16.0
+    let fy = M_HEADER_H + 12.0
+    let z = ODL_CZ_YOUTUBE_FLOAT
+
+    gfx_shadow(gfx, fx, fy, fw, fh, 10.0, 24.0, PAL_SCRIM)
+    odl_fill_border(gfx, fx, fy, fw, fh, 10.0, PAL_OVERLAY, with_alpha(if is_error { PAL_DANGER } else { PAL_STEEL }, 0x55u8))
+    odl_named_zone(mut hits, "youtube/floating/card", "status", "YouTube import", fx, fy, fw, fh, z - 2)
+    gfx_draw_icon(gfx, ICON_YOUTUBE, fx + 14.0, fy + 13.0, 16.0, if is_error { PAL_DANGER } else { PAL_STEEL })
+    let stage = if is_error {
+        "YouTube import failed"
+    } else if !yu.stage.is_empty() {
+        yu.stage.clone()
+    } else {
+        "Downloading…"
+    }
+    gfx_draw_text(gfx, stage, fx + 38.0, fy + 10.0, fw - 52.0, FONT_GEIST, 11.5, WEIGHT_SEMIBOLD, PAL_INK, ALIGN_LEFT)
+    odl_named_zone(mut hits, "youtube/floating", "status", stage.clone(), fx, fy, fw, fh, z - 1)
+
+    let _ = odl_progress_bar(gfx, mut hits, "youtube/floating/progress", "YouTube download progress", yu.progress, fx + 14.0, fy + 34.0, fw - 28.0, z + 2)
+    if is_error {
+        let msg = if yu.error.is_empty() { "The download could not be finished." } else { yu.error.clone() }
+        let lines = odl_wrap(msg.clone(), 52)
+        let shown: Vec<str> = if lines.len() > 2 { [lines[0].clone(), lines[1].clone()] } else { lines.clone() }
+        let _ = odl_draw_lines(gfx, shown, fx + 14.0, fy + 60.0, fw - 28.0, 10.0, WEIGHT_REGULAR, PAL_MUTED, 13.0)
+        w_button(gfx, mut hits, "youtube/retry", fx + 14.0, fy + 98.0, 88.0, 26.0, -1, "Try again", 0, true, z + 3, mx, my)
+        odl_alias_zone(mut hits, "youtube/floating/retry", "button", "Try again", fx + 14.0, fy + 98.0, 88.0, 26.0, z + 2, false)
+        w_button(gfx, mut hits, "youtube/dismiss", fx + 110.0, fy + 98.0, 82.0, 26.0, -1, "Dismiss", 2, true, z + 4, mx, my)
+        odl_alias_zone(mut hits, "youtube/floating/dismiss", "button", "Dismiss", fx + 110.0, fy + 98.0, 82.0, 26.0, z + 3, false)
+    } else {
+        let detail = if !yu.detail.is_empty() { yu.detail.clone() } else { "Downloading…" }
+        gfx_draw_text(gfx, detail, fx + 14.0, fy + 60.0, fw - 28.0, FONT_GEIST, 10.0, WEIGHT_REGULAR, PAL_FAINT, ALIGN_LEFT)
+        w_button(gfx, mut hits, "youtube/cancel", fx + fw - 100.0, fy + 76.0, 86.0, 26.0, -1, "Cancel", 3, true, z + 2, mx, my)
+        odl_alias_zone(mut hits, "youtube/floating/cancel", "button", "Cancel", fx + fw - 100.0, fy + 76.0, 86.0, 26.0, z + 1, false)
+    }
 }
 
 // -- Perf Overlay (shell.rs exact 184px card) ---------------------------------------------------
@@ -988,6 +2652,9 @@ pub fn draw_overlays(
         || app.captions_ui.open
         || app.cheatsheet_open
         || app.palette_ui.open
+        || app.settings_open
+        || app.voiceover_ui.open
+        || app.youtube_ui.open
 
     // Backdrop + click-outside catcher (z = 95) behind modals and menus.
     if modal_open {
@@ -997,10 +2664,8 @@ pub fn draw_overlays(
         odl_card_zone(mut hits, "dlg/scrim", "scrim", "", 0.0, 0.0, w, h, 95, true)
     }
 
-    odl_draw_live_strip(gfx, mut hits, app, w, mx, my)
-
-    if app.project_menu_open {
-        odl_draw_project_menu(gfx, mut hits, app, mx, my)
+    if app.project_menu_open && !modal_open {
+        odl_draw_project_menu(gfx, mut hits, app, now_ms, mx, my)
     }
     if app.export_ui.open {
         odl_draw_export_dialog(gfx, mut hits, app, w, h, mx, my)
@@ -1017,7 +2682,19 @@ pub fn draw_overlays(
     if app.palette_ui.open {
         odl_draw_palette(gfx, mut hits, app, w, h, mx, my)
     }
-    if app.recorder_ui.countdown_end_ms > now_ms {
+    if app.settings_open {
+        odl_draw_settings_dialog(gfx, mut hits, app, w, h, mx, my)
+    }
+    if app.voiceover_ui.open {
+        odl_draw_voiceover_dialog(gfx, mut hits, app, w, h, now_ms, mx, my)
+    }
+    if app.youtube_ui.open {
+        odl_draw_youtube_dialog(gfx, mut hits, app, w, h, mx, my)
+    }
+    if app.youtube_ui.floating_open && !app.youtube_ui.open {
+        odl_draw_youtube_floating(gfx, mut hits, app, w, mx, my)
+    }
+    if app.recorder_ui.countdown_end_ms > 0.0 {
         odl_draw_countdown(gfx, mut hits, app, w, h, now_ms, mx, my)
     }
 
@@ -1027,19 +2704,35 @@ pub fn draw_overlays(
 
 // -- Click handling ----------------------------------------------------------------------------
 
-priv fn odl_close_all_dialogs(mut app: EditorApp) {
+priv fn odl_close_all_dialogs(mut app: EditorApp, now_ms: f64) needs { std.sys.Fs, std.sys.Clock, sf_io.CapRaw } {
+    if app.voiceover_ui.open {
+        app.cancel_voiceover(now_ms)
+    }
     app.project_menu_open = false
     app.export_ui.open = false
     app.recorder_ui.setup_open = false
     app.captions_ui.open = false
     app.cheatsheet_open = false
-    app.palette_ui.open = false
+    odl_close_palette(mut app)
+    app.settings_open = false
+    if app.youtube_ui.open {
+        app.youtube_ui.open = false
+        app.youtube_ui.phase = 0
+        app.youtube_ui.error = ""
+        app.youtube_ui.stage = ""
+        app.youtube_ui.detail = ""
+        app.youtube_ui.progress = 0.0
+    }
+    app.focused_input = ""
 }
 
 priv fn odl_close_palette(mut app: EditorApp) {
     app.palette_ui.open = false
     app.palette_ui.query = ""
     app.palette_ui.selected_idx = 0
+    if app.focused_input == "palette/query" {
+        app.focused_input = ""
+    }
 }
 
 priv fn odl_export_subtitles(mut app: EditorApp, is_vtt: bool, now_ms: f64) needs { std.sys.Fs } {
@@ -1072,75 +2765,110 @@ priv fn odl_export_subtitles(mut app: EditorApp, is_vtt: bool, now_ms: f64) need
     }
 }
 
-priv fn odl_run_palette_command(mut app: EditorApp, master_idx: u64, now_ms: f64) -> bool needs { std.sys.Fs, std.sys.Clock, sf_media.FfRaw, sf_io.AudioRaw, WinExRaw } {
+priv fn odl_run_palette_command(mut app: EditorApp, master_idx: u64, now_ms: f64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, sf_media.FfRaw, sf_io.AudioRaw, sf_io.CapRaw, WinExRaw } {
     match master_idx {
         0 => {
             app.toggle_play()
             true
         }
         1 => {
-            app.split_at_playhead()
+            let _ = app.open_export_guard()
             true
         }
         2 => {
-            app.delete_selected()
-            true
-        }
-        3 => {
-            app.undo()
-            true
-        }
-        4 => {
-            app.redo()
-            true
-        }
-        5 => {
             let chosen = win_file_dialog(DLG_OPEN_MEDIA, "Import media", "")
             if !chosen.is_empty() {
                 let _ = app.import_media_file(chosen, true, now_ms)
             }
             true
         }
-        6 => {
-            app.export_ui.open = true
-            app.export_ui.status_msg = ""
-            app.export_ui.last_ok = false
+        3 => {
+            app.youtube_ui.open = true
+            app.youtube_ui.url = ""
+            app.youtube_ui.mode = 0
+            app.youtube_ui.phase = 0
+            app.youtube_ui.stage = ""
+            app.youtube_ui.detail = ""
+            app.youtube_ui.progress = 0.0
+            app.youtube_ui.error = ""
+            app.youtube_ui.out_path = ""
+            app.youtube_ui.floating_open = false
+            app.focused_input = "youtube/url"
             true
         }
-        7 => {
-            app.recorder_ui.setup_open = true
-            true
-        }
-        8 => {
-            app.new_project(now_ms)
-            true
-        }
-        9 => {
-            app.open_demo(now_ms)
-            true
-        }
-        10 => {
-            app.add_zoom_at_playhead()
-            true
-        }
-        11 => {
-            app.add_blur_at_playhead()
-            true
-        }
-        12 => {
-            app.add_caption_at_playhead()
-            true
-        }
-        13 => {
+        4 => {
             app.collapse_media = !app.collapse_media
             true
         }
-        14 => {
+        5 => {
+            app.collapse_media = !app.collapse_media
+            if !app.collapse_media {
+                app.left_tab = .Effects
+                app.left_scroll_y = 0.0
+            }
+            true
+        }
+        6 => {
             app.collapse_timeline = !app.collapse_timeline
             true
         }
-        15 => {
+        7 => {
+            app.cheatsheet_open = true
+            app.focused_input = ""
+            true
+        }
+        8 => {
             app.perf_open = !app.perf_open
+            true
+        }
+        9 => {
+            app.undo()
+            true
+        }
+        10 => {
+            app.redo()
+            true
+        }
+        11 => {
+            let avail = odl_hex_available()
+            app.captions_ui.open = true
+            app.captions_ui.hex_checked = true
+            app.captions_ui.hex_available = avail
+            app.captions_ui.status_msg = ""
+            app.focused_input = ""
+            true
+        }
+        12 => {
+            if !app.voiceover_recorder.is_active() {
+                app.voiceover_ui.phase = 0
+                app.voiceover_ui.error = ""
+                app.voiceover_ui.elapsed_s = 0.0
+                app.voiceover_ui.size_bytes = 0
+                app.voiceover_ui.take_path = ""
+                app.voiceover_ui.take_name = "Voiceover"
+                app.voiceover_ui.bars = []
+                app.voiceover_ui.started_ms = 0
+            }
+            app.voiceover_ui.open = true
+            app.focused_input = ""
+            true
+        }
+        13 => {
+            app.recorder_ui.setup_open = true
+            app.focused_input = ""
+            true
+        }
+        14 => {
+            app.settings_open = true
+            app.focused_input = ""
+            true
+        }
+        15 => {
+            let name = app.store.project().name.clone()
+            app.save_now()
+            if app.save_label == "Saved locally" {
+                app.toast_info("Saved project", name, now_ms)
+            }
             true
         }
         _ => false,
@@ -1181,6 +2909,38 @@ priv fn odl_remove_toast_at(mut app: EditorApp, index: u64) {
     app.toasts = kept
 }
 
+priv fn odl_start_youtube_ui(mut app: EditorApp, now_ms: f64) -> bool {
+    if app.youtube_ui.phase == 1 {
+        app.toast_info("Download already in progress", "Cancel the download before starting another.", now_ms)
+        return false
+    }
+    match validate_youtube_url(app.youtube_ui.url) {
+        .Ok(url) => {
+            app.youtube_ui.url = url
+            app.youtube_ui.phase = 1
+            app.youtube_ui.error = ""
+            app.youtube_ui.progress = 0.0
+            app.youtube_ui.stage = "Fetching info…"
+            app.youtube_ui.detail = "Fetching info…"
+            app.youtube_ui.out_path = ""
+            app.youtube_ui.open = false
+            app.youtube_ui.floating_open = true
+            true
+        }
+        .Err(reason) => {
+            app.youtube_ui.phase = 0
+            app.youtube_ui.error = reason.clone()
+            app.youtube_ui.stage = ""
+            app.youtube_ui.detail = ""
+            app.youtube_ui.progress = 0.0
+            app.youtube_ui.open = true
+            app.youtube_ui.floating_open = false
+            app.toast_error("YouTube import failed", reason, now_ms)
+            false
+        }
+    }
+}
+
 pub fn handle_overlay_click(
     mut app: EditorApp,
     hit_id: str,
@@ -1191,51 +2951,128 @@ pub fn handle_overlay_click(
         app.start_live_recording(now_ms)
     }
 
+    // Text field focus acquisition.
+    if hit_id == "palette/input" {
+        app.focused_input = "palette/query"
+        return true
+    }
+    if hit_id == "youtube/url" {
+        app.focused_input = "youtube/url"
+        return true
+    }
+    if hit_id == "voiceover/name" {
+        app.focused_input = "voiceover/name"
+        return true
+    }
+    if hit_id == "project-menu/name" || hit_id == "pm/name" {
+        if app.focused_input != "project-menu/name" {
+            app.focused_input = "project-menu/name"
+            app.palette_ui.query = app.store.project().name.clone()
+        }
+        return true
+    }
+    if hit_id == "exp/output-path" || hit_id == "export/filename" {
+        app.focused_input = "exp/output-path"
+        return true
+    }
+
     match hit_id {
         "dlg/scrim" => {
-            odl_close_all_dialogs(mut app)
+            odl_close_all_dialogs(mut app, now_ms)
             return true
         }
         "dlg/close" | "cheatsheet/done" => {
-            app.export_ui.open = false
-            app.recorder_ui.setup_open = false
-            app.captions_ui.open = false
-            app.cheatsheet_open = false
-            odl_close_palette(mut app)
+            odl_close_all_dialogs(mut app, now_ms)
             return true
         }
-        "dlg/card" | "palette/card" | "palette/input" | "rec/countdown" => return true,
-        "pm/new" => {
+        "dlg/card" | "palette/card" | "rec/countdown" | "palette" | "palette/field" | "youtube/floating" => return true,
+
+        // -- Project menu --
+        "project-menu/new" | "pm/new" => {
             app.project_menu_open = false
+            app.focused_input = ""
+            app.palette_ui.query = ""
             app.new_project(now_ms)
             return true
         }
-        "pm/demo" => {
+        "project-menu/duplicate" | "pm/duplicate" => {
             app.project_menu_open = false
-            app.open_demo(now_ms)
+            app.focused_input = ""
+            app.palette_ui.query = ""
+            let _ = app.duplicate_current_project(now_ms)
             return true
         }
-        "pm/open" => {
+        "project-menu/reveal" | "project-menu/reveal-icon" | "pm/reveal" | "pm/reveal-icon" => {
             app.project_menu_open = false
-            let dir = win_file_dialog(DLG_SELECT_FOLDER, "Open .ezdit project folder", app.bundle_path)
-            if !dir.is_empty() {
-                app.load_bundle(dir, now_ms)
+            app.focused_input = ""
+            app.palette_ui.query = ""
+            let _ = app.reveal_current_project(now_ms)
+            return true
+        }
+        "project-menu/settings" | "pm/settings" => {
+            app.project_menu_open = false
+            app.palette_ui.query = ""
+            app.focused_input = ""
+            app.settings_open = true
+            return true
+        }
+        "project-menu/delete" | "pm/delete" => {
+            if app.focused_input == "project-menu/confirm-delete" {
+                let id = app.store.project().id.clone()
+                app.focused_input = ""
+                app.palette_ui.query = ""
+                app.project_menu_open = false
+                let _ = app.delete_project_by_id(id, now_ms)
+            } else {
+                app.focused_input = "project-menu/confirm-delete"
             }
             return true
         }
-        "pm/save" => {
+        "project-menu/keep" | "pm/keep" => {
+            app.focused_input = ""
+            app.palette_ui.query = ""
+            return true
+        }
+        "project-menu/close" | "pm/close" => {
             app.project_menu_open = false
-            app.save_now()
-            if app.save_label == "Saved locally" {
-                app.toast_info("Saved project", app.store.project().name, now_ms)
+            app.focused_input = ""
+            app.palette_ui.query = ""
+            return true
+        }
+        "project-menu/rename" | "pm/rename" => {
+            let cur = app.store.project().name.clone()
+            let focused = app.focused_input == "project-menu/name"
+            let draft = app.palette_ui.query.clone()
+            let trimmed = draft.trim()
+            if trimmed.is_empty() {
+                if !focused {
+                    app.focused_input = "project-menu/name"
+                    app.palette_ui.query = cur
+                } else {
+                    app.toast_error("Rename failed", "A project needs a name.", now_ms)
+                }
+                return true
+            }
+            if trimmed == cur {
+                return true
+            }
+            if app.rename_current_project(trimmed, now_ms) {
+                app.project_menu_open = false
+                app.focused_input = ""
+                app.palette_ui.query = ""
             }
             return true
         }
-        "exp/srt" => {
-            app.export_ui.captions_srt = !app.export_ui.captions_srt
+
+        // -- Export dialog --
+        "exp/srt" | "export/captions" => {
+            let gif = app.export_ui.format_idx == 2 || app.export_ui.preset_idx == 3
+            if !gif && app.store.project().captions.len() > 0 {
+                app.export_ui.captions_srt = !app.export_ui.captions_srt
+            }
             return true
         }
-        "exp/browse" => {
+        "exp/browse" | "export/choose" => {
             let def = if app.export_ui.output_path.is_empty() { "export.mp4" } else { app.export_ui.output_path.clone() }
             let chosen = win_file_dialog(DLG_SAVE_EXPORT, "Export video to…", def)
             if !chosen.is_empty() {
@@ -1244,7 +3081,7 @@ pub fn handle_overlay_click(
             }
             return true
         }
-        "exp/open-dir" => {
+        "exp/reveal" | "export/reveal" | "exp/open-dir" | "export/show" => {
             let target = if !app.export_ui.last_out_path.is_empty() {
                 app.export_ui.last_out_path.clone()
             } else {
@@ -1259,10 +3096,36 @@ pub fn handle_overlay_click(
             return true
         }
         "exp/run" => {
+            app.focused_input = ""
             app.run_export_now(now_ms)
             return true
         }
-        "rec/toggle/screen" => {
+        "export/again" => {
+            app.export_ui.status_msg = ""
+            app.export_ui.last_ok = false
+            app.export_ui.last_out_path = ""
+            app.focused_input = ""
+            return true
+        }
+        "export/close" | "export/done" => {
+            app.export_ui.open = false
+            app.export_ui.status_msg = ""
+            app.export_ui.last_ok = false
+            app.focused_input = ""
+            return true
+        }
+        "export/retry" => {
+            app.run_export_now(now_ms)
+            return true
+        }
+        "export/cancel" => {
+            app.export_ui.status_msg = ""
+            app.export_ui.last_ok = false
+            return true
+        }
+
+        // -- Recorder setup --
+        "rec/toggle/screen" | "recorder/surface/screen" => {
             app.recorder_ui.want_screen = !app.recorder_ui.want_screen
             return true
         }
@@ -1282,16 +3145,22 @@ pub fn handle_overlay_click(
             app.recorder_ui.auto_zoom = !app.recorder_ui.auto_zoom
             return true
         }
-        "rec/cd/0" => {
+        "rec/refresh" | "recorder/refresh" => return true,
+        "rec/cd/0" | "recorder/countdown/0" => {
             app.recorder_ui.countdown_secs = 0
             return true
         }
-        "rec/cd/3" => {
+        "rec/cd/3" | "recorder/countdown/1" => {
             app.recorder_ui.countdown_secs = 3
             return true
         }
-        "rec/start" => {
+        "rec/cd/5" | "recorder/countdown/2" => {
+            app.recorder_ui.countdown_secs = 5
+            return true
+        }
+        "rec/start" | "recorder/start" => {
             app.recorder_ui.setup_open = false
+            app.focused_input = ""
             app.start_live_recording(now_ms)
             return true
         }
@@ -1304,17 +3173,152 @@ pub fn handle_overlay_click(
             let _ = app.live_recorder.pause(app.recorder_ui.paused)
             return true
         }
-        "rec/cancel" => {
+        "rec/cancel" | "recorder/countdown/cancel" => {
             app.recorder_ui.countdown_end_ms = 0.0
             let _ = app.live_recorder.cancel()
             app.cancel_live_recording(now_ms)
             return true
         }
-        "cap/check-hex" => {
+
+        // -- Settings dialog --
+        "settings/autosave" | "toggle/Autosave" => {
+            app.settings_ui.autosave = !app.settings_ui.autosave
+            app.save_settings_json()
+            return true
+        }
+        "settings/safe-margins" | "toggle/Safe margins" => {
+            app.settings_ui.safe_margins = !app.settings_ui.safe_margins
+            app.save_settings_json()
+            return true
+        }
+        "settings/done" => {
+            app.settings_open = false
+            app.focused_input = ""
+            return true
+        }
+
+        // -- Voiceover dialog --
+        "voiceover/start" => {
+            app.focused_input = ""
+            app.start_voiceover_rec(now_ms)
+            return true
+        }
+        "voiceover/stop" => {
+            app.stop_voiceover_rec(now_ms)
+            return true
+        }
+        "voiceover/retake" => {
+            if app.voiceover_recorder.is_active() {
+                let _ = app.voiceover_recorder.cancel()
+            }
+            let path = app.voiceover_ui.take_path.clone()
+            if !path.is_empty() && (std.sys.Fs.exists(path) ?? false) {
+                let _ = try {
+                    std.sys.Fs.remove(path)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+            }
+            app.voiceover_ui.phase = 0
+            app.voiceover_ui.elapsed_s = 0.0
+            app.voiceover_ui.size_bytes = 0
+            app.voiceover_ui.error = ""
+            app.voiceover_ui.bars = []
+            app.voiceover_ui.take_path = ""
+            app.voiceover_ui.take_name = "Voiceover"
+            app.voiceover_ui.started_ms = 0
+            app.voiceover_ui.open = true
+            app.focused_input = ""
+            return true
+        }
+        "voiceover/use" => {
+            let _ = app.commit_voiceover_take(now_ms)
+            app.focused_input = ""
+            return true
+        }
+        "voiceover/cancel" => {
+            app.cancel_voiceover(now_ms)
+            app.focused_input = ""
+            return true
+        }
+
+        // -- YouTube dialog + floating card --
+        "youtube/mode/video" | "youtube/mode/0" => {
+            app.youtube_ui.mode = 0
+            app.youtube_ui.error = ""
+            app.focused_input = ""
+            return true
+        }
+        "youtube/mode/audio" | "youtube/mode/1" => {
+            app.youtube_ui.mode = 1
+            app.youtube_ui.error = ""
+            app.focused_input = ""
+            return true
+        }
+        "youtube/import" => {
+            app.focused_input = ""
+            let _ = odl_start_youtube_ui(mut app, now_ms)
+            return true
+        }
+        "youtube/cancel" | "youtube/floating/cancel" => {
+            if app.youtube_ui.floating_open && !app.youtube_ui.open {
+                app.youtube_ui.floating_open = false
+                app.youtube_ui.phase = 0
+                app.youtube_ui.stage = ""
+                app.youtube_ui.detail = ""
+                app.youtube_ui.progress = 0.0
+                app.youtube_ui.error = ""
+            } else {
+                app.youtube_ui.open = false
+                app.youtube_ui.floating_open = false
+                app.youtube_ui.phase = 0
+                app.youtube_ui.stage = ""
+                app.youtube_ui.detail = ""
+                app.youtube_ui.progress = 0.0
+                app.youtube_ui.error = ""
+                app.focused_input = ""
+            }
+            return true
+        }
+        "youtube/close" => {
+            app.youtube_ui.open = false
+            app.youtube_ui.floating_open = false
+            app.youtube_ui.phase = 0
+            app.youtube_ui.stage = ""
+            app.youtube_ui.detail = ""
+            app.youtube_ui.progress = 0.0
+            app.youtube_ui.error = ""
+            app.focused_input = ""
+            return true
+        }
+        "youtube/retry" | "youtube/floating/retry" => {
+            app.focused_input = ""
+            let _ = odl_start_youtube_ui(mut app, now_ms)
+            return true
+        }
+        "youtube/dismiss" | "youtube/floating/dismiss" => {
+            app.youtube_ui.floating_open = false
+            app.youtube_ui.phase = 0
+            app.youtube_ui.stage = ""
+            app.youtube_ui.detail = ""
+            app.youtube_ui.progress = 0.0
+            app.youtube_ui.error = ""
+            app.focused_input = ""
+            return true
+        }
+
+        // -- Captions & Hex dialog --
+        "cap/check-hex" | "captions/hex-refresh" => {
             let avail = odl_hex_available()
             app.captions_ui.hex_checked = true
             app.captions_ui.hex_available = avail
             app.captions_ui.status_msg = if avail { "Hex detected on this device." } else { "Hex not running — install anoma.ly/hex and start it locally." }
+            return true
+        }
+        "captions/hex-download" => {
+            let _ = win_open_path("https://anoma.ly/hex")
+            app.captions_ui.status_msg = "Opened the Hex download page."
             return true
         }
         "cap/add" => {
@@ -1333,10 +3337,47 @@ pub fn handle_overlay_click(
         _ => (),
     }
 
+    if odl_hit_index(hit_id, "project-menu/reveal/") is .Some(idx) {
+        if idx < app.recent_projects.len() {
+            let path = app.recent_projects[idx].path.clone()
+            app.project_menu_open = false
+            app.focused_input = ""
+            app.palette_ui.query = ""
+            let folder = std.path.parent_in(std.path.host_flavor(), path.clone()) ?? path
+            let _ = win_open_path(folder)
+            return true
+        }
+        return false
+    }
+    if odl_hit_index(hit_id, "pm/reveal-row/") is .Some(idx) {
+        if idx < app.recent_projects.len() {
+            let path = app.recent_projects[idx].path.clone()
+            app.project_menu_open = false
+            app.focused_input = ""
+            app.palette_ui.query = ""
+            let folder = std.path.parent_in(std.path.host_flavor(), path.clone()) ?? path
+            let _ = win_open_path(folder)
+            return true
+        }
+        return false
+    }
+    if odl_hit_index(hit_id, "project-menu/open/") is .Some(idx) {
+        if idx < app.recent_projects.len() {
+            let path = app.recent_projects[idx].path.clone()
+            app.project_menu_open = false
+            app.focused_input = ""
+            app.palette_ui.query = ""
+            app.load_bundle(path, now_ms)
+            return true
+        }
+        return false
+    }
     if odl_hit_index(hit_id, "pm/recent/") is .Some(idx) {
         if idx < app.recent_projects.len() {
             let path = app.recent_projects[idx].path.clone()
             app.project_menu_open = false
+            app.focused_input = ""
+            app.palette_ui.query = ""
             app.load_bundle(path, now_ms)
             return true
         }
@@ -1400,6 +3441,17 @@ pub fn handle_overlay_click(
         }
         return false
     }
+    if hit_id.starts_with("palette/row/") {
+        let cid = hit_id["palette/row/".len()..hit_id.len()].clone()
+        let all = odl_all_commands()
+        for i in 0..all.len() {
+            if all[i].id == cid {
+                odl_close_palette(mut app)
+                return odl_run_palette_command(mut app, i, now_ms)
+            }
+        }
+        return false
+    }
 
     if odl_hit_index(hit_id, "toast/dismiss/") is .Some(idx) {
         odl_remove_toast_at(mut app, idx)
@@ -1427,6 +3479,7 @@ pub fn handle_palette_key(
     if !app.palette_ui.open {
         return false
     }
+    app.focused_input = "palette/query"
 
     let filtered = palette_filtered_indices(app.palette_ui.query)
     let flen = filtered.len()
@@ -1477,12 +3530,191 @@ pub fn handle_palette_key(
     true
 }
 
+// -- Shared dialog keyboard routing -------------------------------------------------------------
+
+priv fn odl_any_modal(app: EditorApp) -> bool {
+    app.export_ui.open
+        || app.recorder_ui.setup_open
+        || app.captions_ui.open
+        || app.cheatsheet_open
+        || app.palette_ui.open
+        || app.settings_open
+        || app.voiceover_ui.open
+        || app.youtube_ui.open
+        || app.project_menu_open
+}
+
+priv fn odl_active_text_field(app: EditorApp) -> str {
+    if app.palette_ui.open {
+        return "palette/query"
+    }
+    if app.youtube_ui.open && app.youtube_ui.phase == 0 {
+        if app.focused_input == "youtube/url" || app.focused_input.is_empty() {
+            return "youtube/url"
+        }
+    }
+    if app.voiceover_ui.open && app.voiceover_ui.phase == 2 {
+        if app.focused_input == "voiceover/name" || app.focused_input.is_empty() {
+            return "voiceover/name"
+        }
+    }
+    if app.project_menu_open && app.focused_input == "project-menu/name" {
+        return "project-menu/name"
+    }
+    if app.export_ui.open && app.focused_input == "exp/output-path" {
+        return "exp/output-path"
+    }
+    ""
+}
+
+priv fn odl_commit_project_rename(mut app: EditorApp, now_ms: f64) needs { std.sys.Fs, std.sys.Clock } {
+    let cur = app.store.project().name.clone()
+    let draft = app.palette_ui.query.clone()
+    let trimmed = draft.trim()
+    if trimmed.is_empty() {
+        app.toast_error("Rename failed", "A project needs a name.", now_ms)
+        return
+    }
+    if trimmed == cur {
+        return
+    }
+    if app.rename_current_project(trimmed, now_ms) {
+        app.project_menu_open = false
+        app.focused_input = ""
+        app.palette_ui.query = ""
+    }
+}
+
+/// Routes text input, Backspace, Enter and Escape to whichever dialog text field is active.
+pub fn handle_dialog_keydown(
+    mut app: EditorApp,
+    keysym: i32,
+    ch: i32,
+    now_ms: f64,
+) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, sf_media.FfRaw, sf_render.GpuRaw, sf_io.AudioRaw, sf_io.CapRaw, WinExRaw } {
+    if app.recorder_ui.countdown_end_ms > 0.0 && app.recorder_ui.countdown_end_ms <= now_ms {
+        app.start_live_recording(now_ms)
+    }
+    if app.palette_ui.open {
+        app.focused_input = "palette/query"
+        return handle_palette_key(mut app, keysym, ch, now_ms)
+    }
+    let field = odl_active_text_field(app)
+    if !field.is_empty() {
+        if keysym == ODL_KEY_ESCAPE || keysym == 27 {
+            if field == "youtube/url" {
+                app.youtube_ui.open = false
+                app.youtube_ui.phase = 0
+                app.youtube_ui.error = ""
+                app.youtube_ui.stage = ""
+                app.youtube_ui.detail = ""
+                app.youtube_ui.progress = 0.0
+                app.focused_input = ""
+                return true
+            }
+            if field == "voiceover/name" {
+                app.cancel_voiceover(now_ms)
+                app.focused_input = ""
+                return true
+            }
+            if field == "project-menu/name" {
+                app.project_menu_open = false
+                app.palette_ui.query = ""
+                app.focused_input = ""
+                return true
+            }
+            if field == "exp/output-path" {
+                app.focused_input = ""
+                return true
+            }
+            return true
+        }
+        if keysym == ODL_KEY_RETURN || keysym == ODL_KEY_KP_ENTER || keysym == 13 {
+            if field == "youtube/url" {
+                let _ = app.start_youtube_download(now_ms)
+                return true
+            }
+            if field == "project-menu/name" {
+                odl_commit_project_rename(mut app, now_ms)
+                return true
+            }
+            if field == "exp/output-path" {
+                app.focused_input = ""
+                return true
+            }
+            return true
+        }
+        if keysym == ODL_KEY_BACKSPACE || keysym == 8 {
+            if field == "youtube/url" {
+                app.youtube_ui.url = odl_drop_last_char(app.youtube_ui.url.clone())
+                app.youtube_ui.error = ""
+            } else if field == "voiceover/name" {
+                app.voiceover_ui.take_name = odl_drop_last_char(app.voiceover_ui.take_name.clone())
+            } else if field == "project-menu/name" {
+                app.palette_ui.query = odl_drop_last_char(app.palette_ui.query.clone())
+            } else if field == "exp/output-path" {
+                app.export_ui.output_path = odl_drop_last_char(app.export_ui.output_path.clone())
+            } else if field == "palette/query" {
+                app.palette_ui.query = odl_drop_last_char(app.palette_ui.query.clone())
+            }
+            return true
+        }
+        if ch >= 32 && ch < 0x110000 {
+            if field == "youtube/url" {
+                app.youtube_ui.url = odl_push_char(app.youtube_ui.url.clone(), ch.to_u32())
+                app.youtube_ui.error = ""
+            } else if field == "voiceover/name" {
+                app.voiceover_ui.take_name = odl_push_char(app.voiceover_ui.take_name.clone(), ch.to_u32())
+            } else if field == "project-menu/name" {
+                app.palette_ui.query = odl_push_char(app.palette_ui.query.clone(), ch.to_u32())
+            } else if field == "exp/output-path" {
+                app.export_ui.output_path = odl_push_char(app.export_ui.output_path.clone(), ch.to_u32())
+            } else if field == "palette/query" {
+                app.palette_ui.query = odl_push_char(app.palette_ui.query.clone(), ch.to_u32())
+            }
+            return true
+        }
+        return true
+    }
+    if keysym == ODL_KEY_ESCAPE || keysym == 27 {
+        if odl_any_modal(app) {
+            odl_close_all_dialogs(mut app, now_ms)
+            return true
+        }
+        return false
+    }
+    // Shortcuts pause while any dialog/popover is open.
+    if odl_any_modal(app) {
+        return true
+    }
+    false
+}
+
+/// Alias used by callers that spell the overlay key handler differently.
+pub fn handle_overlay_keydown(
+    mut app: EditorApp,
+    keysym: i32,
+    ch: i32,
+    now_ms: f64,
+) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, sf_media.FfRaw, sf_render.GpuRaw, sf_io.AudioRaw, sf_io.CapRaw, WinExRaw } {
+    handle_dialog_keydown(mut app, keysym, ch, now_ms)
+}
+
 // -- Tests -------------------------------------------------------------------------------------
+
+priv fn odl_test_has(hits: HitList, id: str) -> bool {
+    for z in hits.zones {
+        if z.id == id {
+            return true
+        }
+    }
+    false
+}
 
 test "palette filtering and hit index parsing" {
     assert palette_filtered_indices("").len() == 16
     assert palette_filtered_indices("export").len() >= 1
-    assert palette_filtered_indices("perf hud").len() == 1
+    assert palette_filtered_indices("performance").len() == 1
     assert palette_filtered_indices("zzzz-not-a-command").len() == 0
 
     match odl_hit_index("pm/recent/3", "pm/recent/") {
@@ -1529,6 +3761,12 @@ test "overlay hit zones, clicks and palette keyboard flow" {
         assert a.export_ui.output_path.ends_with(".webm")
         assert handle_overlay_click(mut a, "exp/preset/3", now_ms)
         assert a.export_ui.preset_idx == 3 && a.export_ui.format_idx == 2
+        // GIF exports have no caption sidecar, so the toggle is inert.
+        assert handle_overlay_click(mut a, "exp/srt", now_ms)
+        assert !a.export_ui.captions_srt
+        assert handle_overlay_click(mut a, "exp/fmt/0", now_ms)
+        assert handle_overlay_click(mut a, "exp/preset/0", now_ms)
+        a.add_caption_at_playhead()
         assert handle_overlay_click(mut a, "exp/srt", now_ms)
         assert a.export_ui.captions_srt
         assert !handle_overlay_click(mut a, "not-an-overlay-id", now_ms)
@@ -1587,5 +3825,191 @@ test "overlay hit zones, clicks and palette keyboard flow" {
         assert handle_overlay_click(mut a, "cheatsheet/done", now_ms)
         assert !a.cheatsheet_open && !a.recorder_ui.setup_open
         a.destroy()
+    }
+}
+
+test "wave 2c dialogs persistence keyboard routing and project menu" {
+    provide { std.sys.Host, GfxRaw, WinExRaw, sf_media.FfRaw, sf_render.GpuRaw, sf_io.AudioRaw, sf_io.CapRaw } {
+        let tmp = std.r#test.TempDir.with_prefix("sf-odl-2c-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let app_data = tmp.path()
+        let a = EditorApp.from_project(sf_core.create_demo_project(), app_data)
+        defer a.destroy()
+        let c = gfx_create(1280, 800)
+        defer gfx_destroy(mut c)
+        let now_ms = 1_000.0
+
+        // Settings dialog: both toggles persist to settings.json; Done closes.
+        a.settings_open = true
+        let hs = HitList.new()
+        draw_overlays(c, mut hs, mut a, 1280.0, 800.0, now_ms)
+        assert odl_test_has(hs, "settings/autosave")
+        assert odl_test_has(hs, "settings/safe-margins")
+        assert odl_test_has(hs, "settings/done")
+        assert odl_test_has(hs, "dialog/Settings")
+        assert a.settings_ui.autosave && !a.settings_ui.safe_margins
+        assert handle_overlay_click(mut a, "settings/autosave", now_ms)
+        assert !a.settings_ui.autosave
+        assert !load_settings_json(app_data).autosave
+        assert handle_overlay_click(mut a, "settings/safe-margins", now_ms)
+        assert a.settings_ui.safe_margins
+        assert load_settings_json(app_data).safe_margins
+        assert handle_overlay_click(mut a, "settings/done", now_ms)
+        assert !a.settings_open
+        a.settings_open = true
+        assert handle_overlay_click(mut a, "toggle/Autosave", now_ms)
+        assert a.settings_ui.autosave
+        assert handle_overlay_click(mut a, "dlg/close", now_ms)
+        assert !a.settings_open
+
+        // Voiceover ready / review, name editing, and Escape cancel.
+        a.voiceover_ui.open = true
+        a.voiceover_ui.phase = 0
+        a.voiceover_ui.error = ""
+        a.voiceover_ui.bars = []
+        let hv = HitList.new()
+        draw_overlays(c, mut hv, mut a, 1280.0, 800.0, now_ms)
+        assert odl_test_has(hv, "voiceover/meter")
+        assert odl_test_has(hv, "voiceover/start")
+        assert odl_test_has(hv, "voiceover/cancel")
+        assert handle_overlay_click(mut a, "voiceover/cancel", now_ms)
+        assert !a.voiceover_ui.open
+
+        a.voiceover_ui.open = true
+        a.voiceover_ui.phase = 2
+        a.voiceover_ui.take_name = "Narration"
+        a.voiceover_ui.elapsed_s = 2.5
+        a.voiceover_ui.size_bytes = 12_345
+        a.voiceover_ui.take_path = "/tmp/does-not-exist-odl-vo.wav"
+        let hv2 = HitList.new()
+        draw_overlays(c, mut hv2, mut a, 1280.0, 800.0, now_ms)
+        assert odl_test_has(hv2, "voiceover/name")
+        assert odl_test_has(hv2, "voiceover/retake")
+        assert odl_test_has(hv2, "voiceover/use")
+        assert handle_overlay_click(mut a, "voiceover/name", now_ms)
+        assert a.focused_input == "voiceover/name"
+        assert handle_dialog_keydown(mut a, 0, 'X', now_ms)
+        assert a.voiceover_ui.take_name == "NarrationX"
+        assert handle_dialog_keydown(mut a, ODL_KEY_BACKSPACE, 0, now_ms)
+        assert a.voiceover_ui.take_name == "Narration"
+        assert handle_overlay_click(mut a, "voiceover/retake", now_ms)
+        assert a.voiceover_ui.open && a.voiceover_ui.phase == 0
+        assert a.voiceover_ui.take_name == "Voiceover"
+        assert handle_overlay_click(mut a, "voiceover/cancel", now_ms)
+        assert !a.voiceover_ui.open
+
+        // YouTube modal setup -> validation alert -> floating progress card -> dismiss.
+        a.youtube_ui.open = true
+        a.youtube_ui.phase = 0
+        a.youtube_ui.url = ""
+        a.youtube_ui.mode = 0
+        a.youtube_ui.error = ""
+        a.youtube_ui.floating_open = false
+        let hy = HitList.new()
+        draw_overlays(c, mut hy, mut a, 1280.0, 800.0, now_ms)
+        assert odl_test_has(hy, "youtube/url")
+        assert odl_test_has(hy, "youtube/mode/video")
+        assert odl_test_has(hy, "youtube/mode/audio")
+        assert odl_test_has(hy, "youtube/import")
+        assert handle_overlay_click(mut a, "youtube/mode/audio", now_ms)
+        assert a.youtube_ui.mode == 1
+        assert handle_overlay_click(mut a, "youtube/url", now_ms)
+        assert a.focused_input == "youtube/url"
+        a.youtube_ui.url = "not a link"
+        assert handle_overlay_click(mut a, "youtube/import", now_ms)
+        assert a.youtube_ui.open && a.youtube_ui.phase == 0 && !a.youtube_ui.error.is_empty()
+        a.youtube_ui.url = "https://youtu.be/dQw4w9WgXcQ"
+        assert handle_overlay_click(mut a, "youtube/import", now_ms)
+        assert !a.youtube_ui.open && a.youtube_ui.phase == 1 && a.youtube_ui.floating_open
+        let hyf = HitList.new()
+        draw_overlays(c, mut hyf, mut a, 1280.0, 800.0, now_ms)
+        assert odl_test_has(hyf, "youtube/floating")
+        assert odl_test_has(hyf, "youtube/cancel")
+        assert odl_test_has(hyf, "youtube/floating/progress")
+        assert handle_overlay_click(mut a, "youtube/cancel", now_ms)
+        assert !a.youtube_ui.floating_open && a.youtube_ui.phase == 0
+
+        a.youtube_ui.open = false
+        a.youtube_ui.floating_open = true
+        a.youtube_ui.phase = 2
+        a.youtube_ui.error = "yt-dlp is not installed."
+        a.youtube_ui.stage = "Error"
+        let hye = HitList.new()
+        draw_overlays(c, mut hye, mut a, 1280.0, 800.0, now_ms)
+        assert odl_test_has(hye, "youtube/retry")
+        assert odl_test_has(hye, "youtube/dismiss")
+        assert handle_overlay_click(mut a, "youtube/dismiss", now_ms)
+        assert !a.youtube_ui.floating_open
+
+        a.youtube_ui.open = true
+        a.youtube_ui.floating_open = false
+        a.youtube_ui.phase = 3
+        a.youtube_ui.out_path = "/tmp/yt-video.mp4"
+        let hyd = HitList.new()
+        draw_overlays(c, mut hyd, mut a, 1280.0, 800.0, now_ms)
+        assert odl_test_has(hyd, "youtube/close")
+        assert handle_overlay_click(mut a, "youtube/close", now_ms)
+        assert !a.youtube_ui.open
+
+        // Project menu: items, inline rename, settings, delete confirm.
+        a.project_menu_open = true
+        let hpm = HitList.new()
+        draw_overlays(c, mut hpm, mut a, 1280.0, 800.0, now_ms)
+        for pid in [
+            "project-menu/name", "project-menu/rename", "project-menu/new", "project-menu/duplicate",
+            "project-menu/reveal", "project-menu/settings", "project-menu/delete", "project-menu/close",
+        ] {
+            assert odl_test_has(hpm, pid)
+        }
+        assert !odl_test_has(hpm, "pm/demo")
+        assert handle_overlay_click(mut a, "project-menu/name", now_ms)
+        assert a.focused_input == "project-menu/name"
+        assert a.palette_ui.query == a.store.project().name
+        a.palette_ui.query = "Weekly demo"
+        assert handle_dialog_keydown(mut a, ODL_KEY_RETURN, 0, now_ms)
+        assert a.store.project().name == "Weekly demo"
+        assert !a.project_menu_open
+
+        a.project_menu_open = true
+        assert handle_overlay_click(mut a, "project-menu/settings", now_ms)
+        assert !a.project_menu_open && a.settings_open
+        a.settings_open = false
+
+        a.project_menu_open = true
+        assert handle_overlay_click(mut a, "project-menu/delete", now_ms)
+        assert a.focused_input == "project-menu/confirm-delete"
+        assert handle_overlay_click(mut a, "project-menu/keep", now_ms)
+        assert a.focused_input.is_empty() && a.project_menu_open
+        assert handle_overlay_click(mut a, "project-menu/close", now_ms)
+        assert !a.project_menu_open
+
+        // Cheatsheet groups and palette commands row content.
+        a.cheatsheet_open = true
+        let hcs = HitList.new()
+        draw_overlays(c, mut hcs, mut a, 1280.0, 800.0, now_ms)
+        for g in 0..6u64 {
+            assert odl_test_has(hcs, "cheatsheet/group/$g")
+        }
+        assert odl_test_has(hcs, "cheatsheet/0/0")
+        assert odl_test_has(hcs, "cheatsheet/5/4")
+        assert odl_test_has(hcs, "cheatsheet/done")
+        assert handle_overlay_click(mut a, "cheatsheet/done", now_ms)
+        assert !a.cheatsheet_open
+
+        a.palette_ui.open = true
+        a.palette_ui.query = ""
+        let hpal = HitList.new()
+        draw_overlays(c, mut hpal, mut a, 1280.0, 800.0, now_ms)
+        assert odl_test_has(hpal, "palette/card")
+        assert odl_test_has(hpal, "palette/input")
+        assert odl_test_has(hpal, "pal/cmd/0")
+        assert odl_test_has(hpal, "palette/row/settings")
+        assert odl_test_has(hpal, "palette/row/youtube-import")
+        assert handle_overlay_click(mut a, "palette/input", now_ms)
+        assert a.focused_input == "palette/query"
+        assert handle_dialog_keydown(mut a, 0, 's', now_ms)
+        assert a.palette_ui.query == "s"
+        assert handle_dialog_keydown(mut a, ODL_KEY_ESCAPE, 0, now_ms)
+        assert !a.palette_ui.open
     }
 }
