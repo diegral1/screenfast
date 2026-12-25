@@ -1,0 +1,154 @@
+namespace sf_core
+
+test "user_error display is one actionable sentence" {
+    let err = UserError.permission("enable Screen Recording in System Settings.")
+    let text = err.message()
+    assert text.contains("Screen Recording")
+    assert text.starts_with("Permission needed:")
+
+    let proj = UserError.project("missing manifest.")
+    assert proj.message() == "Could not open this project: missing manifest."
+
+    let io = UserError.io("/tmp/a.ezdit", "permission denied.")
+    assert io.message() == "Could not access /tmp/a.ezdit: permission denied."
+
+    let media = UserError.media("unsupported codec.")
+    assert media.message() == "Could not use this media: unsupported codec."
+
+    let exp = UserError.export_err("disk full.")
+    assert exp.message() == "Export failed: disk full."
+
+    let cap = UserError.capture("camera unplugged.")
+    assert cap.message() == "Recording failed: camera unplugged."
+
+    let ni = UserError.not_implemented("HDR export")
+    assert ni.message() == "HDR export is not available in this build yet."
+}
+
+test "geometry point size rect viewport constructors and defaults" {
+    let p = Point.new(12.5, -4.0)
+    assert p.x == 12.5
+    assert p.y == -4.0
+    assert Point.default() == Point { x: 0.0, y: 0.0 }
+
+    let sz = Size.new(1920.0, 1080.0)
+    assert sz.width == 1920.0
+    assert sz.height == 1080.0
+    assert Size.default() == Size { width: 0.0, height: 0.0 }
+
+    let r = Rect.new(10.0, 20.0, 300.0, 200.0)
+    assert r.x == 10.0
+    assert r.y == 20.0
+    assert r.width == 300.0
+    assert r.height == 200.0
+    assert Rect.default() == Rect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }
+
+    let vp = Viewport.default()
+    assert vp.offset_x == 0.0
+    assert vp.offset_y == 0.0
+    assert vp.scale == 1.0
+    let vp2 = Viewport.new(40.0, 12.0, 0.5)
+    assert vp2.offset_x == 40.0
+    assert vp2.offset_y == 12.0
+    assert vp2.scale == 0.5
+}
+
+test "key modifiers and key label os helpers" {
+    let m = KeyModifiers.default()
+    assert m.is_empty()
+    let m2 = KeyModifiers { ctrl: true, shift: false, alt: false, meta: false }
+    assert !m2.is_empty()
+
+    assert KeyLabelOs.MacOs.meta() == "⌘"
+    assert KeyLabelOs.MacOs.ctrl() == "⌃"
+    assert KeyLabelOs.MacOs.shift() == "⇧"
+    assert KeyLabelOs.MacOs.alt() == "⌥"
+    assert KeyLabelOs.Linux.meta() == "Super"
+    assert KeyLabelOs.Linux.ctrl() == "Ctrl"
+    assert KeyLabelOs.Windows.meta() == "Win"
+    assert KeyLabelOs.Windows.alt() == "Alt"
+}
+
+test "telemetry event uses camelCase kind tag and tracks round trip" {
+    let raw = r#"{"kind":"down","t":1.5,"x":0.25,"y":0.5,"button":"left"}"#
+    let event = decode_telemetry_event(raw)?
+    assert event.time() == 1.5
+    let encoded = encode_telemetry_event(event)
+    let val = std.json.Value.parse(encoded)?
+    assert val.get("kind")? == std.json.Value.Str { value: "down" }
+    assert val.get("button")? == std.json.Value.Str { value: "left" }
+    let reparsed = decode_telemetry_event(encoded)?
+    assert reparsed == event
+
+    // Verify all event variants round-trip cleanly
+    let wheel = TelemetryEvent.Wheel { t: 2.0, x: 0.1, y: 0.2, dx: 0.0, dy: -3.5 }
+    assert decode_telemetry_event(encode_telemetry_event(wheel))? == wheel
+
+    let key = TelemetryEvent.Key {
+        t: 3.25,
+        key: "Enter",
+        code: "Enter",
+        modifiers: KeyModifiers { ctrl: true, shift: false, alt: false, meta: false },
+        down: true,
+    }
+    assert decode_telemetry_event(encode_telemetry_event(key))? == key
+
+    let cur = TelemetryEvent.Cursor { t: 4.0, shape: CursorShape.Pointer }
+    assert decode_telemetry_event(encode_telemetry_event(cur))? == cur
+
+    let track = TelemetryTrack.new(TelemetrySource.Tab, 1920, 1080)
+    assert track.is_empty()
+    track.events.push(TelemetryEvent.Move { t: 0.0, x: 0.5, y: 0.5 })
+    track.hud_rects = .Some([TelemetryRect { t: 0.0, x: 0.1, y: 0.1, w: 0.2, h: 0.2 }])
+    assert !track.is_empty()
+    let track_json = encode_telemetry_track(track)
+    let track_parsed = decode_telemetry_track(track_json)?
+    assert track_parsed == track
+}
+
+test "transport play pause seek advance and subscribe behaviour" {
+    let t = Transport.new(4.0)
+    let sub1 = t.subscribe()
+    t.set_time(1.25)
+    assert t.time() == 1.25
+    t.set_time(99.0)
+    assert t.time() == 4.0
+    assert t.sub_ticks(sub1.id) == 0
+
+    t.seek(10.0)
+    t.seek(-1.0)
+    assert t.time() == 0.0
+    assert t.sub_ticks(sub1.id) == 2
+
+    let t2 = Transport.new(2.0)
+    let sub2 = t2.subscribe()
+    t2.play()
+    assert t2.is_playing()
+    assert t2.advance(1.0)
+    assert !t2.advance(5.0)
+    assert !t2.is_playing()
+    assert t2.time() == 2.0
+    assert t2.sub_ticks(sub2.id) == 3
+
+    t2.unsubscribe(sub2.id)
+    t2.play()
+    assert t2.time() == 0.0
+    assert t2.is_playing()
+    assert t2.sub_ticks(sub2.id) == 0
+
+    t2.pause()
+    assert !t2.is_playing()
+    t2.toggle()
+    assert t2.is_playing()
+    t2.toggle()
+    assert !t2.is_playing()
+
+    t2.set_duration(-3.0)
+    assert t2.duration() == MIN_TRANSPORT_DURATION
+    assert Transport.new(0.0).duration() == MIN_TRANSPORT_DURATION
+}
+
+test "timeline and source time constants and mappings" {
+    assert MIN_DURATION == 0.01
+    assert PROJECT_VERSION == 2
+}

@@ -1,0 +1,691 @@
+namespace sf_media
+
+/// C ABI metadata block matching `SfMediaMeta` in `c/sf_ffmpeg.h`.
+@repr(C)
+@derive(Copy)
+struct CMediaMeta {
+    width: u32 = 0
+    height: u32 = 0
+    fps: f64 = 0.0
+    duration: f64 = 0.0
+    has_video: u32 = 0
+    has_audio: u32 = 0
+    sample_rate: u32 = 0
+    channels: u32 = 0
+    color_matrix: u32 = 0
+    color_range: u32 = 0
+}
+
+/// C ABI frame-info block matching `SfFrameInfo` in `c/sf_ffmpeg.h`.
+@repr(C)
+@derive(Copy)
+struct CFrameInfo {
+    width: u32 = 0
+    height: u32 = 0
+    pts: f64 = 0.0
+    duration: f64 = 0.0
+}
+
+/// Raw FFmpeg C shim entry points (`c/sf_ffmpeg.c`).
+pub extern service FfRaw {
+    fn version() -> u32 = "sf_ff_version"
+    fn probe(path: std.ffi.CStr, mut out_meta: CMediaMeta) -> i32 = "sf_ff_probe"
+    fn open_decoder(path: std.ffi.CStr) -> u64 = "sf_ff_open_decoder"
+    fn close_decoder(handle: u64) = "sf_ff_close_decoder"
+    fn decode_frame_rgba(handle: u64, time_s: f64, @ptr mut out_rgba: [u8], max_bytes: u64, mut out_info: CFrameInfo) -> i32 = "sf_ff_decode_frame_rgba"
+    fn decode_audio_f32(path: std.ffi.CStr, start_s: f64, duration_s: f64, target_sr: u32, @ptr mut out_pcm: [f32], max_samples: u64) -> i64 = "sf_ff_decode_audio_f32"
+    fn probe_encoders() -> u32 = "sf_ff_probe_encoders"
+    fn open_encoder(path: std.ffi.CStr, width: u32, height: u32, fps: f64, bitrate: u64, codec_id: u32, has_audio: u32, sample_rate: u32) -> u64 = "sf_ff_open_encoder"
+    fn encode_frame_rgba(handle: u64, @ptr rgba: [u8], width: u32, height: u32, pts_idx: u64) -> i32 = "sf_ff_encode_frame_rgba"
+    fn encode_audio_f32(handle: u64, @ptr pcm: [f32], frames: u32) -> i32 = "sf_ff_encode_audio_f32"
+    fn close_encoder(handle: u64) -> i32 = "sf_ff_close_encoder"
+    fn demo_frame_rgba(clip_kind: u32, width: u32, height: u32, time_s: f64, @ptr mut out_rgba: [u8]) -> i32 = "sf_ff_demo_frame_rgba"
+}
+
+/// Errors surfaced by the media engine.
+@derive(Copy, Eq, Show)
+pub enum MediaError {
+    Open
+    Decode
+    Unsupported
+    NoVideo
+    NoAudio
+    Encode
+    NotFound
+    InvalidPath
+    BufferTooSmall
+}
+
+/// Encoder availability bits returned by `sf_media.probe_encoders()`.
+pub const ENC_H264_VAAPI: u32 = 1
+pub const ENC_HEVC_VAAPI: u32 = 2
+pub const ENC_LIBOPENH264: u32 = 4
+pub const ENC_LIBX264: u32 = 8
+pub const ENC_LIBVPX_VP9: u32 = 16
+pub const ENC_LIBSVTAV1: u32 = 32
+pub const ENC_GIF: u32 = 64
+pub const ENC_AAC: u32 = 128
+pub const ENC_LIBOPUS: u32 = 256
+
+/// Color matrix codes matching `SF_COLOR_MATRIX_*` in C.
+pub const COLOR_MATRIX_UNKNOWN: u32 = 0
+pub const COLOR_MATRIX_BT601: u32 = 1
+pub const COLOR_MATRIX_BT709: u32 = 2
+pub const COLOR_MATRIX_BT2020: u32 = 3
+pub const COLOR_MATRIX_RGB: u32 = 4
+pub const COLOR_MATRIX_FCC: u32 = 5
+pub const COLOR_MATRIX_SMPTE240: u32 = 6
+pub const COLOR_MATRIX_YCGCO: u32 = 7
+pub const COLOR_RANGE_LIMITED: u32 = 0
+pub const COLOR_RANGE_FULL: u32 = 1
+
+/// Procedural demo clip kinds.
+pub const DEMO_SCREEN: u32 = 0
+pub const DEMO_WEBCAM: u32 = 1
+
+/// Raw encoder format ids matching `SF_CODEC_*` in C.
+pub const CODEC_MP4: u32 = 0
+pub const CODEC_WEBM: u32 = 1
+pub const CODEC_GIF: u32 = 2
+
+/// Default decoded-frame cache budget (256 MiB).
+pub const DEFAULT_CACHE_BYTES: u64 = 268_435_456
+
+/// Probed description of a media file.
+@derive(Copy, Show)
+pub struct MediaMeta {
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub fps: f64 = 0.0
+    pub duration: f64 = 0.0
+    pub has_video: bool = false
+    pub has_audio: bool = false
+    pub sample_rate: u32 = 0
+    pub channels: u32 = 0
+    pub color_matrix: u32 = 0
+    pub color_range: u32 = 0
+}
+
+/// One decoded RGBA8 frame.
+pub struct FrameBuffer {
+    pub width: u32
+    pub height: u32
+    pub timestamp: f64
+    pub duration: f64
+    pub pixels: Vec<u8>
+}
+
+pub fn FrameBuffer.byte_len(frame: FrameBuffer) -> u64 {
+    frame.pixels.len()
+}
+
+pub fn FrameBuffer.size(frame: FrameBuffer) -> (u32, u32) {
+    (frame.width, frame.height)
+}
+
+pub fn FrameBuffer.is_empty(frame: FrameBuffer) -> bool {
+    frame.pixels.len() == 0
+}
+
+/// One decoded stereo audio buffer with interleaved `f32` samples.
+pub struct AudioBuffer {
+    pub sample_rate: u32
+    pub channels: u32
+    pub samples: Vec<f32>
+}
+
+pub fn AudioBuffer.frame_count(buffer: AudioBuffer) -> u64 {
+    let ch = if buffer.channels == 0 { 1 } else { buffer.channels.to_u64() }
+    buffer.samples.len() / ch
+}
+
+/// FFmpeg `libavformat` version (packed major/minor/micro).
+pub fn ffmpeg_version() -> u32 needs { FfRaw } {
+    FfRaw.version()
+}
+
+/// Bitmask of encoders compiled into the linked FFmpeg build.
+pub fn probe_encoders() -> u32 needs { FfRaw } {
+    FfRaw.probe_encoders()
+}
+
+/// Probes a media file without keeping a decoder open.
+pub fn probe(path: str) -> MediaMeta needs { FfRaw } fails { MediaError } {
+    provide { std.mem.Arena } {
+        let cpath = std.ffi.CStr.from_str(path) catch {
+            std.Malformed { .. } => fail .InvalidPath,
+        }
+        let raw = CMediaMeta {}
+        let rc = FfRaw.probe(cpath, mut raw)
+        if rc == -4 {
+            fail .Unsupported
+        }
+        if rc != 0 {
+            fail .Open
+        }
+        MediaMeta {
+            width: raw.width
+            height: raw.height
+            fps: raw.fps
+            duration: raw.duration
+            has_video: raw.has_video != 0
+            has_audio: raw.has_audio != 0
+            sample_rate: raw.sample_rate
+            channels: raw.channels
+            color_matrix: raw.color_matrix
+            color_range: raw.color_range
+        }
+    }
+}
+
+/// Generates a procedural demo RGBA frame (`DEMO_SCREEN` or `DEMO_WEBCAM`).
+pub fn generate_demo_frame(clip_kind: u32, width: u32, height: u32, time_s: f64) -> FrameBuffer needs { FfRaw } {
+    if width == 0 || height == 0 {
+        return FrameBuffer {
+            width: 0
+            height: 0
+            timestamp: time_s
+            duration: 0.0
+            pixels: Vec.new()
+        }
+    }
+    let len = width.to_u64() * height.to_u64() * 4
+    let pixels = Vec.filled<u8>(len, 0)
+    let rc = FfRaw.demo_frame_rgba(clip_kind, width, height, time_s, mut pixels.view_of_mut())
+    if rc != 0 {
+        return FrameBuffer {
+            width: 0
+            height: 0
+            timestamp: time_s
+            duration: 0.0
+            pixels: Vec.new()
+        }
+    }
+    FrameBuffer {
+        width: width
+        height: height
+        timestamp: time_s
+        duration: 0.0
+        pixels: pixels
+    }
+}
+
+/// Internal raw encoder entry points used by `sf_media.export`.
+pub fn raw_open_encoder(out_path: str, width: u32, height: u32, fps: f64, bitrate: u64, codec_id: u32, has_audio: u32, sample_rate: u32) -> u64 needs { FfRaw } {
+    provide { std.mem.Arena } {
+        let cpath = std.ffi.CStr.from_str(out_path) catch {
+            std.Malformed { .. } => return 0,
+        }
+        FfRaw.open_encoder(cpath, width, height, fps, bitrate, codec_id, has_audio, sample_rate)
+    }
+}
+
+pub fn raw_encode_frame_rgba(handle: u64, rgba: [u8], width: u32, height: u32, pts_idx: u64) -> i32 needs { FfRaw } {
+    FfRaw.encode_frame_rgba(handle, rgba, width, height, pts_idx)
+}
+
+pub fn raw_encode_audio_f32(handle: u64, pcm: [f32], frames: u32) -> i32 needs { FfRaw } {
+    FfRaw.encode_audio_f32(handle, pcm, frames)
+}
+
+pub fn raw_close_encoder(handle: u64) -> i32 needs { FfRaw } {
+    FfRaw.close_encoder(handle)
+}
+
+/// Byte-budgeted LRU cache of decoded RGBA frames.
+pub struct FrameCache {
+    budget: u64
+    used: u64
+    tick: u64
+    hits: u64
+    misses: u64
+    entries: Vec<CacheEntry>
+}
+
+struct CacheEntry {
+    asset: u64
+    timestamp: f64
+    duration: f64
+    width: u32
+    height: u32
+    pixels: Vec<u8>
+    bytes: u64
+    last_used: u64
+}
+
+pub fn CacheEntry.empty() -> CacheEntry {
+    CacheEntry {
+        asset: 0
+        timestamp: 0.0
+        duration: 0.0
+        width: 0
+        height: 0
+        pixels: Vec.new()
+        bytes: 0
+        last_used: 0
+    }
+}
+
+pub fn FrameCache.new(budget_bytes: u64) -> FrameCache {
+    FrameCache {
+        budget: if budget_bytes == 0 { 1 } else { budget_bytes }
+        used: 0
+        tick: 0
+        hits: 0
+        misses: 0
+        entries: Vec.new()
+    }
+}
+
+pub fn FrameCache.byte_budget(cache: FrameCache) -> u64 {
+    cache.budget
+}
+
+pub fn FrameCache.used_bytes(cache: FrameCache) -> u64 {
+    cache.used
+}
+
+pub fn FrameCache.len(cache: FrameCache) -> u64 {
+    cache.entries.len()
+}
+
+pub fn FrameCache.hits(cache: FrameCache) -> u64 {
+    cache.hits
+}
+
+pub fn FrameCache.misses(cache: FrameCache) -> u64 {
+    cache.misses
+}
+
+pub fn FrameCache.hit_rate(cache: FrameCache) -> f64 {
+    let total = cache.hits + cache.misses
+    if total == 0 {
+        0.0
+    } else {
+        cache.hits.to_f64() / total.to_f64()
+    }
+}
+
+pub fn FrameCache.clear(mut cache: FrameCache) {
+    cache.entries.clear()
+    cache.used = 0
+}
+
+pub fn FrameCache.clear_asset(mut cache: FrameCache, asset: u64) {
+    cache.entries.retain { e => e.asset != asset }
+    let sum: u64 = 0
+    for e in cache.entries {
+        sum += e.bytes
+    }
+    cache.used = sum
+}
+
+priv fn find_entry_index(entries: [CacheEntry], asset: u64, timestamp: f64) -> Option<u64> {
+    for i in 0..entries.len() {
+        if entries[i].asset == asset && std.f64.abs(entries[i].timestamp - timestamp) < 1e-6 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn frame_from_entry(entry: CacheEntry) -> FrameBuffer {
+    FrameBuffer {
+        width: entry.width
+        height: entry.height
+        timestamp: entry.timestamp
+        duration: entry.duration
+        pixels: entry.pixels.clone()
+    }
+}
+
+/// Looks up a cached frame whose span covers `time`, updating LRU order and hit stats.
+pub fn FrameCache.find(mut cache: FrameCache, asset: u64, time: f64) -> Option<FrameBuffer> {
+    let best_idx: u64 = 0
+    let best_dist: f64 = 0.0
+    let found = false
+    for i in 0..cache.entries.len() {
+        if cache.entries[i].asset == asset {
+            let ts = cache.entries[i].timestamp
+            let dur = cache.entries[i].duration
+            let covers = if dur > 0.0 {
+                time >= ts - 1e-9 && time < ts + dur
+            } else {
+                std.f64.abs(time - ts) < 1e-9
+            }
+            if covers {
+                let dist = std.f64.abs(ts - time)
+                if !found || dist < best_dist {
+                    found = true
+                    best_idx = i
+                    best_dist = dist
+                }
+            }
+        }
+    }
+    if found {
+        cache.tick += 1
+        cache.entries[best_idx].last_used = cache.tick
+        cache.hits += 1
+        return .Some(FrameBuffer {
+            width: cache.entries[best_idx].width
+            height: cache.entries[best_idx].height
+            timestamp: cache.entries[best_idx].timestamp
+            duration: cache.entries[best_idx].duration
+            pixels: cache.entries[best_idx].pixels.clone()
+        })
+    }
+    cache.misses += 1
+    .None
+}
+
+/// Returns the most recent cached frame at or before `time` without changing hit stats.
+pub fn FrameCache.at_or_before(mut cache: FrameCache, asset: u64, time: f64) -> Option<FrameBuffer> {
+    let found_idx: u64 = 0
+    let found = false
+    let best_ts: f64 = 0.0
+    for i in 0..cache.entries.len() {
+        if cache.entries[i].asset == asset && cache.entries[i].timestamp <= time + 1e-6 {
+            if !found || cache.entries[i].timestamp > best_ts {
+                found = true
+                found_idx = i
+                best_ts = cache.entries[i].timestamp
+            }
+        }
+    }
+    if !found {
+        return .None
+    }
+    cache.tick += 1
+    cache.entries[found_idx].last_used = cache.tick
+    .Some(FrameBuffer {
+        width: cache.entries[found_idx].width
+        height: cache.entries[found_idx].height
+        timestamp: cache.entries[found_idx].timestamp
+        duration: cache.entries[found_idx].duration
+        pixels: cache.entries[found_idx].pixels.clone()
+    })
+}
+
+/// Inserts a frame, evicting least-recently-used entries to stay within budget.
+pub fn FrameCache.insert(mut cache: FrameCache, asset: u64, move frame: FrameBuffer) -> bool {
+    let bytes = frame.pixels.len()
+    if bytes == 0 || bytes > cache.budget {
+        return false
+    }
+    let timestamp = frame.timestamp
+    let duration = frame.duration
+    let width = frame.width
+    let height = frame.height
+    let pixels = frame.pixels
+    cache.tick += 1
+    let tick = cache.tick
+    match find_entry_index(cache.entries.view_of(), asset, timestamp) {
+        .Some(idx) => {
+            let old_bytes = cache.entries[idx].bytes
+            cache.used = if cache.used >= old_bytes { cache.used - old_bytes } else { 0 }
+            cache.entries[idx] = CacheEntry {
+                asset: asset
+                timestamp: timestamp
+                duration: duration
+                width: width
+                height: height
+                pixels: pixels
+                bytes: bytes
+                last_used: tick
+            }
+        }
+        .None => {
+            cache.entries.push(CacheEntry {
+                asset: asset
+                timestamp: timestamp
+                duration: duration
+                width: width
+                height: height
+                pixels: pixels
+                bytes: bytes
+                last_used: tick
+            })
+        }
+    }
+    cache.used += bytes
+    while cache.used > cache.budget && cache.entries.len() > 0 {
+        let evict_idx: u64 = 0
+        for i in 1..cache.entries.len() {
+            if cache.entries[i].last_used < cache.entries[evict_idx].last_used {
+                evict_idx = i
+            }
+        }
+        let removed = cache.entries.remove(evict_idx) ?? CacheEntry.empty()
+        cache.used = if cache.used >= removed.bytes { cache.used - removed.bytes } else { 0 }
+    }
+    true
+}
+
+struct AssetEntry {
+    path: str
+    meta: MediaMeta
+}
+
+/// Media engine with an asset registry, warm decoder handles and a frame cache.
+pub struct MediaEngine {
+    next_asset_id: u64
+    assets: Map<u64, AssetEntry>
+    decoders: Map<u64, u64>
+    cache: FrameCache
+}
+
+pub fn MediaEngine.new() -> MediaEngine {
+    MediaEngine.with_cache_bytes(DEFAULT_CACHE_BYTES)
+}
+
+pub fn MediaEngine.with_cache_bytes(max_bytes: u64) -> MediaEngine {
+    MediaEngine {
+        next_asset_id: 1
+        assets: Map.new()
+        decoders: Map.new()
+        cache: FrameCache.new(max_bytes)
+    }
+}
+
+pub fn MediaEngine.cache_hits(engine: MediaEngine) -> u64 {
+    engine.cache.hits()
+}
+
+pub fn MediaEngine.cache_misses(engine: MediaEngine) -> u64 {
+    engine.cache.misses()
+}
+
+pub fn MediaEngine.cache_hit_rate(engine: MediaEngine) -> f64 {
+    engine.cache.hit_rate()
+}
+
+pub fn MediaEngine.cache_used_bytes(engine: MediaEngine) -> u64 {
+    engine.cache.used_bytes()
+}
+
+pub fn MediaEngine.cache_byte_budget(engine: MediaEngine) -> u64 {
+    engine.cache.byte_budget()
+}
+
+pub fn MediaEngine.cache_len(engine: MediaEngine) -> u64 {
+    engine.cache.len()
+}
+
+pub fn MediaEngine.probe(engine: MediaEngine, path: str) -> MediaMeta needs { FfRaw } fails { MediaError } {
+    let _ = engine
+    probe(path)?
+}
+
+priv fn engine_meta(engine: MediaEngine, asset: u64) -> MediaMeta fails { MediaError } {
+    match engine.assets.get_view(asset) {
+        .Some(entry) => entry.meta,
+        .None => fail .NotFound,
+    }
+}
+
+priv fn engine_path(engine: MediaEngine, asset: u64) -> str fails { MediaError } {
+    match engine.assets.get_view(asset) {
+        .Some(entry) => entry.path.clone(),
+        .None => fail .NotFound,
+    }
+}
+
+/// Probes and registers a media file, opening its decoder eagerly.
+pub fn MediaEngine.import(mut engine: MediaEngine, path: str) -> (u64, MediaMeta) needs { FfRaw } fails { MediaError } {
+    let meta = probe(path)?
+    let id = engine.next_asset_id
+    engine.next_asset_id += 1
+    engine.assets.insert(id, AssetEntry { path: path.clone(), meta: meta })
+    if meta.has_video {
+        let handle = provide { std.mem.Arena } {
+            let cpath = std.ffi.CStr.from_str(path) catch {
+                std.Malformed { .. } => fail .InvalidPath,
+            }
+            FfRaw.open_decoder(cpath)
+        }
+        if handle == 0 {
+            let _ = engine.assets.remove(id)
+            fail .Open
+        }
+        engine.decoders.insert(id, handle)
+    }
+    (id, meta)
+}
+
+/// Closes one registered asset's decoder and clears its cache entries.
+pub fn MediaEngine.close_asset(mut engine: MediaEngine, asset: u64) needs { FfRaw } {
+    if engine.decoders.remove(asset) is .Some(handle) {
+        FfRaw.close_decoder(handle)
+    }
+    let _ = engine.assets.remove(asset)
+    engine.cache.clear_asset(asset)
+}
+
+/// Closes all decoder handles and clears registry and cache.
+pub fn MediaEngine.close(mut engine: MediaEngine) needs { FfRaw } {
+    for handle in engine.decoders.values_view() {
+        FfRaw.close_decoder(handle)
+    }
+    engine.decoders.clear()
+    engine.assets.clear()
+    engine.cache.clear()
+}
+
+priv fn decode_miss(mut engine: MediaEngine, asset: u64, time_s: f64) -> FrameBuffer needs { FfRaw } fails { MediaError } {
+    let meta = engine_meta(engine, asset)?
+    if !meta.has_video {
+        fail .NoVideo
+    }
+    if meta.width == 0 || meta.height == 0 {
+        fail .NoVideo
+    }
+    let handle = match engine.decoders.lookup(asset) {
+        .Some(h) => h,
+        .None => fail .NoVideo,
+    }
+    let max_bytes = meta.width.to_u64() * meta.height.to_u64() * 4
+    let pixels = Vec.filled<u8>(max_bytes, 0)
+    let info = CFrameInfo {}
+    let rc = FfRaw.decode_frame_rgba(handle, time_s, mut pixels.view_of_mut(), max_bytes, mut info)
+    if rc == -4 {
+        fail .BufferTooSmall
+    }
+    if rc != 0 {
+        fail .Decode
+    }
+    if info.width == 0 || info.height == 0 {
+        fail .Decode
+    }
+    let frame = FrameBuffer {
+        width: info.width
+        height: info.height
+        timestamp: info.pts
+        duration: info.duration
+        pixels: pixels
+    }
+    let _ = engine.cache.insert(asset, move frame.clone())
+    frame
+}
+
+/// Decodes the exact frame covering `time_s`, using the frame cache when warm.
+pub fn MediaEngine.decode_frame(mut engine: MediaEngine, asset: u64, time_s: f64) -> FrameBuffer needs { FfRaw } fails { MediaError } {
+    match engine.cache.find(asset, time_s) {
+        .Some(frame) => return frame,
+        .None => {}
+    }
+    decode_miss(mut engine, asset, time_s)?
+}
+
+/// Preview lookup: exact cache, then nearest previous cached frame, then decode.
+pub fn MediaEngine.preview_frame(mut engine: MediaEngine, asset: u64, time_s: f64) -> FrameBuffer needs { FfRaw } fails { MediaError } {
+    match engine.cache.find(asset, time_s) {
+        .Some(frame) => return frame,
+        .None => {}
+    }
+    match engine.cache.at_or_before(asset, time_s) {
+        .Some(frame) => return frame,
+        .None => {}
+    }
+    decode_miss(mut engine, asset, time_s)?
+}
+
+/// Decodes `count` frames starting at `from_s` and returns them in order.
+pub fn MediaEngine.prefetch(mut engine: MediaEngine, asset: u64, from_s: f64, count: u64) -> Vec<FrameBuffer> needs { FfRaw } fails { MediaError } {
+    let meta = engine_meta(engine, asset)?
+    if !meta.has_video {
+        fail .NoVideo
+    }
+    let fps = if meta.fps > 0.0 { meta.fps } else { 30.0 }
+    let step = 1.0 / fps
+    let frames = Vec.with_capacity<FrameBuffer>(count)
+    for i in 0..count {
+        let t = from_s + i.to_f64() * step
+        let frame = engine.decode_frame(asset, t)?
+        frames.push(frame)
+    }
+    frames
+}
+
+/// Decodes an audio range to interleaved stereo f32 PCM at `target_sr`.
+pub fn MediaEngine.decode_audio(engine: MediaEngine, asset: u64, start_s: f64, duration_s: f64, target_sr: u32) -> AudioBuffer needs { FfRaw } fails { MediaError } {
+    let meta = engine_meta(engine, asset)?
+    if !meta.has_audio {
+        fail .NoAudio
+    }
+    let path = engine_path(engine, asset)?
+    let rate = if target_sr > 0 { target_sr } else { 48000 }
+    let requested = if duration_s > 0.0 { duration_s } else { meta.duration }
+    let span = if std.f64.is_finite(requested) && requested > 0.0 { requested } else { 0.0 }
+    let frames = std.f64.ceil(span * rate.to_f64()).to_u64()
+    let max_samples = std.num.max(frames * 2, 2)
+    let pcm = Vec.filled<f32>(max_samples, 0.0)
+    let written = provide { std.mem.Arena } {
+        let cpath = std.ffi.CStr.from_str(path) catch {
+            std.Malformed { .. } => fail .InvalidPath,
+        }
+        FfRaw.decode_audio_f32(cpath, start_s, duration_s, rate, mut pcm.view_of_mut(), max_samples)
+    }
+    if written == -3 {
+        fail .NoAudio
+    }
+    if written < 0 {
+        fail .Decode
+    }
+    let total = written.to_u64()
+    let samples = Vec.with_capacity<f32>(total)
+    for i in 0..total {
+        samples.push(pcm[i])
+    }
+    AudioBuffer {
+        sample_rate: rate
+        channels: 2
+        samples: samples
+    }
+}
+
+/// Generates a procedural demo frame through the engine facade.
+pub fn MediaEngine.demo_frame(engine: MediaEngine, clip_kind: u32, width: u32, height: u32, time_s: f64) -> FrameBuffer needs { FfRaw } {
+    let _ = engine
+    generate_demo_frame(clip_kind, width, height, time_s)
+}

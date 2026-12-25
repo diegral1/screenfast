@@ -1,0 +1,84 @@
+namespace sf_engine.telemetry
+
+@derive(Copy, Eq, Show)
+pub struct CompanionDisplay {
+    pub x: f64 = 0.0,
+    pub y: f64 = 0.0,
+    pub width: f64 = 0.0,
+    pub height: f64 = 0.0,
+    pub scale: f64 = 1.0,
+}
+
+@derive(Copy, Eq, Show)
+pub struct MonitorGeometry {
+    pub x: f64 = 0.0,
+    pub y: f64 = 0.0,
+    pub width: f64 = 0.0,
+    pub height: f64 = 0.0,
+}
+
+@derive(Copy, Eq, Show)
+pub struct NormalizedPoint {
+    pub x: f64 = 0.0,
+    pub y: f64 = 0.0,
+}
+
+@derive(Copy, Eq, Show)
+pub struct CapturedSurface {
+    pub width: u32 = 0,
+    pub height: u32 = 0,
+}
+
+pub const CENTER: NormalizedPoint = NormalizedPoint { x: 0.5, y: 0.5 }
+
+pub fn normalize_point(x: f64, y: f64, monitor: MonitorGeometry) -> Option<NormalizedPoint> {
+    if !x.is_finite() || !y.is_finite() || monitor.width <= 0.0 || monitor.height <= 0.0 {
+        return .None
+    }
+    let nx = (x - monitor.x) / monitor.width
+    let ny = (y - monitor.y) / monitor.height
+    if nx >= 0.0 && nx <= 1.0 && ny >= 0.0 && ny <= 1.0 {
+        .Some(NormalizedPoint { x: nx, y: ny })
+    } else {
+        .None
+    }
+}
+
+priv fn display_geometry(d: CompanionDisplay) -> MonitorGeometry {
+    MonitorGeometry { x: d.x, y: d.y, width: d.width, height: d.height }
+}
+
+pub fn resolve_monitor(displays: Vec<CompanionDisplay>, captured: Option<CapturedSurface>) -> Option<MonitorGeometry> {
+    if displays.is_empty() {
+        return match captured {
+            .Some(s) if s.width > 0 && s.height > 0 => .Some(MonitorGeometry {
+                x: 0.0, y: 0.0, width: s.width.to_f64(), height: s.height.to_f64(),
+            }),
+            _ => .None,
+        }
+    }
+    if displays.len() == 1 {
+        return .Some(display_geometry(displays[0]))
+    }
+    let .Some(surface) = captured else {
+        return .Some(display_geometry(displays[0]))
+    }
+    if surface.width == 0 || surface.height == 0 {
+        return .Some(display_geometry(displays[0]))
+    }
+    let cw = surface.width.to_f64()
+    let ch = surface.height.to_f64()
+    let best_idx: u64 = 0
+    let best_score = std.f64.INFINITY
+    for i in 0..displays.len() {
+        let d = displays[i]
+        let sw = ((d.width * d.scale - cw).abs()) / cw
+        let sh = ((d.height * d.scale - ch).abs()) / ch
+        let sc = sw + sh
+        if sc < best_score {
+            best_score = sc
+            best_idx = i
+        }
+    }
+    .Some(display_geometry(displays[best_idx]))
+}

@@ -1,0 +1,1046 @@
+namespace sf_io.ml
+
+pub const MATTE_MODEL_ID: str = "modnet-webcam-portrait"
+pub const WHISPER_TINY_ID: str = "whisper-tiny"
+pub const WHISPER_BASE_EN_ID: str = "whisper-base.en"
+pub const WHISPER_SMALL_EN_ID: str = "whisper-small.en"
+
+pub const PREVIEW_MATTE_MAX_BYTES: u64 = 48 * 1024 * 1024
+pub const EXPORT_MATTE_MAX_BYTES: u64 = 24 * 1024 * 1024
+pub const DEFAULT_MATTE_FPS: f64 = 24.0
+pub const DEFAULT_MATTE_MASK_WIDTH: u32 = 256
+pub const MIN_MATTE_MASK_WIDTH: u32 = 64
+pub const MAX_MATTE_MASK_WIDTH: u32 = 512
+
+pub const HEX_STOPPED_EXIT_CODE: i32 = 3
+priv const MIN_WORD_DURATION: f64 = 0.02
+
+// -- Model registry & status ------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub enum ModelId {
+    ModnetWebcamPortrait,
+    WhisperBaseEn,
+    WhisperSmallEn,
+    WhisperTiny,
+    Custom { id: str },
+}
+
+pub fn ModelId.as_str(m: ModelId) -> str {
+    match m {
+        .ModnetWebcamPortrait => MATTE_MODEL_ID,
+        .WhisperBaseEn => WHISPER_BASE_EN_ID,
+        .WhisperSmallEn => WHISPER_SMALL_EN_ID,
+        .WhisperTiny => WHISPER_TINY_ID,
+        .Custom { id } => id.clone(),
+    }
+}
+
+pub fn ModelId.from_str(s: str) -> ModelId {
+    match s {
+        "modnet-webcam-portrait" | "model.onnx" => .ModnetWebcamPortrait,
+        "whisper-base.en" | "whisper-base" | "ggml-base.en.bin" | "ggml-base.bin" => .WhisperBaseEn,
+        "whisper-small.en" | "whisper-small" | "ggml-small.en.bin" | "ggml-small.bin" => .WhisperSmallEn,
+        "whisper-tiny" | "ggml-tiny.bin" => .WhisperTiny,
+        _ => .Custom { id: s.clone() },
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ModelKind {
+    Matte,
+    Asr,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ModelStatus {
+    Ready,
+    Partial,
+    Missing,
+}
+
+@derive(Eq, Show)
+pub struct ModelInfo {
+    pub id: ModelId,
+    pub label: str,
+    pub kind: ModelKind,
+    pub file_name: str,
+    pub expected_bytes: u64,
+    pub sha256: str,
+}
+
+@derive(Eq, Show)
+pub enum MlError {
+    UnknownModel { name: str },
+    ModelMissing { name: str },
+    InvalidJson { message: str },
+    Matte { message: str },
+    Cancelled,
+    Io { message: str },
+}
+
+pub fn MlError.message(e: MlError) -> str {
+    match e {
+        .UnknownModel { name } => "Unknown model \"$name\".",
+        .ModelMissing { name } => "Model \"$name\" is not downloaded yet. Download it in Settings first.",
+        .InvalidJson { message } => "Could not parse ML response: $message",
+        .Matte { message } => message.clone(),
+        .Cancelled => "The operation was cancelled.",
+        .Io { message } => message.clone(),
+    }
+}
+
+/// Manages local model weights and readiness status under a root directory.
+@derive(Eq, Show)
+pub struct ModelManager {
+    priv root_dir: str,
+}
+
+pub fn ModelManager.new(root: str) -> ModelManager {
+    ModelManager { root_dir: root.clone() }
+}
+
+pub fn ModelManager.root(m: ModelManager) -> str {
+    m.root_dir.clone()
+}
+
+pub fn ModelManager.registry() -> Vec<ModelInfo> {
+    [
+        ModelInfo {
+            id: .ModnetWebcamPortrait,
+            label: "Webcam background blur",
+            kind: .Matte,
+            file_name: "model.onnx",
+            expected_bytes: 25_888_640,
+            sha256: "07c308cf0fc7e6e8b2065a12ed7fc07e1de8febb7dc7839d7b7f15dd66584df9",
+        },
+        ModelInfo {
+            id: .WhisperBaseEn,
+            label: "Whisper base (English)",
+            kind: .Asr,
+            file_name: "ggml-base.en.bin",
+            expected_bytes: 147_964_211,
+            sha256: "a03779c86df3323075f5e796cb2ce5029f00ec8869eee3fdfb897afe36c6d002",
+        },
+        ModelInfo {
+            id: .WhisperSmallEn,
+            label: "Whisper small (English)",
+            kind: .Asr,
+            file_name: "ggml-small.en.bin",
+            expected_bytes: 487_614_201,
+            sha256: "c6138d6d58ecc8322097e0f987c32f1be8bb0a18532a3f88f734d1bbf9c41e5d",
+        },
+        ModelInfo {
+            id: .WhisperTiny,
+            label: "Whisper tiny",
+            kind: .Asr,
+            file_name: "ggml-tiny.bin",
+            expected_bytes: 77_691_713,
+            sha256: "be07e048e1e599ad46341c8d2a135645097a538221678b7acdd1b1919c6e1b21",
+        },
+    ]
+}
+
+pub fn ModelManager.lookup(name: str) -> Option<ModelInfo> {
+    let reg = ModelManager.registry()
+    for info in reg {
+        if info.id.as_str() == name || info.file_name == name {
+            return .Some(info.clone())
+        }
+    }
+    .None
+}
+
+/// Checks readiness of an arbitrary file name and expected byte length under `root`.
+pub fn ModelManager.status_for_spec(m: ModelManager, file_name: str, expected_bytes: u64) -> ModelStatus needs { std.sys.Fs } {
+    let final_path = std.path.join(m.root_dir, file_name)
+    let part_path = "$final_path.part"
+    let stat_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(final_path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if stat_opt is .Some(st) {
+        if st.len == expected_bytes {
+            return .Ready
+        }
+        return .Partial
+    }
+    if std.sys.Fs.exists(part_path) ?? false {
+        return .Partial
+    }
+    .Missing
+}
+
+/// Returns `Ready`, `Partial`, or `Missing` for a registered model id or file name.
+pub fn ModelManager.status(m: ModelManager, name: str) -> ModelStatus needs { std.sys.Fs } {
+    let .Some(info) = ModelManager.lookup(name) else {
+        return .Missing
+    }
+    m.status_for_spec(info.file_name, info.expected_bytes)
+}
+
+/// Resolves the path of a ready model file, failing with `UnknownModel` or `ModelMissing`.
+pub fn ModelManager.model_path(m: ModelManager, name: str) -> str needs { std.sys.Fs } fails { MlError } {
+    let .Some(info) = ModelManager.lookup(name) else {
+        fail MlError.UnknownModel { name: name.clone() }
+    }
+    if m.status_for_spec(info.file_name, info.expected_bytes) != .Ready {
+        fail MlError.ModelMissing { name: info.id.as_str() }
+    }
+    std.path.join(m.root_dir, info.file_name)
+}
+
+// -- Transcript helpers -----------------------------------------------------------------------
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let lb = if b >= 65 && b <= 90 { b + 32 } else { b }
+        out.push_byte(lb)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn ascii_upper(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ub = if b >= 97 && b <= 122 { b - 32 } else { b }
+        out.push_byte(ub)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn is_sound_tag(text: str) -> bool {
+    let n = text.len()
+    if n < 3 {
+        return false
+    }
+    let first = text.byte(0)
+    let last = text.byte(n - 1)
+    let bracketed = (first == 91 && last == 93) || (first == 40 && last == 41)
+    if !bracketed {
+        return false
+    }
+    let inner = ascii_lower(text[1..(n - 1)].clone())
+    inner == "blank_audio" || inner == "music" || inner == "applause" || inner == "laughter" || inner == "inaudible"
+}
+
+pub fn is_speech_word(text: str) -> bool {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return false
+    }
+    if trimmed.len() >= 4 && trimmed.starts_with("<|") && trimmed.ends_with("|>") {
+        return false
+    }
+    !is_sound_tag(trimmed)
+}
+
+pub fn estimate_word_duration(text: str) -> f64 {
+    let letters: u64 = 0
+    for c in text.chars() {
+        if c != 32 && c != 9 && c != 10 && c != 13 {
+            letters += 1
+        }
+    }
+    let d = 0.08 * letters.to_f64() + 0.08
+    if d < 0.18 { 0.18 } else if d > 1.2 { 1.2 } else { d }
+}
+
+pub fn words_to_text(words: [sf_core.CaptionWord]) -> str {
+    let parts: Vec<str> = []
+    for w in words {
+        let t = w.text.trim()
+        if !t.is_empty() {
+            parts.push(t)
+        }
+    }
+    std.text.join(parts, " ")
+}
+
+priv fn round_ms(value: f64) -> f64 {
+    (value * 1000.0).round() / 1000.0
+}
+
+priv fn distribute_words(text: str, start: f64, end: f64) -> Vec<sf_core.CaptionWord> {
+    let tokens: Vec<str> = []
+    for part in text.split(" ") {
+        let t = part.trim()
+        if is_speech_word(t) {
+            tokens.push(t)
+        }
+    }
+    if tokens.is_empty() || end <= start {
+        return []
+    }
+    let total: f64 = 0.0
+    for tok in tokens {
+        total += if tok.len() == 0 { 1.0 } else { tok.len().to_f64() }
+    }
+    if total < 1.0 { total = 1.0 }
+    let span = end - start
+    let cum: f64 = 0.0
+    let out: Vec<sf_core.CaptionWord> = Vec.with_capacity(tokens.len())
+    for tok in tokens {
+        let w = if tok.len() == 0 { 1.0 } else { tok.len().to_f64() }
+        let ws = start + (cum / total) * span
+        cum += w
+        let raw_we = start + (cum / total) * span
+        let min_we = ws + MIN_WORD_DURATION
+        let clamped_we = if raw_we < min_we { min_we } else { raw_we }
+        let we = if clamped_we > end { end } else { clamped_we }
+        out.push(sf_core.CaptionWord { text: tok.clone(), start: round_ms(ws), end: round_ms(we) })
+    }
+    out
+}
+
+// -- Hex JSON client & response types ---------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct HexModel {
+    pub id: str,
+    pub name: str,
+    pub language: Option<str>,
+    pub installed: bool,
+    pub backend: Option<str>,
+    pub device: Option<str>,
+}
+
+@derive(Eq, Show)
+pub struct HexStatus {
+    pub binary: str,
+    pub app_version: Option<str>,
+    pub running: bool,
+    pub model: Option<HexModel>,
+}
+
+priv fn capitalize(s: str) -> str {
+    if s.is_empty() {
+        return s.clone()
+    }
+    let first = ascii_upper(s[0..1].clone())
+    if s.len() > 1 {
+        let rest = s[1..s.len()].clone()
+        "$first$rest"
+    } else {
+        first
+    }
+}
+
+pub fn HexStatus.summary(s: HexStatus) -> str {
+    let version = match s.app_version {
+        .Some(v) => "Hex $v",
+        .None => "Hex",
+    }
+    match s.model {
+        .Some(m) => {
+            let backend = match m.backend {
+                .Some(b) => {
+                    let cb = capitalize(b)
+                    " ($cb)"
+                }
+                .None => "",
+            }
+            let name = m.name
+            "$version · $name$backend"
+        }
+        .None => {
+            if s.running {
+                "$version · no model selected"
+            } else {
+                "$version installed · daemon stopped"
+            }
+        }
+    }
+}
+
+pub fn HexStatus.detail(s: HexStatus) -> str {
+    if !s.running {
+        return "Hex is installed but its background daemon is stopped. Start Hex to load your vocabulary and formatting. Transcription still works in the meantime, with the raw model text."
+    }
+    let .Some(model) = s.model else {
+        return "Hex is running; choose a transcription model in Hex settings."
+    }
+    if !model.installed {
+        let name = model.name
+        return "$name needs to be installed once in Hex → Settings → Model."
+    }
+    match model.device {
+        .Some(d) => "Model ready on $d.",
+        .None => "Model ready.",
+    }
+}
+
+pub fn HexStatus.can_transcribe(s: HexStatus) -> bool {
+    match s.model {
+        .Some(m) => m.installed,
+        .None => true,
+    }
+}
+
+@derive(Eq, Show)
+pub struct HexSegment {
+    pub text: str,
+    pub start: f64,
+    pub end: f64,
+    pub words: Vec<sf_core.CaptionWord>,
+}
+
+@derive(Eq, Show)
+pub struct HexTranscript {
+    pub text: str,
+    pub language: Option<str>,
+    pub model: Option<str>,
+    pub duration: Option<f64>,
+    pub segments: Vec<HexSegment>,
+    pub words: Vec<sf_core.CaptionWord>,
+}
+
+@derive(Eq, Show)
+pub struct HexClient {
+    pub endpoint: str,
+}
+
+pub fn HexClient.new(endpoint: str) -> HexClient {
+    HexClient { endpoint: endpoint.clone() }
+}
+
+/// Checks whether a local Hex binary/socket path exists.
+pub fn HexClient.is_available(c: HexClient) -> bool needs { std.sys.Fs } {
+    !c.endpoint.is_empty() && (std.sys.Fs.exists(c.endpoint) ?? false)
+}
+
+priv fn json_opt_str(v: std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) {
+        .Some(f) => match f.as_str() {
+            .Some(s) => {
+                let t = s.trim()
+                if t.is_empty() { .None } else { .Some(t) }
+            }
+            .None => .None,
+        }
+        .None => .None,
+    }
+}
+
+priv fn json_opt_f64(v: std.json.Value, key: str) -> Option<f64> {
+    match v.get_view(key) {
+        .Some(f) => f.as_f64(),
+        .None => .None,
+    }
+}
+
+priv fn json_opt_bool(v: std.json.Value, key: str) -> Option<bool> {
+    match v.get_view(key) {
+        .Some(f) => f.as_bool(),
+        .None => .None,
+    }
+}
+
+priv fn parse_json_value(text: str) -> std.json.Value fails { MlError } {
+    try {
+        std.json.Value.parse(text)?
+    } catch {
+        _ => fail MlError.InvalidJson { message: "response was not valid JSON" },
+    }
+}
+
+pub fn HexClient.parse_status_json(json: str, exit_code: i32, binary: str) -> HexStatus fails { MlError } {
+    if exit_code == HEX_STOPPED_EXIT_CODE {
+        return HexStatus { binary: binary.clone(), app_version: .None, running: false, model: .None }
+    }
+    if exit_code != 0 {
+        fail MlError.InvalidJson { message: "hex status exited with code $exit_code" }
+    }
+    let root = parse_json_value(json)?
+    if !root.is_object() {
+        fail MlError.InvalidJson { message: "expected JSON object for status" }
+    }
+    if json_opt_str(root, "status") == .Some("error") {
+        let msg = json_opt_str(root, "message") ?? "unknown Hex status error"
+        fail MlError.InvalidJson { message: msg }
+    }
+    let model: Option<HexModel> = match root.get_view("model") {
+        .Some(mv) => {
+            let mval = mv.clone()
+            match json_opt_str(mval, "id") {
+                .Some(id) => {
+                    let backend_kind: Option<str> = .None
+                    let backend_device: Option<str> = .None
+                    if mval.get_view("backend") is .Some(bv) {
+                        let bval = bv.clone()
+                        backend_kind = json_opt_str(bval, "kind")
+                        backend_device = json_opt_str(bval, "device")
+                    }
+                    .Some(HexModel {
+                        id: id.clone(),
+                        name: json_opt_str(mval, "name") ?? id,
+                        language: json_opt_str(mval, "language"),
+                        installed: json_opt_bool(mval, "installed") ?? false,
+                        backend: backend_kind,
+                        device: backend_device,
+                    })
+                }
+                .None => .None,
+            }
+        }
+        .None => .None,
+    }
+    HexStatus {
+        binary: binary.clone(),
+        app_version: json_opt_str(root, "app_version"),
+        running: true,
+        model,
+    }
+}
+
+priv fn parse_words_array(arr: std.json.Value) -> Vec<sf_core.CaptionWord> {
+    let out: Vec<sf_core.CaptionWord> = []
+    for i in 0..arr.len() {
+        if arr.at_view(i) is .Some(item_v) {
+            let item = item_v.clone()
+            let text_opt: Option<str> = match json_opt_str(item, "text") {
+                .Some(t) => .Some(t),
+                .None => json_opt_str(item, "word"),
+            }
+            if text_opt is .Some(text) {
+                if is_speech_word(text) {
+                    if json_opt_f64(item, "start") is .Some(start) {
+                        if json_opt_f64(item, "end") is .Some(end) {
+                            if start.is_finite() && end.is_finite() && end > start {
+                                out.push(sf_core.CaptionWord { text, start, end })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn HexClient.parse_transcript_json(json: str) -> HexTranscript fails { MlError } {
+    let root = parse_json_value(json)?
+    if !root.is_object() {
+        fail MlError.InvalidJson { message: "expected JSON object for transcript" }
+    }
+    if json_opt_str(root, "status") == .Some("error") {
+        let msg = json_opt_str(root, "message") ?? "unknown Hex transcription error"
+        fail MlError.InvalidJson { message: msg }
+    }
+    let words: Vec<sf_core.CaptionWord> = match root.get_view("words") {
+        .Some(warr) => parse_words_array(warr.clone()),
+        .None => [],
+    }
+    let segments: Vec<HexSegment> = []
+    if root.get_view("segments") is .Some(sarr) {
+        let segs = sarr.clone()
+        for i in 0..segs.len() {
+            if segs.at_view(i) is .Some(sv) {
+                let seg = sv.clone()
+                if json_opt_str(seg, "text") is .Some(stext) {
+                    let s_start = json_opt_f64(seg, "start") ?? 0.0
+                    let s_end = json_opt_f64(seg, "end") ?? 0.0
+                    let s_words = match seg.get_view("words") {
+                        .Some(sw) => parse_words_array(sw.clone()),
+                        .None => [],
+                    }
+                    if s_words.is_empty() && s_end > s_start {
+                        s_words = distribute_words(stext, s_start, s_end)
+                    }
+                    segments.push(HexSegment { text: stext, start: s_start, end: s_end, words: s_words })
+                }
+            }
+        }
+    }
+    if words.is_empty() {
+        for seg in segments {
+            for w in seg.words {
+                words.push(w.clone())
+            }
+        }
+    }
+    let text = match json_opt_str(root, "text") {
+        .Some(t) => t,
+        .None => words_to_text(words.view_of()),
+    }
+    if text.is_empty() && segments.is_empty() {
+        fail MlError.InvalidJson { message: "Hex returned a transcript without text." }
+    }
+    let duration: Option<f64> = match json_opt_f64(root, "duration") {
+        .Some(d) if d.is_finite() && d > 0.0 => .Some(d),
+        _ => match json_opt_f64(root, "audio_duration") {
+            .Some(d) if d.is_finite() && d > 0.0 => .Some(d),
+            _ => .None,
+        },
+    }
+    HexTranscript {
+        text,
+        language: json_opt_str(root, "language"),
+        model: json_opt_str(root, "model"),
+        duration,
+        segments,
+        words,
+    }
+}
+
+// -- Mask math & temporal smoother ------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct MatteSmoothingOptions {
+    pub smoothing: f64 = 0.35,
+    pub feather: f64 = 2.0,
+    pub threshold: f64 = 0.0,
+    pub softness: f64 = 0.08,
+}
+
+@derive(Eq, Show)
+pub struct MaskFrame {
+    pub width: u32,
+    pub height: u32,
+    pub alpha: Vec<f32>,
+}
+
+pub fn MaskFrame.empty() -> MaskFrame {
+    MaskFrame { width: 0, height: 0, alpha: [] }
+}
+
+pub fn MaskFrame.new(width: u32, height: u32, alpha: Vec<f32>) -> MaskFrame {
+    if width == 0 || height == 0 || alpha.len() != width.to_u64() * height.to_u64() {
+        return MaskFrame.empty()
+    }
+    MaskFrame { width, height, alpha: alpha.clone() }
+}
+
+priv fn clamp01(v: f64) -> f64 {
+    if !v.is_finite() { 0.0 } else if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+}
+
+priv fn clamp01f(v: f32) -> f32 {
+    if !v.is_finite() { 0.0f32 } else if v < 0.0f32 { 0.0f32 } else if v > 1.0f32 { 1.0f32 } else { v }
+}
+
+priv fn finite_or(v: f64, fallback: f64) -> f64 {
+    if v.is_finite() { v } else { fallback }
+}
+
+pub fn smoothstep(edge0: f64, edge1: f64, value: f64) -> f64 {
+    if edge1 <= edge0 {
+        return if value < edge0 { 0.0 } else { 1.0 }
+    }
+    let t = clamp01((value - edge0) / (edge1 - edge0))
+    t * t * (3.0 - 2.0 * t)
+}
+
+pub fn mask_to_u8(alpha: [f32]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(alpha.len())
+    for v in alpha {
+        out.push((clamp01(v.to_f64()) * 255.0).round().to_u8())
+    }
+    out
+}
+
+priv fn blur_axis(src: [f32], mut dst: [f32], width: u64, height: u64, radius: u64, horizontal: bool) {
+    let lines = if horizontal { height } else { width }
+    let length = if horizontal { width } else { height }
+    let stride = if horizontal { 1 } else { width }
+    let window = (radius * 2 + 1).to_f32()
+    let last = if length > 0 { (length - 1).to_i64() } else { 0 }
+    let rad = radius.to_i64()
+    for line in 0..lines {
+        let base = if horizontal { line * width } else { line }
+        let sum = 0.0f32
+        let off = -rad
+        while off <= rad {
+            let clamped = if off < 0 { 0 } else if off > last { last } else { off }
+            sum += src[base + clamped.to_u64() * stride]
+            off += 1
+        }
+        for i in 0..length {
+            dst[base + i * stride] = sum / window
+            let hi_raw = i.to_i64() + rad + 1
+            let lo_raw = i.to_i64() - rad
+            let hi = if hi_raw > last { last } else { hi_raw }
+            let lo = if lo_raw < 0 { 0 } else { lo_raw }
+            sum += src[base + hi.to_u64() * stride] - src[base + lo.to_u64() * stride]
+        }
+    }
+}
+
+priv fn blur_radius(radius: f64) -> u64 {
+    let r = radius.round()
+    if r <= 0.0 { 0 } else if r >= 12.0 { 12 } else { r.to_u64() }
+}
+
+/// Temporal EMA smoother with optional soft threshold and 2-pass feather blur.
+@derive(Eq, Show)
+pub struct MaskSmoother {
+    priv options: MatteSmoothingOptions,
+    priv width: u64,
+    priv height: u64,
+    priv previous: Vec<f32>,
+    priv work: Vec<f32>,
+    priv tmp: Vec<f32>,
+    priv feathered: Vec<f32>,
+}
+
+pub fn MaskSmoother.new(options: MatteSmoothingOptions) -> MaskSmoother {
+    let resolved = MatteSmoothingOptions {
+        smoothing: clamp01(finite_or(options.smoothing, 0.35)),
+        feather: {
+            let f = finite_or(options.feather, 2.0)
+            if f < 0.0 { 0.0 } else { f }
+        },
+        threshold: clamp01(finite_or(options.threshold, 0.0)),
+        softness: {
+            let s = finite_or(options.softness, 0.08)
+            if s < 0.001 { 0.001 } else { s }
+        },
+    }
+    MaskSmoother {
+        options: resolved,
+        width: 0,
+        height: 0,
+        previous: [],
+        work: [],
+        tmp: [],
+        feathered: [],
+    }
+}
+
+pub fn MaskSmoother.reset(mut s: MaskSmoother) {
+    s.width = 0
+    s.height = 0
+    s.previous.clear()
+    s.work.clear()
+    s.tmp.clear()
+    s.feathered.clear()
+}
+
+priv fn MaskSmoother.ensure(mut s: MaskSmoother, width: u64, height: u64) {
+    let size = width * height
+    if s.width != width || s.height != height || s.work.len() != size {
+        s.width = width
+        s.height = height
+        s.previous = Vec.filled(size, 0.0f32)
+        s.work = Vec.filled(size, 0.0f32)
+        s.tmp = Vec.filled(size, 0.0f32)
+        s.feathered = Vec.filled(size, 0.0f32)
+    }
+}
+
+/// Pure Blood temporal smoothing + softness threshold + feather blur.
+pub fn MaskSmoother.apply(mut s: MaskSmoother, next: MaskFrame) -> MaskFrame {
+    let w = next.width.to_u64()
+    let h = next.height.to_u64()
+    let size = w * h
+    if w == 0 || h == 0 || size == 0 || next.alpha.len() != size {
+        return MaskFrame.empty()
+    }
+    s.ensure(w, h)
+    let weight = s.options.smoothing.to_f32()
+    let inv_w = 1.0f32 - weight
+    let cut = s.options.threshold
+    let half = s.options.softness * 0.5
+    for i in 0..size {
+        let blended = s.previous[i] * inv_w + clamp01f(next.alpha[i]) * weight
+        s.previous[i] = blended
+        s.work[i] = if cut > 0.0 {
+            smoothstep(cut - half, cut + half, blended.to_f64()).to_f32()
+        } else {
+            blended
+        }
+    }
+    let rad = blur_radius(s.options.feather)
+    if rad > 0 && w >= 2 && h >= 2 {
+        blur_axis(s.work.view_of(), mut s.tmp.items.slice_mut(0, size), w, h, rad, true)
+        blur_axis(s.tmp.view_of(), mut s.feathered.items.slice_mut(0, size), w, h, rad, false)
+        blur_axis(s.feathered.view_of(), mut s.tmp.items.slice_mut(0, size), w, h, rad, true)
+        blur_axis(s.tmp.view_of(), mut s.feathered.items.slice_mut(0, size), w, h, rad, false)
+        return MaskFrame.new(next.width, next.height, s.feathered)
+    }
+    MaskFrame.new(next.width, next.height, s.work)
+}
+
+/// Fast C23-accelerated temporal smoothing + softness threshold + feather blur.
+pub fn MaskSmoother.apply_native(mut s: MaskSmoother, next: MaskFrame) -> MaskFrame needs { sf_io.MlRaw } {
+    let w = next.width.to_u64()
+    let h = next.height.to_u64()
+    let size = w * h
+    if w == 0 || h == 0 || size == 0 || next.alpha.len() != size {
+        return MaskFrame.empty()
+    }
+    s.ensure(w, h)
+    // First compute raw EMA into `previous` (threshold = 0).
+    let _ = sf_io.MlRaw.smooth_mask(
+        s.previous.view_of(),
+        next.alpha.view_of(),
+        mut s.work.items.slice_mut(0, size),
+        s.options.smoothing.to_f32(),
+        0.0f32,
+        s.options.softness.to_f32(),
+    )
+    for i in 0..size {
+        s.previous[i] = s.work[i]
+    }
+    // Then apply optional threshold into `work`.
+    if s.options.threshold > 0.0 {
+        let _ = sf_io.MlRaw.smooth_mask(
+            s.previous.view_of(),
+            s.previous.view_of(),
+            mut s.work.items.slice_mut(0, size),
+            1.0f32,
+            s.options.threshold.to_f32(),
+            s.options.softness.to_f32(),
+        )
+    }
+    let rad = blur_radius(s.options.feather)
+    if rad > 0 && w >= 2 && h >= 2 {
+        let _ = sf_io.MlRaw.feather_mask(
+            s.work.view_of(),
+            mut s.tmp.items.slice_mut(0, size),
+            mut s.feathered.items.slice_mut(0, size),
+            next.width,
+            next.height,
+            rad.to_u32(),
+        )
+        return MaskFrame.new(next.width, next.height, s.feathered)
+    }
+    MaskFrame.new(next.width, next.height, s.work)
+}
+
+// -- Matte planning, downsampling & byte-budgeted LRU cache -----------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct MattePlan {
+    pub fps: f64,
+    pub count: u64,
+    pub max_frames: u64,
+}
+
+pub fn plan_matte_samples(duration: f64, desired_fps: f64, bytes_per_frame: u64, max_bytes: u64) -> MattePlan {
+    let seconds = if duration.is_finite() && duration > 0.0 { duration } else { 0.0 }
+    let bpf = if bytes_per_frame == 0 { 1 } else { bytes_per_frame }
+    let budget = if max_bytes < bpf { bpf } else { max_bytes }
+    let max_frames = {
+        let mf = budget / bpf
+        if mf == 0 { 1 } else { mf }
+    }
+    if seconds <= 0.0 {
+        return MattePlan { fps: 0.0, count: 0, max_frames }
+    }
+    let fps_c = if !desired_fps.is_finite() { 24.0 } else if desired_fps < 0.5 { 0.5 } else if desired_fps > 60.0 { 60.0 } else { desired_fps }
+    let raw = (seconds * fps_c).floor().to_u64()
+    let count = if raw < 1 { 1 } else if raw > max_frames { max_frames } else { raw }
+    MattePlan { fps: count.to_f64() / seconds, count, max_frames }
+}
+
+pub fn matte_sample_index(source_time: f64, first_source_time: f64, fps: f64, count: u64) -> Option<u64> {
+    if !fps.is_finite() || fps <= 0.0 || count == 0 {
+        return .None
+    }
+    let idx = ((source_time - first_source_time) * fps).round()
+    if !idx.is_finite() {
+        return .Some(0)
+    }
+    if idx <= 0.0 {
+        .Some(0)
+    } else if idx >= (count - 1).to_f64() {
+        .Some(count - 1)
+    } else {
+        .Some(idx.to_u64())
+    }
+}
+
+@derive(Eq, Show)
+pub struct DownsampledAlpha {
+    pub width: u32,
+    pub height: u32,
+    pub alpha: Vec<u8>,
+}
+
+pub fn downsample_alpha(alpha: [f32], width: u32, height: u32, max_width: u32) -> DownsampledAlpha {
+    let sw = (if width == 0 { 1 } else { width }).to_u64()
+    let sh = (if height == 0 { 1 } else { height }).to_u64()
+    if alpha.len() != sw * sh {
+        return DownsampledAlpha { width: 0, height: 0, alpha: [] }
+    }
+    let mw = (if max_width == 0 { 1 } else { max_width }).to_u64()
+    let tw = if mw < sw { mw } else { sw }
+    if tw >= sw {
+        return DownsampledAlpha { width: sw.to_u32(), height: sh.to_u32(), alpha: mask_to_u8(alpha) }
+    }
+    let th_raw = (sh * tw + sw / 2) / sw
+    let th = if th_raw == 0 { 1 } else { th_raw }
+    let data: Vec<u8> = Vec.with_capacity(tw * th)
+    for ty in 0..th {
+        let y0 = (ty * sh) / th
+        let y1_raw = ((ty + 1) * sh) / th
+        let y1 = {
+            let lo = if y1_raw < y0 + 1 { y0 + 1 } else { y1_raw }
+            if lo > sh { sh } else { lo }
+        }
+        for tx in 0..tw {
+            let x0 = (tx * sw) / tw
+            let x1_raw = ((tx + 1) * sw) / tw
+            let x1 = {
+                let lo = if x1_raw < x0 + 1 { x0 + 1 } else { x1_raw }
+                if lo > sw { sw } else { lo }
+            }
+            let sum = 0.0
+            let cnt: u64 = 0
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    sum += clamp01(alpha[y * sw + x].to_f64())
+                    cnt += 1
+                }
+            }
+            let avg = if cnt > 0 { sum / cnt.to_f64() } else { 0.0 }
+            data.push((clamp01(avg) * 255.0).round().to_u8())
+        }
+    }
+    DownsampledAlpha { width: tw.to_u32(), height: th.to_u32(), alpha: data }
+}
+
+/// One cached 8-bit portrait matte frame indexed by quantized timestamp.
+@derive(Eq, Show)
+pub struct MatteFrame {
+    pub width: u32,
+    pub height: u32,
+    pub alpha: Vec<u8>,
+}
+
+@derive(Eq, Show)
+struct MatteCacheEntry {
+    key: u64,
+    last_used: u64,
+    frame: MatteFrame,
+}
+
+/// Time-indexed byte-budgeted LRU cache for webcam matte alpha frames.
+@derive(Eq, Show)
+pub struct MatteCache {
+    priv max_cap: u64,
+    priv used_bytes: u64,
+    priv clock: u64,
+    priv entries: Vec<MatteCacheEntry>,
+}
+
+priv fn time_key(source_time: f64) -> u64 {
+    if !source_time.is_finite() || source_time <= 0.0 {
+        0
+    } else {
+        (source_time * 1000.0).round().to_u64()
+    }
+}
+
+pub fn MatteCache.new(max_bytes: u64) -> MatteCache {
+    MatteCache { max_cap: max_bytes, used_bytes: 0, clock: 0, entries: [] }
+}
+
+/// Default preview matte cache budget (48 MiB).
+pub fn MatteCache.for_preview() -> MatteCache {
+    MatteCache.new(PREVIEW_MATTE_MAX_BYTES)
+}
+
+/// Default export matte cache budget (24 MiB).
+pub fn MatteCache.for_export() -> MatteCache {
+    MatteCache.new(EXPORT_MATTE_MAX_BYTES)
+}
+
+pub fn MatteCache.max_bytes(c: MatteCache) -> u64 { c.max_cap }
+pub fn MatteCache.byte_len(c: MatteCache) -> u64 { c.used_bytes }
+pub fn MatteCache.len(c: MatteCache) -> u64 { c.entries.len() }
+pub fn MatteCache.is_empty(c: MatteCache) -> bool { c.entries.is_empty() }
+
+pub fn MatteCache.clear(mut c: MatteCache) {
+    c.entries.clear()
+    c.used_bytes = 0
+}
+
+priv fn MatteCache.evict_one(mut c: MatteCache) -> bool {
+    if c.entries.is_empty() {
+        return false
+    }
+    let victim: u64 = 0
+    let oldest = c.entries[0].last_used
+    for i in 1..c.entries.len() {
+        if c.entries[i].last_used < oldest {
+            oldest = c.entries[i].last_used
+            victim = i
+        }
+    }
+    let removed = c.entries[victim].frame.alpha.len()
+    c.used_bytes -= removed
+    try {
+        let _ = c.entries.remove(victim)?
+        true
+    } catch {
+        std.NotFound => false,
+    }
+}
+
+/// Inserts a frame at `source_time`, evicting LRU entries as needed to stay within budget.
+/// Returns `false` if the single frame exceeds `max_bytes`.
+pub fn MatteCache.insert(mut c: MatteCache, source_time: f64, width: u32, height: u32, move alpha: Vec<u8>) -> bool {
+    let bytes = alpha.len()
+    if bytes > c.max_cap {
+        return false
+    }
+    let k = time_key(source_time)
+    // Remove existing entry for same key if present.
+    let i: u64 = 0
+    while i < c.entries.len() {
+        if c.entries[i].key == k {
+            c.used_bytes -= c.entries[i].frame.alpha.len()
+            let _ = try {
+                let _ = c.entries.remove(i)?
+                true
+            } catch {
+                std.NotFound => false,
+            }
+            break
+        }
+        i += 1
+    }
+    while c.used_bytes + bytes > c.max_cap {
+        if !c.evict_one() {
+            return false
+        }
+    }
+    c.clock += 1
+    c.used_bytes += bytes
+    c.entries.push(MatteCacheEntry {
+        key: k,
+        last_used: c.clock,
+        frame: MatteFrame { width, height, alpha },
+    })
+    true
+}
+
+/// Looks up a cached frame and marks it most-recently-used.
+pub fn MatteCache.get(mut c: MatteCache, source_time: f64) -> Option<MatteFrame> {
+    let k = time_key(source_time)
+    for i in 0..c.entries.len() {
+        if c.entries[i].key == k {
+            c.clock += 1
+            c.entries[i].last_used = c.clock
+            return .Some(c.entries[i].frame.clone())
+        }
+    }
+    .None
+}
+
+/// Looks up a cached frame without changing LRU order.
+pub fn MatteCache.peek(c: MatteCache, source_time: f64) -> Option<view MatteFrame> {
+    let k = time_key(source_time)
+    for i in 0..c.entries.len() {
+        if c.entries[i].key == k {
+            return .Some(c.entries[i].frame)
+        }
+    }
+    .None
+}

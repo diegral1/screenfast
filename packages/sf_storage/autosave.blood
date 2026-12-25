@@ -1,0 +1,112 @@
+namespace sf_storage
+
+/// Default debounce window for autosave (milliseconds).
+pub const AUTOSAVE_DELAY_MS: u64 = 600
+
+/// Pure debounced autosave state machine with serialized, newest-only snapshots.
+/// Callers drive timing with `poll_due(now_ms)` and report write outcomes via
+/// `mark_saved()` / `mark_error(message)` so storage never blocks the UI thread.
+pub struct Autosave {
+    pub delay_ms: u64,
+    pub dirty: bool,
+    pub last_edit_ms: u64,
+    pub save_status: SaveStatus,
+    pub pending: Option<sf_core.Project>,
+    pub generation: u64,
+    pub saving_generation: Option<u64>,
+}
+
+/// Creates a new autosave state machine with an explicit debounce delay in milliseconds.
+pub fn Autosave.new(delay_ms: u64) -> Autosave {
+    Autosave {
+        delay_ms,
+        dirty: false,
+        last_edit_ms: 0,
+        save_status: SaveStatus.Idle,
+        pending: .None,
+        generation: 0,
+        saving_generation: .None,
+    }
+}
+
+/// Creates a new autosave state machine with the default 600 ms debounce delay.
+pub fn Autosave.with_default_delay() -> Autosave {
+    Autosave.new(AUTOSAVE_DELAY_MS)
+}
+
+/// Marks the project dirty with the newest snapshot, replacing any older pending one.
+pub fn Autosave.mark_dirty(mut a: Autosave, project: sf_core.Project, now_ms: u64) {
+    a.pending = .Some(project.clone())
+    a.dirty = true
+    a.last_edit_ms = now_ms
+    a.generation += 1
+}
+
+priv fn saturating_add_u64(a: u64, b: u64) -> u64 {
+    if b > std.u64.MAX - a {
+        std.u64.MAX
+    } else {
+        a + b
+    }
+}
+
+/// Returns the newest pending snapshot once the debounce window has elapsed and no save is in flight.
+pub fn Autosave.poll_due(mut a: Autosave, now_ms: u64) -> Option<sf_core.Project> {
+    if !a.dirty || a.saving_generation.is_some() {
+        return .None
+    }
+    if now_ms < saturating_add_u64(a.last_edit_ms, a.delay_ms) {
+        return .None
+    }
+    a.flush()
+}
+
+/// Bypasses the debounce window and takes the newest pending snapshot immediately.
+pub fn Autosave.flush(mut a: Autosave) -> Option<sf_core.Project> {
+    if !a.dirty || a.saving_generation.is_some() {
+        return .None
+    }
+    let snapshot = a.pending.clone()
+    a.pending = .None
+    a.dirty = false
+    if snapshot.is_some() {
+        a.saving_generation = .Some(a.generation)
+        a.save_status = SaveStatus.Saving
+    }
+    snapshot
+}
+
+/// Drops any pending snapshot without writing it; an in-flight write is left alone.
+pub fn Autosave.cancel(mut a: Autosave) {
+    a.pending = .None
+    a.dirty = false
+}
+
+/// Records that the in-flight write succeeded.
+pub fn Autosave.mark_saved(mut a: Autosave) {
+    a.saving_generation = .None
+    if !a.dirty {
+        a.save_status = SaveStatus.Saved
+    }
+}
+
+/// Records that the in-flight write failed with a user-readable message.
+pub fn Autosave.mark_error(mut a: Autosave, message: str) {
+    a.saving_generation = .None
+    a.save_status = SaveStatus.Error(message.clone())
+}
+
+/// Current save status.
+pub fn Autosave.status(a: Autosave) -> SaveStatus {
+    a.save_status.clone()
+}
+
+/// True when an unsaved snapshot is queued.
+pub fn Autosave.is_dirty(a: Autosave) -> bool {
+    a.dirty
+}
+
+/// True when a write is currently in flight.
+pub fn Autosave.is_saving(a: Autosave) -> bool {
+    a.saving_generation.is_some()
+}

@@ -1,0 +1,102 @@
+namespace sf_storage
+
+priv fn invalid_telemetry(message: str) -> StorageError {
+    StorageError.InvalidTelemetry { message: message.clone() }
+}
+
+priv fn cmp_event_time(a: sf_core.TelemetryEvent, b: sf_core.TelemetryEvent) -> Ordering {
+    let ta = a.time()
+    let tb = b.time()
+    if ta < tb {
+        Ordering.Less
+    } else if ta > tb {
+        Ordering.Greater
+    } else {
+        Ordering.Equal
+    }
+}
+
+/// Validates a stored telemetry payload and sorts its events by time; incompatible payloads fail.
+pub fn parse_telemetry(bytes: [u8]) -> sf_core.TelemetryTrack fails { StorageError } {
+    let text = try {
+        std.text.from_utf8_slice(bytes)?
+    } catch {
+        _ => fail invalid_telemetry("it is not valid UTF-8"),
+    }
+    parse_telemetry_text(text)?
+}
+
+/// Validates a stored telemetry JSON string and sorts its events by time.
+pub fn parse_telemetry_text(text: str) -> sf_core.TelemetryTrack fails { StorageError } {
+    let track = try {
+        sf_core.decode_telemetry_track(text)?
+    } catch {
+        _ => fail invalid_telemetry("it is not a valid telemetry track"),
+    }
+    if track.version != 1 {
+        fail invalid_telemetry("it uses unsupported track version ${track.version}")
+    }
+    if track.width == 0 || track.height == 0 {
+        fail invalid_telemetry("the captured surface has no size")
+    }
+    for event in track.events {
+        if !event.time().is_finite() {
+            fail invalid_telemetry("an event has an invalid time")
+        }
+    }
+    track.events.sort_by { (a: sf_core.TelemetryEvent, b: sf_core.TelemetryEvent) -> Ordering =>
+        cmp_event_time(a, b)
+    }
+    track
+}
+
+priv fn strip_suffix(s: str, suffix: str) -> str {
+    if s.ends_with(suffix) {
+        s[0..(s.len() - suffix.len())].clone()
+    } else {
+        s.clone()
+    }
+}
+
+priv fn media_telemetry_path(paths: BundlePaths, asset: str) -> str {
+    let base = strip_suffix(asset, "-screen")
+    std.path.join(paths.media_dir(), "$base-telemetry.json")
+}
+
+/// Loads the telemetry track for an asset (canonical path, then legacy media-folder sidecar).
+pub fn load_telemetry(paths: BundlePaths, asset: str) -> sf_core.TelemetryTrack needs { std.sys.Fs } fails { StorageError } {
+    let canonical = paths.telemetry_path(asset)
+    let fallback = media_telemetry_path(paths, asset)
+    let has_canonical = is_regular_file(canonical) ?? false
+    let has_fallback = is_regular_file(fallback) ?? false
+    let path = if !has_canonical && has_fallback { fallback } else { canonical }
+    let bytes = read_file(path)?
+    parse_telemetry(bytes.view_of())?
+}
+
+/// Writes the telemetry track for an asset atomically to `telemetry/<asset>.json`.
+pub fn save_telemetry(paths: BundlePaths, asset: str, track: sf_core.TelemetryTrack) -> str needs { std.sys.Fs } fails { StorageError } {
+    ensure_dir(paths.telemetry_dir())?
+    let path = paths.telemetry_path(asset)
+    let encoded = sf_core.encode_telemetry_track(track)
+    write_atomic_text(path, encoded)?
+    path
+}
+
+/// Telemetry track for a screen clip, or `None` when missing/damaged (never blocks preview/export).
+pub fn telemetry_for_clip(
+    project: sf_core.Project,
+    clip_id: str,
+    paths: BundlePaths,
+) -> Option<sf_core.TelemetryTrack> needs { std.sys.Fs } {
+    let clip = project.find_clip(clip_id)?
+    if clip.kind != sf_core.ClipKind.Screen {
+        return .None
+    }
+    let media_id = clip.media_id?
+    try {
+        .Some(load_telemetry(paths, media_id)?)
+    } catch {
+        StorageError.MissingMedia { .. } | StorageError.NotFound { .. } | StorageError.Io { .. } | StorageError.Permission { .. } | StorageError.Quota | StorageError.InvalidProject { .. } | StorageError.InvalidLibrary { .. } | StorageError.InvalidTelemetry { .. } | StorageError.AlreadyExists { .. } => .None,
+    }
+}

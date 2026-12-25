@@ -1,0 +1,675 @@
+namespace sf_engine.scene
+
+pub const CAPTION_REFERENCE_WIDTH: f64 = 1920.0
+
+/// Default font size used when a caption has no style.
+pub const DEFAULT_CAPTION_SIZE: f64 = 42.0
+
+pub const CAPTION_FONT_SANS: str = r#""Geist", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif"#
+pub const CAPTION_FONT_SERIF: str = r#"ui-serif, Georgia, Cambria, "Times New Roman", serif"#
+pub const CAPTION_FONT_MONO: str = r#""Geist Mono", ui-monospace, "SF Mono", SFMono-Regular, Menlo, monospace"#
+
+/// Linear RGBA color in `[0.0, 1.0]`.
+@derive(Copy, Eq, Show)
+pub struct Rgba {
+    pub r: f32 = 0.0,
+    pub g: f32 = 0.0,
+    pub b: f32 = 0.0,
+    pub a: f32 = 1.0,
+}
+
+/// Resolved caption typography for a concrete canvas.
+@derive(Eq, Show)
+pub struct ResolvedCaptionStyle {
+    pub font: sf_core.CaptionFont = sf_core.CaptionFont.Sans,
+    pub size: f64 = 42.0,
+    pub position: sf_core.CaptionPosition = sf_core.CaptionPosition.Bottom,
+    pub highlight_word: bool = true,
+    pub font_family: str = r#""Geist", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif"#,
+    pub font_weight: u32 = 600,
+    pub text_color: Option<Rgba> = .None,
+    pub outline_color: Option<Rgba> = .None,
+    pub outline_width: f64 = 0.0,
+    pub background_color: Option<Rgba> = .None,
+    pub background_opacity: Option<f64> = .None,
+    pub background_radius: Option<f64> = .None,
+    pub highlight_color: Option<Rgba> = .None,
+    pub margin: f64 = 48.0,
+}
+
+pub fn ResolvedCaptionStyle.default() -> ResolvedCaptionStyle {
+    ResolvedCaptionStyle {
+        font: sf_core.CaptionFont.Sans,
+        size: DEFAULT_CAPTION_SIZE,
+        position: sf_core.CaptionPosition.Bottom,
+        highlight_word: true,
+        font_family: CAPTION_FONT_SANS,
+        font_weight: 600,
+        text_color: .None,
+        outline_color: .None,
+        outline_width: 0.0,
+        background_color: .None,
+        background_opacity: .None,
+        background_radius: .None,
+        highlight_color: .None,
+        margin: sf_core.DEFAULT_CAPTION_MARGIN,
+    }
+}
+
+priv fn hex_nibble(b: u8) -> Option<u32> {
+    let c0: u8 = '0'
+    let c9: u8 = '9'
+    let ca: u8 = 'a'
+    let cf: u8 = 'f'
+    let cA: u8 = 'A'
+    let cF: u8 = 'F'
+    if b >= c0 && b <= c9 {
+        .Some((b - c0).to_u32())
+    } else if b >= ca && b <= cf {
+        .Some((b - ca + 10).to_u32())
+    } else if b >= cA && b <= cF {
+        .Some((b - cA + 10).to_u32())
+    } else {
+        .None
+    }
+}
+
+priv fn parse_hex_color(value: str) -> Option<Rgba> {
+    let trimmed = value.trim()
+    let hash: u8 = '#'
+    if trimmed.is_empty() || trimmed.byte(0) != hash {
+        return .None
+    }
+    let hex_len = trimmed.len() - 1
+    if hex_len == 3 || hex_len == 4 {
+        let .Some(r) = hex_nibble(trimmed.byte(1)) else { return .None }
+        let .Some(g) = hex_nibble(trimmed.byte(2)) else { return .None }
+        let .Some(b) = hex_nibble(trimmed.byte(3)) else { return .None }
+        let a: u32 = if hex_len == 4 {
+            let .Some(av) = hex_nibble(trimmed.byte(4)) else { return .None }
+            av * 17
+        } else {
+            255
+        }
+        return .Some(Rgba {
+            r: (r * 17).to_f32() / 255.0,
+            g: (g * 17).to_f32() / 255.0,
+            b: (b * 17).to_f32() / 255.0,
+            a: a.to_f32() / 255.0,
+        })
+    }
+    if hex_len == 6 || hex_len == 8 {
+        let .Some(r0) = hex_nibble(trimmed.byte(1)) else { return .None }
+        let .Some(r1) = hex_nibble(trimmed.byte(2)) else { return .None }
+        let .Some(g0) = hex_nibble(trimmed.byte(3)) else { return .None }
+        let .Some(g1) = hex_nibble(trimmed.byte(4)) else { return .None }
+        let .Some(b0) = hex_nibble(trimmed.byte(5)) else { return .None }
+        let .Some(b1) = hex_nibble(trimmed.byte(6)) else { return .None }
+        let a: u32 = if hex_len == 8 {
+            let .Some(a0) = hex_nibble(trimmed.byte(7)) else { return .None }
+            let .Some(a1) = hex_nibble(trimmed.byte(8)) else { return .None }
+            a0 * 16 + a1
+        } else {
+            255
+        }
+        return .Some(Rgba {
+            r: (r0 * 16 + r1).to_f32() / 255.0,
+            g: (g0 * 16 + g1).to_f32() / 255.0,
+            b: (b0 * 16 + b1).to_f32() / 255.0,
+            a: a.to_f32() / 255.0,
+        })
+    }
+    .None
+}
+
+priv fn caption_font_stack(font: sf_core.CaptionFont) -> str {
+    match font {
+        .Sans => CAPTION_FONT_SANS,
+        .Serif => CAPTION_FONT_SERIF,
+        .Mono => CAPTION_FONT_MONO,
+    }
+}
+
+priv fn caption_font_weight(font: sf_core.CaptionFont) -> u32 {
+    match font {
+        .Sans => 600,
+        .Mono => 600,
+        .Serif => 500,
+    }
+}
+
+priv fn parse_opt_hex(opt: Option<str>) -> Option<Rgba> {
+    match opt {
+        .Some(s) => parse_hex_color(s),
+        .None => .None,
+    }
+}
+
+/// Resolves a caption's optional style into concrete layout values for the canvas width and scale.
+pub fn resolve_caption_style(
+    caption: sf_core.Caption,
+    reference_width: f64,
+    scale: f64,
+) -> ResolvedCaptionStyle {
+    let base = match caption.style {
+        .Some(s) => s.clone(),
+        .None => {
+            let d = sf_core.CaptionStyle.default()
+            d.size = DEFAULT_CAPTION_SIZE
+            d
+        }
+    }
+    let width_scale = std.f64.max(reference_width, 0.01) / CAPTION_REFERENCE_WIDTH
+    let user_scale = clamp(scale, 0.1, 4.0)
+    let placement_scale = match caption.placement() {
+        .Some(p) => p.scale,
+        .None => 1.0,
+    }
+    let px_scale = width_scale * user_scale * placement_scale
+    let weight = match base.font_weight {
+        .Some(w) if w >= 100 && w <= 900 => w,
+        _ => caption_font_weight(base.font),
+    }
+    let outline_width = match base.outline_width {
+        .Some(w) if w.is_finite() => clamp(w, 0.0, 64.0) * px_scale,
+        _ => 0.0,
+    }
+    let bg_opacity: Option<f64> = match base.background_opacity {
+        .Some(o) if o.is_finite() => .Some(clamp(o, 0.0, 1.0)),
+        _ => .None,
+    }
+    let bg_radius: Option<f64> = match base.background_radius {
+        .Some(r) if r.is_finite() => .Some(clamp(r, 0.0, 4096.0) * px_scale),
+        _ => .None,
+    }
+    ResolvedCaptionStyle {
+        font: base.font,
+        size: std.f64.max(clamp(base.size, 8.0, 400.0) * px_scale, 6.0),
+        position: base.position,
+        highlight_word: base.highlight_word,
+        font_family: caption_font_stack(base.font),
+        font_weight: weight,
+        text_color: parse_opt_hex(base.text_color),
+        outline_color: parse_opt_hex(base.outline_color),
+        outline_width,
+        background_color: parse_opt_hex(base.background_color),
+        background_opacity: bg_opacity,
+        background_radius: bg_radius,
+        highlight_color: parse_opt_hex(base.highlight_color),
+        margin: base.margin_value() * width_scale,
+    }
+}
+
+/// CSS/Canvas font shorthand for a resolved caption style.
+pub fn caption_font(style: ResolvedCaptionStyle) -> str {
+    let sz = format_px(style.size)
+    "${style.font_weight} ${sz}px ${style.font_family}"
+}
+
+/// A measured token inside a caption line.
+@derive(Eq, Show)
+pub struct CaptionToken {
+    pub text: str = "",
+    pub start: f64 = 0.0,
+    pub end: f64 = 0.0,
+    pub word_index: i32 = -1,
+    pub x: f64 = 0.0,
+    pub width: f64 = 0.0,
+}
+
+/// One wrapped caption line.
+@derive(Eq, Show)
+pub struct CaptionLine {
+    pub tokens: Vec<CaptionToken>,
+    pub width: f64 = 0.0,
+}
+
+pub fn CaptionLine.default() -> CaptionLine {
+    CaptionLine { tokens: [], width: 0.0 }
+}
+
+/// A laid-out caption block, including the plate padding.
+@derive(Eq)
+pub struct CaptionBlock {
+    pub caption: sf_core.Caption,
+    pub style: ResolvedCaptionStyle,
+    pub lines: Vec<CaptionLine>,
+    pub x: f64 = 0.0,
+    pub y: f64 = 0.0,
+    pub width: f64 = 0.0,
+    pub height: f64 = 0.0,
+    pub padding_x: f64 = 0.0,
+    pub padding_y: f64 = 0.0,
+    pub line_height: f64 = 0.0,
+    pub radius: f64 = 0.0,
+}
+
+/// Options for `layout_caption_blocks` (measure callback passed separately).
+@derive(Copy, Eq, Show)
+pub struct CaptionLayoutOptions {
+    pub canvas_width: f64 = 1920.0,
+    pub canvas_height: f64 = 1080.0,
+    pub scale: f64 = 1.0,
+    pub max_width_ratio: f64 = 0.8,
+    pub safe_margin_x: f64 = 0.06,
+    pub safe_margin_y: f64 = 0.08,
+    pub max_lines: u64 = 3,
+}
+
+pub fn CaptionLayoutOptions.default(canvas_width: f64, canvas_height: f64) -> CaptionLayoutOptions {
+    CaptionLayoutOptions {
+        canvas_width,
+        canvas_height,
+        scale: 1.0,
+        max_width_ratio: 0.8,
+        safe_margin_x: 0.06,
+        safe_margin_y: 0.08,
+        max_lines: 3,
+    }
+}
+
+/// Captions visible at `time` (`start <= t < end`), in project order.
+pub fn captions_at(captions: [sf_core.Caption], time: f64) -> Vec<sf_core.Caption> {
+    let out: Vec<sf_core.Caption> = []
+    for c in captions {
+        if time >= c.start && time < c.end {
+            out.push(c.clone())
+        }
+    }
+    out
+}
+
+/// First active caption, for callers that only need one.
+pub fn caption_at(captions: [sf_core.Caption], time: f64) -> Option<sf_core.Caption> {
+    for c in captions {
+        if time >= c.start && time < c.end {
+            return .Some(c.clone())
+        }
+    }
+    .None
+}
+
+/// Index of the word being spoken at `time`, or `-1` between words.
+pub fn active_word_index(caption: sf_core.Caption, time: f64) -> i32 {
+    let words = caption.words.view_of()
+    let lo: u64 = 0
+    let hi: u64 = words.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if words[mid].start <= time {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo == 0 {
+        return -1
+    }
+    let result: i32 = -1
+    let i = lo - 1
+    loop {
+        let word = words[i]
+        if word.start <= time && time < word.end {
+            result = i.to_i32()
+        }
+        if i == 0 || words[i - 1].end <= time {
+            break
+        }
+        i -= 1
+    }
+    result
+}
+
+/// Index of the word to paint in the karaoke highlight color at `time` (`-1` when off).
+pub fn highlighted_word_index(caption: sf_core.Caption, time: f64, highlight_word: bool) -> i32 {
+    if highlight_word {
+        active_word_index(caption, time)
+    } else {
+        -1
+    }
+}
+
+/// Entrance/exit alpha for one caption.
+pub fn caption_fade_alpha(caption: sf_core.Caption, time: f64, fade: f64) -> f64 {
+    if time < caption.start || time >= caption.end {
+        return 0.0
+    }
+    let duration = std.f64.max(caption.end - caption.start, 0.0)
+    if duration <= 0.0 {
+        return 0.0
+    }
+    let ramp = clamp(fade, 0.0, duration * 0.5)
+    if ramp <= 0.0001 {
+        return 1.0
+    }
+    let fade_in = smoothstep(caption.start, caption.start + ramp, time)
+    let fade_out = 1.0 - smoothstep(caption.end - ramp, caption.end, time)
+    clamp(std.f64.min(fade_in, fade_out), 0.0, 1.0)
+}
+
+/// Combined opacity for overlapping captions (the most transparent wins).
+pub fn captions_opacity_at(captions: [sf_core.Caption], time: f64, fade: f64) -> f64 {
+    let opacity = 1.0
+    for c in captions {
+        opacity = std.f64.min(opacity, caption_fade_alpha(c, time, fade))
+    }
+    opacity
+}
+
+priv struct RawCaptionToken {
+    pub text: str,
+    pub start: f64,
+    pub end: f64,
+    pub word_index: i32,
+}
+
+priv fn fallback_text(caption: sf_core.Caption) -> str {
+    if caption.text.trim().is_empty() {
+        let parts: Vec<str> = []
+        for wd in caption.words {
+            parts.push(wd.text.clone())
+        }
+        std.text.join(parts, " ")
+    } else {
+        caption.text.clone()
+    }
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    let sp: u8 = ' '
+    let tb: u8 = '\t'
+    let cr: u8 = '\r'
+    let nl: u8 = '\n'
+    b == sp || b == tb || b == cr || b == nl
+}
+
+priv fn split_ws_tokens(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        while i < n && is_ascii_ws(s.byte(i)) {
+            i += 1
+        }
+        let start = i
+        while i < n && !is_ascii_ws(s.byte(i)) {
+            i += 1
+        }
+        if i > start {
+            out.push(s[start..i].clone())
+        }
+    }
+    out
+}
+
+priv fn paragraph_tokens(caption: sf_core.Caption) -> Vec<Vec<RawCaptionToken>> {
+    let text = fallback_text(caption)
+    let word_cursor: u64 = 0
+    let paragraphs: Vec<Vec<RawCaptionToken>> = []
+    let paras = text.split("\n")
+    let words = caption.words.view_of()
+    for p in paras {
+        let line_s = p.trim_end()
+        let toks = split_ws_tokens(line_s)
+        let row: Vec<RawCaptionToken> = []
+        for wtext in toks {
+            if word_cursor < words.len() {
+                let entry = words[word_cursor]
+                row.push(RawCaptionToken {
+                    text: wtext.clone(),
+                    start: entry.start,
+                    end: entry.end,
+                    word_index: word_cursor.to_i32(),
+                })
+                word_cursor += 1
+            } else {
+                row.push(RawCaptionToken {
+                    text: wtext.clone(),
+                    start: caption.start,
+                    end: caption.end,
+                    word_index: -1,
+                })
+            }
+        }
+        if !row.is_empty() {
+            paragraphs.push(row)
+        }
+    }
+    paragraphs
+}
+
+priv fn append_token(mut line: CaptionLine, token: RawCaptionToken, x: f64, width: f64) {
+    line.tokens.push(CaptionToken {
+        text: token.text.clone(),
+        start: token.start,
+        end: token.end,
+        word_index: token.word_index,
+        x,
+        width,
+    })
+    line.width = x + width
+}
+
+priv fn append_ellipsis(
+    mut line: CaptionLine,
+    style: ResolvedCaptionStyle,
+    measure: (str, ResolvedCaptionStyle) -> f64,
+) {
+    let ell = "…"
+    let width = measure(ell, style)
+    let space = if line.tokens.is_empty() { 0.0 } else { measure(" ", style) }
+    let x = line.width + space
+    let end = if line.tokens.is_empty() {
+        0.0
+    } else {
+        line.tokens[line.tokens.len() - 1].end
+    }
+    line.tokens.push(CaptionToken {
+        text: ell,
+        start: end,
+        end,
+        word_index: -1,
+        x,
+        width,
+    })
+    line.width = x + width
+}
+
+/// Wraps one caption into at most `max_lines` measured lines, preserving word timings for karaoke.
+pub fn layout_caption_lines(
+    caption: sf_core.Caption,
+    style: ResolvedCaptionStyle,
+    max_width: f64,
+    max_lines: u64,
+    measure_text: (str, ResolvedCaptionStyle) -> f64,
+) -> Vec<CaptionLine> {
+    let limit = std.num.max(max_lines, 1)
+    let width_limit = std.f64.max(max_width, 1.0)
+    let space_width = measure_text(" ", style)
+    let lines: Vec<CaptionLine> = []
+    let line = CaptionLine.default()
+    let paragraphs = paragraph_tokens(caption)
+    for para in paragraphs {
+        for token in para {
+            let width = measure_text(token.text, style)
+            if !line.tokens.is_empty() && line.width + space_width + width > width_limit {
+                lines.push(std.mem.replace(mut line, CaptionLine.default()))
+            }
+            let x = if line.tokens.is_empty() { 0.0 } else { line.width + space_width }
+            append_token(mut line, token, x, width)
+        }
+        if !line.tokens.is_empty() {
+            lines.push(std.mem.replace(mut line, CaptionLine.default()))
+        }
+    }
+    if !line.tokens.is_empty() {
+        lines.push(line)
+    }
+    if lines.len() > limit {
+        lines.truncate(limit)
+        if lines.len() > 0 {
+            let last_i = lines.len() - 1
+            append_ellipsis(mut lines[last_i], style, measure_text)
+        }
+    }
+    lines
+}
+
+priv fn cmp_f64_total(a: f64, b: f64) -> Ordering {
+    if a < b {
+        .Less
+    } else if a > b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+/// Lays out every active caption into non-overlapping blocks.
+pub fn layout_caption_blocks(
+    captions: [sf_core.Caption],
+    options: CaptionLayoutOptions,
+    measure_text: (str, ResolvedCaptionStyle) -> f64,
+) -> Vec<CaptionBlock> {
+    let cw = std.f64.max(options.canvas_width, 1.0)
+    let ch = std.f64.max(options.canvas_height, 1.0)
+    let safe_x = clamp(options.safe_margin_x, 0.0, 0.45) * cw
+    let safe_y = clamp(options.safe_margin_y, 0.0, 0.45) * ch
+    let max_width = std.f64.max(
+        std.f64.min(cw * clamp(options.max_width_ratio, 0.1, 1.0), cw - safe_x * 2.0),
+        1.0,
+    )
+    let max_lines = std.num.max(options.max_lines, 1)
+    let blocks: Vec<CaptionBlock> = []
+    for caption in captions {
+        let style = resolve_caption_style(caption, cw, options.scale)
+        let padding_x = style.size * 0.55
+        let padding_y = style.size * 0.28
+        let line_height = style.size * 1.32
+        let lines = layout_caption_lines(caption, style, max_width - padding_x * 2.0, max_lines, measure_text)
+        if lines.is_empty() {
+            continue
+        }
+        let max_line_w = 0.0
+        for ln in lines {
+            max_line_w = std.f64.max(max_line_w, ln.width)
+        }
+        let width = std.f64.min(max_width, max_line_w + style.size * 1.1)
+        let height = lines.len().to_f64() * line_height + padding_y * 2.0
+        let radius = style.background_radius ?? std.f64.min(style.size * 0.55, height * 0.4)
+        blocks.push(CaptionBlock {
+            caption: caption.clone(),
+            style,
+            lines,
+            x: 0.0,
+            y: 0.0,
+            width,
+            height,
+            padding_x,
+            padding_y,
+            line_height,
+            radius,
+        })
+    }
+
+    for i in 0..blocks.len() {
+        if blocks[i].caption.placement() is .Some(p) {
+            let bw = blocks[i].width
+            let bh = blocks[i].height
+            let min_x = std.f64.min(safe_x, std.f64.max(cw - bw, 0.0))
+            let max_x = std.f64.max(cw - safe_x - bw, min_x)
+            let min_y = std.f64.min(safe_y, std.f64.max(ch - bh, 0.0))
+            let max_y = std.f64.max(ch - safe_y - bh, min_y)
+            blocks[i].x = clamp(p.x * cw - bw / 2.0, min_x, max_x)
+            blocks[i].y = clamp(p.y * ch - bh / 2.0, min_y, max_y)
+        }
+    }
+
+    let row0: Vec<u64> = []
+    let row1: Vec<u64> = []
+    let row2: Vec<u64> = []
+    for i in 0..blocks.len() {
+        if blocks[i].caption.placement() is .None {
+            let (_, ay) = blocks[i].style.position.anchor()
+            let row = std.f64.round(ay * 2.0).to_u64()
+            if row == 0 {
+                row0.push(i)
+            } else if row == 1 {
+                row1.push(i)
+            } else {
+                row2.push(i)
+            }
+        }
+    }
+
+    let gap = std.f64.max(ch * 0.012, 0.0)
+    for row in 0..3 {
+        let indices = if row == 0 {
+            row0
+        } else if row == 1 {
+            row1
+        } else {
+            row2
+        }
+        if indices.is_empty() {
+            continue
+        }
+        // Simple insertion sort (typically 1..5 captions)
+        for i in 1..indices.len() {
+            let key = indices[i]
+            let j = i
+            while j > 0 {
+                let prev = indices[j - 1]
+                let ord_start = cmp_f64_total(blocks[prev].caption.start, blocks[key].caption.start)
+                let after = if ord_start == .Greater {
+                    true
+                } else if ord_start == .Equal {
+                    cmp_f64_total(blocks[prev].caption.end, blocks[key].caption.end) == .Greater
+                } else {
+                    false
+                }
+                if after {
+                    indices[j] = prev
+                    j -= 1
+                } else {
+                    break
+                }
+            }
+            indices[j] = key
+        }
+        let total = 0.0
+        for idx in indices {
+            total = total + blocks[idx].height
+        }
+        if indices.len() > 1 {
+            total = total + gap * (indices.len() - 1).to_f64()
+        }
+        let edge_inset_y = if row == 0 {
+            clamp(blocks[indices[0]].style.margin, 0.0, ch)
+        } else if row == 2 {
+            clamp(blocks[indices[indices.len() - 1]].style.margin, 0.0, ch)
+        } else {
+            0.0
+        }
+        let y = if row == 0 {
+            edge_inset_y
+        } else if row == 1 {
+            std.f64.max((ch - total) / 2.0, 0.0)
+        } else {
+            std.f64.max(ch - edge_inset_y - total, 0.0)
+        }
+        for idx in indices {
+            let inset_x = clamp(blocks[idx].style.margin, 0.0, cw)
+            let (ax, _) = blocks[idx].style.position.anchor()
+            blocks[idx].x = anchored_x(cw, blocks[idx].width, ax, inset_x)
+            blocks[idx].y = y
+            y = y + blocks[idx].height + gap
+        }
+    }
+    blocks
+}
+
+/// Font shorthand for a block, used by the Canvas2D rasterizer.
+pub fn caption_block_font(block: CaptionBlock) -> str {
+    caption_font(block.style)
+}

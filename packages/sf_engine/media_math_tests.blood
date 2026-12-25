@@ -1,0 +1,427 @@
+namespace sf_engine.media_math_tests
+
+priv fn f32_to_f64(values: Vec<f32>) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for value in values {
+        out.push(value.to_f64())
+    }
+    out
+}
+
+test "media frameMath golden cases" {
+    provide { std.sys.Host } {
+        let fixture = sf_engine.golden.load_fixture("media-frameMath")?
+        assert fixture.len() == 4
+
+        let bytes_case = sf_engine.golden.find_case(fixture, "bytes") ?? std.json.Value.Null
+        let bytes_input = sf_engine.golden.field_or(bytes_case, "input")
+        let bytes_expected = sf_engine.golden.field_or(bytes_case, "output")
+        let bytes_actual: Vec<u64> = []
+        for i in 0..bytes_input.len() {
+            let pair = sf_engine.golden.at_or(bytes_input, i)
+            let width = sf_engine.golden.number(sf_engine.golden.at_or(pair, 0), 0.0).to_u64()
+            let height = sf_engine.golden.number(sf_engine.golden.at_or(pair, 1), 0.0).to_u64()
+            bytes_actual.push(sf_engine.media_math.estimate_frame_bytes(width, height))
+        }
+        sf_engine.golden.check_json(
+            "frameMath.bytes",
+            sf_engine.golden.to_json_value(bytes_actual),
+            bytes_expected,
+        )
+
+        let covers_case = sf_engine.golden.find_case(fixture, "covers") ?? std.json.Value.Null
+        let covers_input = sf_engine.golden.field_or(covers_case, "input")
+        let covers_expected = sf_engine.golden.field_or(covers_case, "output")
+        let frame_value = sf_engine.golden.field_or(covers_input, "frame")
+        let frame = sf_engine.media_math.FrameSpan {
+            timestamp: sf_engine.golden.number(
+                sf_engine.golden.field_or(frame_value, "timestamp"),
+                0.0,
+            ),
+            duration: sf_engine.golden.number(
+                sf_engine.golden.field_or(frame_value, "duration"),
+                0.0,
+            ),
+        }
+        let times = sf_engine.golden.field_or(covers_input, "times")
+        let covers_actual: Vec<bool> = []
+        for i in 0..times.len() {
+            let time = sf_engine.golden.number(sf_engine.golden.at_or(times, i), 0.0)
+            covers_actual.push(sf_engine.media_math.frame_covers(frame, time))
+        }
+        sf_engine.golden.check_json(
+            "frameMath.covers",
+            sf_engine.golden.to_json_value(covers_actual),
+            covers_expected,
+        )
+
+        let time_case = sf_engine.golden.find_case(fixture, "time") ?? std.json.Value.Null
+        let time_input = sf_engine.golden.field_or(time_case, "input")
+        let time_expected = sf_engine.golden.field_or(time_case, "output")
+        let time_values = sf_engine.golden.field_or(time_input, "times")
+        let clamp_actual: Vec<f64> = []
+        for i in 0..time_values.len() {
+            let entry = sf_engine.golden.at_or(time_values, i)
+            let time = if entry.is_null() {
+                std.f64.NAN
+            } else {
+                sf_engine.golden.number(entry, 0.0)
+            }
+            clamp_actual.push(sf_engine.media_math.clamp_time(time, 10.0))
+        }
+        sf_engine.golden.check_json(
+            "frameMath.clamp",
+            sf_engine.golden.to_json_value(clamp_actual),
+            sf_engine.golden.field_or(time_expected, "clamp"),
+        )
+        let clamp_zero = sf_engine.golden.number(
+            sf_engine.golden.field_or(time_expected, "clampZero"),
+            0.0,
+        )
+        assert sf_engine.media_math.clamp_time(5.0, 0.0) == clamp_zero
+
+        let frame_time_actual: Vec<f64> = []
+        frame_time_actual.push(sf_engine.media_math.frame_time_for(1.02, .Some(30.0)))
+        frame_time_actual.push(sf_engine.media_math.frame_time_for(1.02, .None))
+        frame_time_actual.push(sf_engine.media_math.frame_time_for(-1.0, .Some(30.0)))
+        sf_engine.golden.check_json(
+            "frameMath.frameTime",
+            sf_engine.golden.to_json_value(frame_time_actual),
+            sf_engine.golden.field_or(time_expected, "frameTime"),
+        )
+
+        let prefetch_actual = sf_engine.media_math.plan_prefetch_times(1.0 / 30.0, 30.0, 3)
+        sf_engine.golden.check_json(
+            "frameMath.prefetch",
+            sf_engine.golden.to_json_value(prefetch_actual),
+            sf_engine.golden.field_or(time_expected, "prefetch"),
+        )
+
+        let empty_actual: Vec<Vec<f64>> = []
+        empty_actual.push(sf_engine.media_math.plan_prefetch_times(0.0, 0.0, 5))
+        empty_actual.push(sf_engine.media_math.plan_prefetch_times(0.0, 30.0, 0))
+        sf_engine.golden.check_json(
+            "frameMath.empty",
+            sf_engine.golden.to_json_value(empty_actual),
+            sf_engine.golden.field_or(time_expected, "empty"),
+        )
+
+        let keys_case = sf_engine.golden.find_case(fixture, "keys") ?? std.json.Value.Null
+        let keys_input = sf_engine.golden.field_or(keys_case, "input")
+        let keys_expected = sf_engine.golden.field_or(keys_case, "output")
+        let assets = sf_engine.golden.field_or(keys_input, "asset")
+        let key_times = sf_engine.golden.field_or(keys_input, "time")
+        let asset_a = sf_engine.golden.text(sf_engine.golden.at_or(assets, 0), "")
+        let asset_b = sf_engine.golden.text(sf_engine.golden.at_or(assets, 1), "")
+        let time_a = sf_engine.golden.number(sf_engine.golden.at_or(key_times, 0), 0.0)
+        let time_b = sf_engine.golden.number(sf_engine.golden.at_or(key_times, 1), 0.0)
+        assert sf_engine.media_math.frame_key(asset_a, time_a)
+            == sf_engine.golden.text(sf_engine.golden.field_or(keys_expected, "a"), "")
+        assert sf_engine.media_math.frame_key(asset_a, time_b)
+            == sf_engine.golden.text(sf_engine.golden.field_or(keys_expected, "aOne"), "")
+        assert sf_engine.media_math.frame_key(asset_b, time_b)
+            == sf_engine.golden.text(sf_engine.golden.field_or(keys_expected, "bOne"), "")
+
+        let sampled = sf_engine.media_math.FrameSpan { timestamp: 1.0, duration: 1.0 / 30.0 }
+        assert sf_engine.media_math.frame_covers(sampled, 1.0 + 1.0 / 60.0)
+        assert !sf_engine.media_math.frame_covers(sampled, 1.1)
+        assert sf_engine.media_math.preview_lead_secs(60.0, 48) - 0.8 < 1e-9
+        assert sf_engine.media_math.preview_lead_secs(10.0, 12) - 1.15 < 1e-9
+        let window = sf_engine.media_math.protected_window(5.0, 1.15)
+        assert (window.0 - 4.94).abs() < 1e-9
+        assert (window.1 - 6.15).abs() < 1e-9
+    }
+}
+
+test "media filmstripMath golden cases" {
+    provide { std.sys.Host } {
+        let fixture = sf_engine.golden.load_fixture("media-filmstripMath")?
+        assert fixture.len() == 4
+
+        let default_case = sf_engine.golden.find_case(fixture, "default") ?? std.json.Value.Null
+        let default_input = sf_engine.golden.field_or(default_case, "input")
+        let default_duration = sf_engine.golden.number(
+            sf_engine.golden.field_or(default_input, "duration"),
+            0.0,
+        )
+        sf_engine.golden.check_json(
+            "filmstrip.default",
+            sf_engine.golden.to_json_value(
+                sf_engine.media_math.plan_filmstrip_times(default_duration, .None, .None),
+            ),
+            sf_engine.golden.field_or(default_case, "output"),
+        )
+
+        let count_case = sf_engine.golden.find_case(fixture, "count") ?? std.json.Value.Null
+        let count_input = sf_engine.golden.field_or(count_case, "input")
+        let count_duration = sf_engine.golden.number(
+            sf_engine.golden.field_or(count_input, "duration"),
+            0.0,
+        )
+        let count_value = sf_engine.golden.unsigned(
+            sf_engine.golden.field_or(count_input, "count"),
+            0,
+        )
+        sf_engine.golden.check_json(
+            "filmstrip.count",
+            sf_engine.golden.to_json_value(
+                sf_engine.media_math.plan_filmstrip_times(
+                    count_duration,
+                    .Some(count_value),
+                    .None,
+                ),
+            ),
+            sf_engine.golden.field_or(count_case, "output"),
+        )
+
+        let interval_case = sf_engine.golden.find_case(fixture, "interval") ?? std.json.Value.Null
+        let interval_input = sf_engine.golden.field_or(interval_case, "input")
+        let interval_duration = sf_engine.golden.number(
+            sf_engine.golden.field_or(interval_input, "duration"),
+            0.0,
+        )
+        let interval_value = sf_engine.golden.number(
+            sf_engine.golden.field_or(interval_input, "interval"),
+            0.0,
+        )
+        sf_engine.golden.check_json(
+            "filmstrip.interval",
+            sf_engine.golden.to_json_value(
+                sf_engine.media_math.plan_filmstrip_times(
+                    interval_duration,
+                    .None,
+                    .Some(interval_value),
+                ),
+            ),
+            sf_engine.golden.field_or(interval_case, "output"),
+        )
+
+        let edge_case = sf_engine.golden.find_case(fixture, "capsAndEdges")
+            ?? std.json.Value.Null
+        let edge_input = sf_engine.golden.field_or(edge_case, "input")
+        let edge_output = sf_engine.golden.field_or(edge_case, "output")
+        let durations = sf_engine.golden.field_or(edge_input, "duration")
+        let capped = sf_engine.media_math.plan_filmstrip_times(
+            sf_engine.golden.number(sf_engine.golden.at_or(durations, 0), 0.0),
+            .None,
+            .None,
+        )
+        sf_engine.golden.check_json(
+            "filmstrip.capped",
+            sf_engine.golden.to_json_value(capped),
+            sf_engine.golden.field_or(edge_output, "capped"),
+        )
+        let capped_len = sf_engine.golden.to_json_value(capped.len())
+        let expected_max = sf_engine.golden.field_or(edge_output, "maxFrames")
+        assert sf_engine.golden.json_matches(capped_len, expected_max)
+        sf_engine.golden.check_json(
+            "filmstrip.inside",
+            sf_engine.golden.to_json_value(
+                sf_engine.media_math.plan_filmstrip_times(
+                    sf_engine.golden.number(sf_engine.golden.at_or(durations, 1), 0.0),
+                    .Some(50),
+                    .None,
+                ),
+            ),
+            sf_engine.golden.field_or(edge_output, "inside"),
+        )
+        sf_engine.golden.check_json(
+            "filmstrip.zero",
+            sf_engine.golden.to_json_value(
+                sf_engine.media_math.plan_filmstrip_times(
+                    sf_engine.golden.number(sf_engine.golden.at_or(durations, 2), 0.0),
+                    .None,
+                    .None,
+                ),
+            ),
+            sf_engine.golden.field_or(edge_output, "zero"),
+        )
+        sf_engine.golden.check_json(
+            "filmstrip.negative",
+            sf_engine.golden.to_json_value(
+                sf_engine.media_math.plan_filmstrip_times(
+                    sf_engine.golden.number(sf_engine.golden.at_or(durations, 3), 0.0),
+                    .None,
+                    .None,
+                ),
+            ),
+            sf_engine.golden.field_or(edge_output, "negative"),
+        )
+    }
+}
+
+test "media waveformMath golden cases" {
+    provide { std.sys.Host } {
+        let fixture = sf_engine.golden.load_fixture("media-waveformMath")?
+        assert fixture.len() == 3
+
+        let ranges_case = sf_engine.golden.find_case(fixture, "ranges") ?? std.json.Value.Null
+        let ranges_input = sf_engine.golden.field_or(ranges_case, "input")
+        let ranges_actual: Vec<sf_engine.media_math.PeakRange> = []
+        for i in 0..ranges_input.len() {
+            let entry = sf_engine.golden.at_or(ranges_input, i)
+            let duration = sf_engine.golden.number(sf_engine.golden.at_or(entry, 0), 0.0)
+            let start = if entry.len() >= 3 {
+                sf_engine.golden.number(sf_engine.golden.at_or(entry, 1), 0.0)
+            } else {
+                0.0
+            }
+            let end = if entry.len() >= 3 {
+                sf_engine.golden.number(sf_engine.golden.at_or(entry, 2), 0.0)
+            } else {
+                duration
+            }
+            ranges_actual.push(sf_engine.media_math.normalize_peak_range(duration, start, end))
+        }
+        sf_engine.golden.check_json(
+            "waveform.ranges",
+            sf_engine.golden.to_json_value(ranges_actual),
+            sf_engine.golden.field_or(ranges_case, "output"),
+        )
+
+        let buckets_case = sf_engine.golden.find_case(fixture, "buckets") ?? std.json.Value.Null
+        let buckets_input = sf_engine.golden.field_or(buckets_case, "input")
+        let buckets_output = sf_engine.golden.field_or(buckets_case, "output")
+        let buckets_actual: Vec<u64> = []
+        for i in 0..buckets_input.len() {
+            let duration = sf_engine.golden.number(
+                sf_engine.golden.at_or(buckets_input, i),
+                0.0,
+            )
+            buckets_actual.push(sf_engine.media_math.default_peak_buckets(duration))
+        }
+        sf_engine.golden.check_json(
+            "waveform.buckets",
+            sf_engine.golden.to_json_value(buckets_actual),
+            sf_engine.golden.field_or(buckets_output, "counts"),
+        )
+        assert sf_engine.media_math.MIN_PEAK_BUCKETS
+            == sf_engine.golden.unsigned(sf_engine.golden.field_or(buckets_output, "min"), 0)
+        assert sf_engine.media_math.MAX_PEAK_BUCKETS
+            == sf_engine.golden.unsigned(sf_engine.golden.field_or(buckets_output, "max"), 0)
+
+        let acc_case = sf_engine.golden.find_case(fixture, "accumulate")
+            ?? std.json.Value.Null
+        let acc_output = sf_engine.golden.field_or(acc_case, "output")
+
+        let single = sf_engine.media_math.PeakAccumulator.new(0.0, 1.0, 4, 4)
+        let single_samples: [f32; 4] = [1.0, -1.0, 0.5, -0.5]
+        single.push_interleaved(single_samples, 1, 0.0)
+        sf_engine.golden.check_json(
+            "waveform.single",
+            sf_engine.golden.to_json_value(f32_to_f64(single.finish())),
+            sf_engine.golden.field_or(acc_output, "single"),
+        )
+
+        let chunks = sf_engine.media_math.PeakAccumulator.new(0.0, 1.0, 4, 4)
+        let chunk_a: [f32; 1] = [0.5]
+        let chunk_b: [f32; 2] = [-0.25, 0.75]
+        chunks.push_interleaved(chunk_a, 1, 0.0)
+        chunks.push_interleaved(chunk_b, 1, 0.5)
+        sf_engine.golden.check_json(
+            "waveform.chunks",
+            sf_engine.golden.to_json_value(f32_to_f64(chunks.finish())),
+            sf_engine.golden.field_or(acc_output, "chunks"),
+        )
+
+        let mono = sf_engine.media_math.PeakAccumulator.new(0.0, 1.0, 2, 2)
+        let mono_samples: [f32; 4] = [1.0, 0.0, -1.0, 1.0]
+        mono.push_interleaved(mono_samples, 2, 0.0)
+        sf_engine.golden.check_json(
+            "waveform.mono",
+            sf_engine.golden.to_json_value(f32_to_f64(mono.finish())),
+            sf_engine.golden.field_or(acc_output, "mono"),
+        )
+
+        let windowed = sf_engine.media_math.PeakAccumulator.new(0.25, 0.75, 4, 2)
+        let window_samples: [f32; 4] = [1.0, -1.0, 0.5, -0.5]
+        windowed.push_interleaved(window_samples, 1, 0.0)
+        sf_engine.golden.check_json(
+            "waveform.windowed",
+            sf_engine.golden.to_json_value(f32_to_f64(windowed.finish())),
+            sf_engine.golden.field_or(acc_output, "windowed"),
+        )
+    }
+}
+
+test "media audioMath golden cases" {
+    provide { std.sys.Host } {
+        let fixture = sf_engine.golden.load_fixture("media-audioMath")?
+        assert fixture.len() == 3
+
+        let range_case = sf_engine.golden.find_case(fixture, "planAudioRange")
+            ?? std.json.Value.Null
+        let range_input = sf_engine.golden.field_or(range_case, "input")
+        let range_actual: Vec<sf_engine.media_math.AudioRangePlan> = []
+        for i in 0..range_input.len() {
+            let row = sf_engine.golden.at_or(range_input, i)
+            let duration = sf_engine.golden.number(sf_engine.golden.at_or(row, 0), 0.0)
+            let sample_rate = sf_engine.golden.number(sf_engine.golden.at_or(row, 1), 0.0)
+            let start: Option<f64> = if row.len() >= 3 {
+                .Some(sf_engine.golden.number(sf_engine.golden.at_or(row, 2), 0.0))
+            } else {
+                .None
+            }
+            let end: Option<f64> = if row.len() >= 4 {
+                .Some(sf_engine.golden.number(sf_engine.golden.at_or(row, 3), 0.0))
+            } else {
+                .None
+            }
+            range_actual.push(
+                sf_engine.media_math.plan_audio_range(duration, sample_rate, start, end),
+            )
+        }
+        sf_engine.golden.check_json(
+            "audio.planRange",
+            sf_engine.golden.to_json_value(range_actual),
+            sf_engine.golden.field_or(range_case, "output"),
+        )
+
+        let place_case = sf_engine.golden.find_case(fixture, "placeAudioChunk")
+            ?? std.json.Value.Null
+        let place_input = sf_engine.golden.field_or(place_case, "input")
+        let place_actual: Vec<Option<sf_engine.media_math.ChunkPlacement>> = []
+        for i in 0..place_input.len() {
+            let row = sf_engine.golden.at_or(place_input, i)
+            let timestamp = sf_engine.golden.number(sf_engine.golden.at_or(row, 0), 0.0)
+            let frame_count = sf_engine.golden.number(sf_engine.golden.at_or(row, 1), 0.0).to_u64()
+            let sample_rate = sf_engine.golden.number(sf_engine.golden.at_or(row, 2), 0.0)
+            let frame_start = sf_engine.golden.number(sf_engine.golden.at_or(row, 3), 0.0).to_u64()
+            let frame_end = sf_engine.golden.number(sf_engine.golden.at_or(row, 4), 0.0).to_u64()
+            place_actual.push(
+                sf_engine.media_math.place_audio_chunk(
+                    timestamp,
+                    frame_count,
+                    sample_rate,
+                    frame_start,
+                    frame_end,
+                ),
+            )
+        }
+        sf_engine.golden.check_json(
+            "audio.placeChunk",
+            sf_engine.golden.to_json_value(place_actual),
+            sf_engine.golden.field_or(place_case, "output"),
+        )
+
+        let bytes_case = sf_engine.golden.find_case(fixture, "estimateAudioBytes")
+            ?? std.json.Value.Null
+        let bytes_input = sf_engine.golden.field_or(bytes_case, "input")
+        let bytes_actual: Vec<u64> = []
+        for i in 0..bytes_input.len() {
+            let row = sf_engine.golden.at_or(bytes_input, i)
+            bytes_actual.push(
+                sf_engine.media_math.estimate_audio_bytes(
+                    sf_engine.golden.number(sf_engine.golden.at_or(row, 0), 0.0),
+                    sf_engine.golden.number(sf_engine.golden.at_or(row, 1), 0.0),
+                    sf_engine.golden.number(sf_engine.golden.at_or(row, 2), 0.0),
+                ),
+            )
+        }
+        sf_engine.golden.check_json(
+            "audio.bytes",
+            sf_engine.golden.to_json_value(bytes_actual),
+            sf_engine.golden.field_or(bytes_case, "output"),
+        )
+    }
+}

@@ -1,0 +1,1418 @@
+namespace sf_engine.editor
+
+// -- private JSON / fixture helpers -----------------------------------------------------------
+
+priv const EDGOLD_TOL: f64 = 1e-6
+
+priv fn edgold_load(name: str) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let text = std.sys.Fs.read_text("fixtures/golden/${name}.json")?
+    std.json.Value.parse(text)?
+}
+
+priv fn edgold_find(fixture: std.json.Value, name: str) -> Option<std.json.Value> {
+    if !fixture.is_array() {
+        return .None
+    }
+    for i in 0..fixture.len() {
+        let .Some(entry) = fixture.at_view(i) else { continue }
+        let .Some(found) = entry.get_view("name") else { continue }
+        if found.as_str_view() is .Some(label) && label == name {
+            return .Some(entry.to_owned())
+        }
+    }
+    .None
+}
+
+priv fn edgold_case(fixture: std.json.Value, name: str) -> std.json.Value needs { std.test.Asserts } {
+    match edgold_find(fixture, name) {
+        .Some(c) => c,
+        .None => {
+            std.test.fail_msg("missing golden case: ${name}")
+            std.json.Value.Null
+        }
+    }
+}
+
+priv fn edgold_fld(v: std.json.Value, key: str) -> std.json.Value {
+    match v.get_view(key) {
+        .Some(found) => found.to_owned(),
+        .None => std.json.Value.Null,
+    }
+}
+
+priv fn edgold_at(v: std.json.Value, i: u64) -> std.json.Value {
+    match v.at_view(i) {
+        .Some(found) => found.to_owned(),
+        .None => std.json.Value.Null,
+    }
+}
+
+priv fn edgold_text(v: std.json.Value, fallback: str) -> str {
+    v.as_str() ?? fallback
+}
+
+priv fn edgold_number(v: std.json.Value, fallback: f64) -> f64 {
+    if v.is_null() {
+        fallback
+    } else {
+        v.as_f64() ?? fallback
+    }
+}
+
+priv fn edgold_bool(v: std.json.Value, fallback: bool) -> bool {
+    v.as_bool() ?? fallback
+}
+
+priv fn edgold_u64(v: std.json.Value, fallback: u64) -> u64 {
+    v.as_u64() ?? fallback
+}
+
+priv fn edgold_to_json<T: std.Json>(x: T) -> std.json.Value {
+    std.json.Value.parse(std.json.encode(x)) ?? std.json.Value.Null
+}
+
+priv fn edgold_to_json_vec<T: std.Json>(x: Vec<T>) -> std.json.Value {
+    std.json.Value.parse(std.json.encode(x)) ?? std.json.Value.Null
+}
+
+priv fn edgold_bools(x: Vec<bool>) -> std.json.Value {
+    edgold_to_json(x)
+}
+
+priv fn edgold_f64s(x: Vec<f64>) -> std.json.Value {
+    edgold_to_json(x)
+}
+
+priv fn edgold_opt_strs(x: Vec<Option<str>>) -> std.json.Value {
+    edgold_to_json(x)
+}
+
+priv fn edgold_obj(keys: Vec<str>, values: Vec<std.json.Value>) -> std.json.Value {
+    let b: std.json.ObjectBuilder = std.json.ObjectBuilder {
+        keys: std.buf.new(),
+        values: std.buf.new(),
+    }
+    for i in 0..keys.len() {
+        b.push(keys[i].clone(), values[i].clone())
+    }
+    b.finish()
+}
+
+priv fn edgold_list(values: Vec<std.json.Value>) -> std.json.Value {
+    let parts: Vec<str> = []
+    for v in values {
+        parts.push(v.encode())
+    }
+    std.json.Value.parse("[${std.text.join(parts, ",")}]") ?? std.json.Value.Null
+}
+
+priv fn edgold_str_value(text: str) -> std.json.Value {
+    std.json.Value.Str { value: text.clone() }
+}
+
+priv fn edgold_opt_str(value: Option<str>) -> std.json.Value {
+    match value {
+        .Some(v) => edgold_str_value(v),
+        .None => std.json.Value.Null,
+    }
+}
+
+priv fn edgold_opt_f64(value: Option<f64>) -> std.json.Value {
+    match value {
+        .Some(v) => std.json.Value.from_f64(v),
+        .None => std.json.Value.Null,
+    }
+}
+
+priv fn edgold_is_hex(b: u8) -> bool {
+    let z: u8 = '0'
+    let n: u8 = '9'
+    let a: u8 = 'a'
+    let f: u8 = 'f'
+    let aa: u8 = 'A'
+    let ff: u8 = 'F'
+    (b >= z && b <= n) || (b >= a && b <= f) || (b >= aa && b <= ff)
+}
+
+priv fn edgold_is_uuid(text: str) -> bool {
+    if text.len() != 36 {
+        return false
+    }
+    let dash: u8 = '-'
+    for i in 0..36 {
+        let b = text.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if b != dash { return false }
+        } else if !edgold_is_hex(b) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn edgold_is_timestamp(text: str) -> bool {
+    if text == "<timestamp>" {
+        return true
+    }
+    text.len() >= 1 && text.byte(text.len() - 1) == 'Z'
+}
+
+priv fn edgold_find_key(keys: [str], key: str) -> Option<u64> {
+    for i in 0..keys.len() {
+        if keys[i] == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn edgold_diff(got: std.json.Value, want: std.json.Value, path: str) -> Option<str> {
+    match got {
+        .Null => match want {
+            .Null => .None
+            _ => .Some("${path}: expected ${want}, got null"),
+        },
+        .Bool { value: g } => match want {
+            .Bool { value: w } => if g == w { .None } else { .Some("${path}: expected ${w}, got ${g}") },
+            _ => .Some("${path}: expected ${want}, got ${g}"),
+        },
+        .Number { value: gn } => match want {
+            .Number { value: wn } => {
+                let g = std.num.parse_f64(gn.text) ?? 0.0
+                let w = std.num.parse_f64(wn.text) ?? 0.0
+                if (g - w).abs() <= EDGOLD_TOL {
+                    .None
+                } else {
+                    .Some("${path}: expected ${w}, got ${g}")
+                }
+            }
+            _ => .Some("${path}: expected ${want}, got ${gn.text}"),
+        },
+        .Str { value: g } => match want {
+            .Str { value: w } => {
+                if w == "<uuid>" {
+                    if edgold_is_uuid(g) {
+                        .None
+                    } else {
+                        .Some("${path}: expected uuid, got \"${g}\"")
+                    }
+                } else if w == "<timestamp>" {
+                    if edgold_is_timestamp(g) {
+                        .None
+                    } else {
+                        .Some("${path}: expected timestamp, got \"${g}\"")
+                    }
+                } else if g == w {
+                    .None
+                } else {
+                    .Some("${path}: expected \"${w}\", got \"${g}\"")
+                }
+            }
+            _ => .Some("${path}: expected ${want}, got \"${g}\""),
+        },
+        .List { items: gi } => match want {
+            .List { items: wi } => {
+                let gs = gi.view_of()
+                let ws = wi.view_of()
+                if gs.len() != ws.len() {
+                    return .Some("${path}: expected ${ws.len()} items, got ${gs.len()}")
+                }
+                for i in 0..gs.len() {
+                    let diff = edgold_diff(gs[i], ws[i], "${path}[${i}]")
+                    if diff is .Some(message) {
+                        return .Some(message)
+                    }
+                }
+                .None
+            }
+            _ => .Some("${path}: expected ${want}, got an array"),
+        },
+        .Object { keys: gk, values: gv } => match want {
+            .Object { keys: wk, values: wv } => {
+                let gks = gk.view_of()
+                let gvs = gv.view_of()
+                let wks = wk.view_of()
+                let wvs = wv.view_of()
+                for i in 0..wks.len() {
+                    let key = wks[i]
+                    match edgold_find_key(gks, key) {
+                        .Some(j) => {
+                            let diff = edgold_diff(gvs[j], wvs[i], "${path}.${key}")
+                            if diff is .Some(message) {
+                                return .Some(message)
+                            }
+                        }
+                        .None => return .Some("${path}.${key}: missing"),
+                    }
+                }
+                for i in 0..gks.len() {
+                    let key = gks[i]
+                    if edgold_find_key(wks, key).is_none() {
+                        return .Some("${path}.${key}: unexpected ${gvs[i]}")
+                    }
+                }
+                .None
+            }
+            _ => .Some("${path}: expected ${want}, got an object"),
+        },
+    }
+}
+
+priv fn edgold_check(label: str, got: std.json.Value, want: std.json.Value) needs { std.test.Asserts } {
+    let diff = edgold_diff(got, want, label)
+    if diff is .Some(message) {
+        std.test.fail_msg(message)
+    }
+}
+
+// -- sf_core JSON helpers ---------------------------------------------------------------------
+
+priv fn edgold_point(p: sf_core.Point) -> std.json.Value {
+    edgold_obj(["x", "y"], [std.json.Value.from_f64(p.x), std.json.Value.from_f64(p.y)])
+}
+
+priv fn edgold_rect(r: sf_core.Rect) -> std.json.Value {
+    edgold_obj(
+        ["x", "y", "width", "height"],
+        [
+            std.json.Value.from_f64(r.x),
+            std.json.Value.from_f64(r.y),
+            std.json.Value.from_f64(r.width),
+            std.json.Value.from_f64(r.height),
+        ],
+    )
+}
+
+priv fn edgold_size(s: sf_core.Size) -> std.json.Value {
+    edgold_obj(
+        ["width", "height"],
+        [std.json.Value.from_f64(s.width), std.json.Value.from_f64(s.height)],
+    )
+}
+
+priv fn edgold_transform(t: sf_core.Transform) -> std.json.Value {
+    edgold_obj(
+        [
+            "x", "y", "width", "height",
+            "scale", "rotation", "opacity", "radius",
+        ],
+        [
+            std.json.Value.from_f64(t.x),
+            std.json.Value.from_f64(t.y),
+            std.json.Value.from_f64(t.width),
+            std.json.Value.from_f64(t.height),
+            std.json.Value.from_f64(t.scale),
+            std.json.Value.from_f64(t.rotation),
+            std.json.Value.from_f64(t.opacity),
+            std.json.Value.from_f64(t.radius),
+        ],
+    )
+}
+
+priv fn edgold_transform_from(v: std.json.Value) -> sf_core.Transform {
+    sf_core.Transform {
+        x: edgold_number(edgold_fld(v, "x"), std.f64.NAN),
+        y: edgold_number(edgold_fld(v, "y"), std.f64.NAN),
+        width: edgold_number(edgold_fld(v, "width"), std.f64.NAN),
+        height: edgold_number(edgold_fld(v, "height"), std.f64.NAN),
+        scale: edgold_number(edgold_fld(v, "scale"), std.f64.NAN),
+        rotation: edgold_number(edgold_fld(v, "rotation"), std.f64.NAN),
+        opacity: edgold_number(edgold_fld(v, "opacity"), std.f64.NAN),
+        radius: edgold_number(edgold_fld(v, "radius"), std.f64.NAN),
+    }
+}
+
+priv fn edgold_point_from(v: std.json.Value) -> sf_core.Point {
+    sf_core.Point.new(
+        edgold_number(edgold_fld(v, "x"), std.f64.NAN),
+        edgold_number(edgold_fld(v, "y"), std.f64.NAN),
+    )
+}
+
+priv fn edgold_rect_from(v: std.json.Value) -> sf_core.Rect {
+    sf_core.Rect.new(
+        edgold_number(edgold_fld(v, "x"), std.f64.NAN),
+        edgold_number(edgold_fld(v, "y"), std.f64.NAN),
+        edgold_number(edgold_fld(v, "width"), std.f64.NAN),
+        edgold_number(edgold_fld(v, "height"), std.f64.NAN),
+    )
+}
+
+priv fn edgold_zoom(z: sf_core.ZoomSegment) -> std.json.Value {
+    let b: std.json.ObjectBuilder = std.json.ObjectBuilder {
+        keys: std.buf.new(),
+        values: std.buf.new(),
+    }
+    b.push("id", edgold_str_value(z.id))
+    b.push("start", std.json.Value.from_f64(z.start))
+    b.push("end", std.json.Value.from_f64(z.end))
+    b.push("scale", std.json.Value.from_f64(z.scale))
+    b.push("focus", edgold_obj(
+        ["mode", "x", "y"],
+        [
+            edgold_str_value(z.focus.mode.as_str()),
+            std.json.Value.from_f64(z.focus.x),
+            std.json.Value.from_f64(z.focus.y),
+        ],
+    ))
+    match z.spotlight {
+        .Some(sp) => b.push("spotlight", edgold_obj(
+            ["enabled", "dim", "radius", "feather"],
+            [
+                std.json.Value.Bool { value: sp.enabled },
+                std.json.Value.from_f64(sp.dim),
+                std.json.Value.from_f64(sp.radius),
+                std.json.Value.from_f64(sp.feather),
+            ],
+        )),
+        .None => {}
+    }
+    match z.ease {
+        .Some(e) => b.push("ease", edgold_str_value(e.as_str())),
+        .None => {}
+    }
+    match z.effect {
+        .Some(e) => b.push("effect", edgold_str_value(e.as_str())),
+        .None => {}
+    }
+    match z.ramp_in {
+        .Some(v) => b.push("rampIn", std.json.Value.from_f64(v)),
+        .None => {}
+    }
+    match z.ramp_out {
+        .Some(v) => b.push("rampOut", std.json.Value.from_f64(v)),
+        .None => {}
+    }
+    match z.clicks {
+        .Some(v) => b.push("clicks", std.json.Value.from_u64(v.to_u64())),
+        .None => {}
+    }
+    match z.focus_width {
+        .Some(v) => b.push("focusWidth", std.json.Value.from_f64(v)),
+        .None => {}
+    }
+    match z.focus_height {
+        .Some(v) => b.push("focusHeight", std.json.Value.from_f64(v)),
+        .None => {}
+    }
+    b.finish()
+}
+
+priv fn edgold_zoom_from(v: std.json.Value) -> sf_core.ZoomSegment {
+    let focus_v = edgold_fld(v, "focus")
+    let mode = match sf_core.ZoomFocusMode.from_str(edgold_text(edgold_fld(focus_v, "mode"), "auto")) {
+        .Some(m) => m,
+        .None => sf_core.ZoomFocusMode.Auto,
+    }
+    sf_core.ZoomSegment {
+        id: edgold_text(edgold_fld(v, "id"), ""),
+        start: edgold_number(edgold_fld(v, "start"), 0.0),
+        end: edgold_number(edgold_fld(v, "end"), 0.0),
+        scale: edgold_number(edgold_fld(v, "scale"), 1.0),
+        focus: sf_core.ZoomFocus {
+            mode,
+            x: edgold_number(edgold_fld(focus_v, "x"), 0.5),
+            y: edgold_number(edgold_fld(focus_v, "y"), 0.5),
+        },
+        spotlight: .None,
+        ease: .None,
+        effect: .None,
+        ramp_in: .None,
+        ramp_out: .None,
+        clicks: .None,
+        focus_width: .None,
+        focus_height: .None,
+        extra: Map.new(),
+    }
+}
+
+priv fn edgold_density_value(d: TimelineDensity) -> std.json.Value {
+    edgold_to_json(d)
+}
+
+priv fn edgold_layout_value(layout: TrackLayout) -> std.json.Value {
+    let rows: Vec<std.json.Value> = []
+    for row in layout.rows {
+        rows.push(edgold_obj(
+            ["trackId", "kind", "top", "height"],
+            [
+                edgold_str_value(row.track_id),
+                edgold_str_value(row.kind.as_str()),
+                std.json.Value.from_f64(row.top),
+                std.json.Value.from_f64(row.height),
+            ],
+        ))
+    }
+    edgold_obj(
+        [
+            "rows", "effectsTop", "effectsHeight", "effectsCollapsed",
+            "videoStripTop", "videoTop", "videoHeight", "dividerTop",
+            "audioTop", "audioHeight", "bottomTop", "captionsTop",
+            "captionsHeight", "captionsCollapsed", "totalHeight",
+        ],
+        [
+            edgold_list(rows),
+            std.json.Value.from_f64(layout.effects_top),
+            std.json.Value.from_f64(layout.effects_height),
+            std.json.Value.Bool { value: layout.effects_collapsed },
+            std.json.Value.from_f64(layout.video_strip_top),
+            std.json.Value.from_f64(layout.video_top),
+            std.json.Value.from_f64(layout.video_height),
+            std.json.Value.from_f64(layout.divider_top),
+            std.json.Value.from_f64(layout.audio_top),
+            std.json.Value.from_f64(layout.audio_height),
+            std.json.Value.from_f64(layout.bottom_top),
+            std.json.Value.from_f64(layout.captions_top),
+            std.json.Value.from_f64(layout.captions_height),
+            std.json.Value.Bool { value: layout.captions_collapsed },
+            std.json.Value.from_f64(layout.total_height),
+        ],
+    )
+}
+
+priv fn edgold_demo_project() -> sf_core.Project needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let fixture = edgold_load("timeline-pendingOps")?
+    let case = edgold_find(fixture, "trackExtras") ?? std.json.Value.Null
+    let project_v = edgold_fld(edgold_fld(case, "output"), "project")
+    let project = sf_core.decode_project_value(project_v)?
+    for i in 0..project.tracks.len() {
+        if project.tracks[i].id == "track-screen" {
+            let track = project.tracks[i].clone()
+            let _ = track.extra.remove("solo")
+            let _ = track.extra.remove("hidden")
+            let _ = track.extra.remove("volume")
+            project.tracks[i] = track
+        }
+    }
+    project
+}
+
+priv fn edgold_collect_str_list(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if v.is_array() {
+        for i in 0..v.len() {
+            let item = edgold_at(v, i)
+            if item.as_str() is .Some(s) {
+                out.push(s.clone())
+            }
+        }
+    }
+    out
+}
+
+// -- timeline math golden cases ---------------------------------------------------------------
+
+test "editor timelineMath golden cases" {
+    provide { std.sys.Host } {
+        let fixture = edgold_load("timeline-timelineMath")?
+        let demo = edgold_demo_project()?
+        assert fixture.len() == 9
+
+        let c0 = edgold_case(fixture, "timeMapping")
+        let c0_out = edgold_fld(c0, "output")
+        edgold_check(
+            "timeMapping",
+            edgold_obj(
+                ["timeToX", "xToTime", "clampPixelsPerSecond", "timelineWidth"],
+                [
+                    edgold_list([
+                        std.json.Value.from_f64(time_to_x(12.5, 70.0)),
+                        std.json.Value.from_f64(time_to_x(-3.0, 70.0)),
+                    ]),
+                    edgold_list([
+                        std.json.Value.from_f64(x_to_time(875.0, 70.0)),
+                        std.json.Value.from_f64(x_to_time(-3.0, 70.0)),
+                    ]),
+                    edgold_list([
+                        std.json.Value.from_f64(clamp_pixels_per_second(1.0)),
+                        std.json.Value.from_f64(clamp_pixels_per_second(10000.0)),
+                        std.json.Value.from_f64(clamp_pixels_per_second(std.f64.NAN)),
+                    ]),
+                    edgold_list([
+                        std.json.Value.from_f64(timeline_width(1.0, 50.0)),
+                        std.json.Value.from_f64(timeline_width(60.0, 50.0)),
+                    ]),
+                ],
+            ),
+            c0_out,
+        )
+
+        let c1 = edgold_case(fixture, "ruler")
+        edgold_check(
+            "ruler",
+            edgold_obj(
+                ["majorTickInterval", "ticks", "windowed"],
+                [
+                    edgold_list([
+                        std.json.Value.from_f64(major_tick_interval(70.0, 0.0)),
+                        std.json.Value.from_f64(major_tick_interval(200.0, 1.0)),
+                        std.json.Value.from_f64(major_tick_interval(8.0, 2.0)),
+                    ]),
+                    edgold_to_json(build_ticks(10.0, 70.0, .None)),
+                    edgold_to_json(build_ticks(600.0, 480.0, .Some(TimeRange { start: 120.0, end: 124.0 }))),
+                ],
+            ),
+            edgold_fld(c1, "output"),
+        )
+
+        let collapsed = TimelineLaneVisibility { effects: .Some(false), captions: .Some(false) }
+        let c2 = edgold_case(fixture, "layout")
+        edgold_check(
+            "layout",
+            edgold_obj(
+                ["layout", "compact", "collapsed", "densities"],
+                [
+                    edgold_layout_value(layout_tracks(demo.tracks, TimelineDensityName.Normal, TimelineLaneVisibility.default())),
+                    edgold_layout_value(layout_tracks(demo.tracks, TimelineDensityName.Compact, collapsed)),
+                    edgold_layout_value(layout_tracks(demo.tracks, TimelineDensityName.Normal, collapsed)),
+                    edgold_obj(
+                        ["normal", "compact"],
+                        [
+                            edgold_density_value(density_metrics(TimelineDensityName.Normal)),
+                            edgold_density_value(density_metrics(TimelineDensityName.Compact)),
+                        ],
+                    ),
+                ],
+            ),
+            edgold_fld(c2, "output"),
+        )
+
+        let c3 = edgold_case(fixture, "panelHeight")
+        edgold_check(
+            "panelHeight",
+            edgold_obj(
+                ["normal", "compact", "short"],
+                [
+                    std.json.Value.from_f64(default_timeline_panel_height(demo.tracks, TimelineDensityName.Normal, collapsed, 900.0)),
+                    std.json.Value.from_f64(default_timeline_panel_height(demo.tracks, TimelineDensityName.Compact, collapsed, 800.0)),
+                    std.json.Value.from_f64(default_timeline_panel_height(demo.tracks, TimelineDensityName.Normal, TimelineLaneVisibility.default(), 480.0)),
+                ],
+            ),
+            edgold_fld(c3, "output"),
+        )
+
+        let c4 = edgold_case(fixture, "visibility")
+        let density_names: Vec<TimelineDensityName> = [
+            timeline_density(900.0), timeline_density(860.0), timeline_density(859.0), timeline_density(800.0),
+        ]
+        let density_values: Vec<std.json.Value> = []
+        for d in density_names {
+            density_values.push(edgold_to_json(d))
+        }
+        edgold_check(
+            "visibility",
+            edgold_obj(
+                ["rows", "density", "visibleRange", "intersects"],
+                [
+                    edgold_bools([
+                        is_row_visible(100.0, 50.0, 0.0, 200.0, 0.0),
+                        is_row_visible(400.0, 50.0, 0.0, 200.0, 0.0),
+                        is_row_visible(260.0, 50.0, 0.0, 200.0, 100.0),
+                    ]),
+                    edgold_list(density_values),
+                    edgold_to_json(visible_time_range(0.0, 1000.0, 70.0, 176.0, 280.0)),
+                    edgold_bools([
+                        clip_intersects_range(0.0, 5.0, TimeRange { start: 4.0, end: 6.0 }),
+                        clip_intersects_range(0.0, 5.0, TimeRange { start: 6.0, end: 8.0 }),
+                    ]),
+                ],
+            ),
+            edgold_fld(c4, "output"),
+        )
+
+        let c5 = edgold_case(fixture, "snapping")
+        let targets_val = edgold_fld(edgold_fld(c5, "input"), "targets")
+        let targets: Vec<SnapTarget> = std.json.decode<Vec<SnapTarget>>(targets_val.encode())?
+        let empty: Vec<SnapTarget> = []
+        let nearest_grid: Vec<std.json.Value> = [
+            std.json.Value.from_f64(nearest_grid_time(4.02, 0.5) ?? std.f64.NAN),
+            edgold_opt_f64(nearest_grid_time(4.02, 0.0)),
+        ]
+        edgold_check(
+            "snapping",
+            edgold_obj(
+                [
+                    "nearestGridTime", "snapTime", "snapTimeGrid",
+                    "snapEdge", "snapMove", "snapMoveGrid", "targets",
+                ],
+                [
+                    edgold_list(nearest_grid),
+                    edgold_to_json(snap_time(4.02, targets, 0.1, .None)),
+                    edgold_to_json(snap_time(4.24, empty, 0.1, .Some(0.5))),
+                    edgold_to_json(snap_edge(3.51, targets, 0.1, .None)),
+                    edgold_to_json(snap_move(4.95, 2.0, targets, 0.1, .None)),
+                    edgold_to_json(snap_move(4.95, 2.0, empty, 0.1, .Some(0.5))),
+                    edgold_to_json(targets),
+                ],
+            ),
+            edgold_fld(c5, "output"),
+        )
+
+        let c6 = edgold_case(fixture, "segments")
+        let segments: Vec<TimeSegment> = std.json.decode<Vec<TimeSegment>>(
+            edgold_fld(edgold_fld(c6, "input"), "segments").encode(),
+        )?
+        let cx = sf_core.Clip.default()
+        cx.id = "x"
+        cx.name = "x"
+        cx.kind = sf_core.ClipKind.Screen
+        cx.start = 0.0
+        cx.duration = 2.0
+        cx.media_id = .Some("asset-x")
+        cx.video_fade_out = 0.5
+        let cy = sf_core.Clip.default()
+        cy.id = "y"
+        cy.name = "y"
+        cy.kind = sf_core.ClipKind.Screen
+        cy.start = 1.5
+        cy.duration = 2.0
+        cy.media_id = .Some("asset-y")
+        cy.video_fade_in = 0.5
+        cy.crossfade = .Some(0.5)
+        let sample_a = ViewportSample { scroll_left: 0.0, scroll_top: 0.0, width: 1000.0, height: 300.0 }
+        let sample_b = ViewportSample { scroll_left: 50.0, scroll_top: 10.0, width: 1000.0, height: 300.0 }
+        let sample_c = ViewportSample { scroll_left: 200.0, scroll_top: 0.0, width: 1000.0, height: 300.0 }
+        let empty_segments: Vec<TimeSegment> = []
+        let seg_one: Vec<TimeSegment> = []
+        if segments.len() > 0 {
+            seg_one.push(segments[0].clone())
+        }
+        edgold_check(
+            "segments",
+            edgold_obj(
+                ["hits", "atX", "viewportRefresh", "crossfades"],
+                [
+                    edgold_opt_strs([
+                        hit_test_segment(segments, 1.0),
+                        hit_test_segment(segments, 2.0),
+                        hit_test_segment(empty_segments, 1.0),
+                    ]),
+                    edgold_opt_str(hit_test_segment_at_x(seg_one, 70.0, 70.0)),
+                    edgold_bools([
+                        viewport_needs_refresh(sample_a, sample_b, 160.0),
+                        viewport_needs_refresh(sample_a, sample_c, 160.0),
+                    ]),
+                    edgold_to_json(find_crossfades([cx, cy], CROSSFADE_EPSILON)),
+                ],
+            ),
+            edgold_fld(c6, "output"),
+        )
+
+        let c7 = edgold_case(fixture, "scrollAndFades")
+        edgold_check(
+            "scrollAndFades",
+            edgold_obj(
+                ["timeAtCursor", "anchoredScrollLeft", "clampFade"],
+                [
+                    std.json.Value.from_f64(time_at_cursor(200.0, 300.0, 70.0, 176.0)),
+                    std.json.Value.from_f64(anchored_scroll_left(6.0, 140.0, 300.0, 176.0)),
+                    edgold_f64s([
+                        clamp_fade(3.0, 2.0, 0.5),
+                        clamp_fade(-1.0, 2.0, 0.0),
+                        clamp_fade(std.f64.NAN, 2.0, 0.0),
+                    ]),
+                ],
+            ),
+            edgold_fld(c7, "output"),
+        )
+
+        let c8 = edgold_case(fixture, "peaks")
+        edgold_check(
+            "peaks",
+            edgold_obj(
+                ["synthetic", "fromMinMax"],
+                [
+                    edgold_to_json(synthetic_peaks("clip-screen", 24.0)),
+                    edgold_to_json(peaks_from_min_max([0.2, 0.8, -0.9, 0.1, 0.0, 0.5])),
+                ],
+            ),
+            edgold_fld(c8, "output"),
+        )
+    }
+}
+
+// -- preview gestures golden cases ------------------------------------------------------------
+
+priv fn edgold_points(points: Vec<sf_core.Point>) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for p in points {
+        out.push(edgold_point(p))
+    }
+    edgold_list(out)
+}
+
+priv fn edgold_opt_zoom(z: Option<sf_core.ZoomSegment>) -> std.json.Value {
+    match z {
+        .Some(value) => edgold_zoom(value),
+        .None => std.json.Value.Null,
+    }
+}
+
+priv fn edgold_opt_rect(r: Option<sf_core.Rect>) -> std.json.Value {
+    match r {
+        .Some(value) => edgold_rect(value),
+        .None => std.json.Value.Null,
+    }
+}
+
+priv fn edgold_opt_clip(c: Option<SelectableClip>) -> std.json.Value {
+    match c {
+        .Some(value) => edgold_obj(
+            ["id", "transform"],
+            [edgold_str_value(value.id), edgold_transform(value.transform)],
+        ),
+        .None => std.json.Value.Null,
+    }
+}
+
+priv fn edgold_size_from(v: std.json.Value) -> sf_core.Size {
+    sf_core.Size.new(
+        edgold_number(edgold_fld(v, "width"), 0.0),
+        edgold_number(edgold_fld(v, "height"), 0.0),
+    )
+}
+
+test "editor preview gestures golden cases" {
+    provide { std.sys.Host } {
+        let fixture = edgold_load("preview-gestures")?
+        let demo = edgold_demo_project()?
+        let canvas = sf_core.Size.new(1920.0, 1080.0)
+        assert fixture.len() == 11
+
+        let c0 = edgold_case(fixture, "geometry")
+        let first = edgold_transform_from(edgold_fld(edgold_fld(c0, "input"), "transform"))
+        let second = edgold_transform_from(edgold_fld(edgold_fld(c0, "input"), "second"))
+        edgold_check(
+            "geometry",
+            edgold_obj(
+                [
+                    "clipCenter", "effectiveRect", "boundsOf", "union",
+                    "corners", "rectCorners", "rectFromPoints", "pointInClip",
+                ],
+                [
+                    edgold_point(clip_center(first)),
+                    edgold_rect(effective_rect(first)),
+                    edgold_rect(bounds_of(first)),
+                    edgold_opt_rect(union_bounds([first, second])),
+                    edgold_points(clip_corners(first)),
+                    edgold_points(rect_corners(sf_core.Rect.new(0.0, 0.0, 10.0, 20.0))),
+                    edgold_rect(rect_from_points(sf_core.Point.new(4.0, 8.0), sf_core.Point.new(1.0, 2.0))),
+                    edgold_bools([
+                        point_in_clip(first, sf_core.Point.new(120.0, 60.0)),
+                        point_in_clip(first, sf_core.Point.new(10.0, 10.0)),
+                    ]),
+                ],
+            ),
+            edgold_fld(c0, "output"),
+        )
+
+        let c1 = edgold_case(fixture, "hitTest")
+        let second_hit = first
+        second_hit.x = 110.0
+        let hit_clips: Vec<SelectableClip> = [
+            SelectableClip { id: "a", transform: first },
+            SelectableClip { id: "b", transform: second_hit },
+        ]
+        let hit = hit_test_clips(hit_clips, edgold_point_from(edgold_fld(edgold_fld(c1, "input"), "point")))
+        let visible = visible_clips(demo, 1.0)
+        let visible_ids: Vec<str> = []
+        for clip in visible {
+            visible_ids.push(clip.id.clone())
+        }
+        edgold_check(
+            "hitTest",
+            edgold_obj(
+                ["hit", "visible"],
+                [edgold_opt_clip(hit), edgold_to_json(visible_ids)],
+            ),
+            edgold_fld(c1, "output"),
+        )
+
+        let c2 = edgold_case(fixture, "sanitize")
+        let t2 = edgold_transform_from(edgold_fld(edgold_fld(c2, "input"), "transform"))
+        edgold_check("sanitize", edgold_transform(sanitize_transform(t2)), edgold_fld(c2, "output"))
+
+        let c3 = edgold_case(fixture, "translateClamp")
+        let original = edgold_transform_from(edgold_fld(edgold_fld(c3, "input"), "transform"))
+        let canvas3 = edgold_size_from(edgold_fld(edgold_fld(c3, "input"), "canvas"))
+        let far = original
+        far.x = 5000.0
+        far.y = 5000.0
+        edgold_check(
+            "translateClamp",
+            edgold_obj(
+                ["translated", "nonFinite", "clamped", "clampedFar", "clampBounds"],
+                [
+                    edgold_transform(translate_transform(original, 200.0, -40.0)),
+                    edgold_transform(translate_transform(original, std.f64.NAN, std.f64.INFINITY)),
+                    edgold_transform(clamp_transform_to_canvas(original, canvas, 0.2)),
+                    edgold_transform(clamp_transform_to_canvas(far, canvas, 0.2)),
+                    edgold_point(clamp_bounds_to_canvas(sf_core.Rect.new(-500.0, -500.0, 100.0, 100.0), canvas, 0.2)),
+                ],
+            ),
+            edgold_fld(c3, "output"),
+        )
+
+        let c4 = edgold_case(fixture, "resize")
+        let original = edgold_transform_from(edgold_fld(edgold_fld(c4, "input"), "transform"))
+        let e_aspect = resize_transform(
+            original,
+            ResizeHandle.E,
+            sf_core.Point.new(80.0, 0.0),
+            ResizeOptions { keep_aspect: true, from_center: false, min_size: .None },
+        )
+        let se_centre = resize_transform(
+            original,
+            ResizeHandle.Se,
+            sf_core.Point.new(80.0, 60.0),
+            ResizeOptions { keep_aspect: false, from_center: true, min_size: .None },
+        )
+        let snap_options = SnapOptions { canvas: canvas3, targets: [], safe_area: .None, threshold: 8.0 }
+        let snapped = resize_transform_snapped(
+            original,
+            ResizeHandle.Se,
+            sf_core.Point.new(78.0, 60.0),
+            ResizeOptions.default(),
+            .Some(snap_options),
+        )
+        edgold_check(
+            "resize",
+            edgold_obj(
+                ["se", "nw", "eAspect", "seCentre", "snapped"],
+                [
+                    edgold_transform(resize_transform(original, ResizeHandle.Se, sf_core.Point.new(80.0, 60.0), ResizeOptions.default())),
+                    edgold_transform(resize_transform(original, ResizeHandle.Nw, sf_core.Point.new(20.0, 10.0), ResizeOptions.default())),
+                    edgold_transform(e_aspect),
+                    edgold_transform(se_centre),
+                    edgold_obj(
+                        ["transform", "guides"],
+                        [edgold_transform(snapped.transform), edgold_to_json(snapped.guides)],
+                    ),
+                ],
+            ),
+            edgold_fld(c4, "output"),
+        )
+
+        let c5 = edgold_case(fixture, "rotate")
+        let original = edgold_transform_from(edgold_fld(edgold_fld(c5, "input"), "transform"))
+        let start = edgold_point_from(edgold_fld(edgold_fld(c5, "input"), "start"))
+        let current = edgold_point_from(edgold_fld(edgold_fld(c5, "input"), "current"))
+        edgold_check(
+            "rotate",
+            edgold_obj(
+                ["pointerAngle", "rotate", "snap"],
+                [
+                    std.json.Value.from_f64(pointer_angle(sf_core.Point.new(0.0, 0.0), sf_core.Point.new(0.0, 10.0))),
+                    edgold_transform(rotate_transform(original, start, current, RotateOptions.default())),
+                    edgold_transform(rotate_transform(original, start, current, RotateOptions { snap: true, snap_step: .None })),
+                ],
+            ),
+            edgold_fld(c5, "output"),
+        )
+
+        let c6 = edgold_case(fixture, "snap")
+        let canvas6 = edgold_size_from(edgold_fld(edgold_fld(c6, "input"), "canvas"))
+        let content = content_rect(canvas6, 50.0)
+        let bounds_targets: Vec<sf_core.Rect> = [sf_core.Rect.new(500.0, 400.0, 200.0, 100.0)]
+        let snap_result = snap_bounds(
+            sf_core.Rect.new(4.0, 6.0, 200.0, 100.0),
+            SnapOptions { canvas: canvas6, targets: bounds_targets, safe_area: .Some(content), threshold: 8.0 },
+        )
+        edgold_check(
+            "snap",
+            edgold_obj(
+                ["contentRect", "snapBounds"],
+                [edgold_rect(content), edgold_to_json(snap_result)],
+            ),
+            edgold_fld(c6, "output"),
+        )
+
+        let c7 = edgold_case(fixture, "marquee")
+        let t7 = edgold_transform_from(edgold_fld(edgold_fld(c7, "input"), "transform"))
+        let second7 = edgold_transform_from(edgold_fld(edgold_fld(c7, "input"), "second"))
+        let marquee = edgold_rect_from(edgold_fld(edgold_fld(c7, "input"), "marquee"))
+        let clips7: Vec<SelectableClip> = [
+            SelectableClip { id: "a", transform: t7 },
+            SelectableClip { id: "b", transform: second7 },
+        ]
+        let only_a: Vec<SelectableClip> = [SelectableClip { id: "a", transform: t7 }]
+        edgold_check(
+            "marquee",
+            edgold_obj(
+                ["intersects", "selection", "empty"],
+                [
+                    std.json.Value.Bool { value: polygons_intersect(clip_corners(t7), rect_corners(sf_core.Rect.new(0.0, 0.0, 200.0, 200.0))) },
+                    edgold_to_json(marquee_selection(clips7, marquee)),
+                    edgold_to_json(marquee_selection(only_a, sf_core.Rect.new(0.0, 0.0, 0.0, 0.0))),
+                ],
+            ),
+            edgold_fld(c7, "output"),
+        )
+
+        let c8 = edgold_case(fixture, "camera")
+        let camera = Camera {
+            scale: 2.0,
+            center_x: 960.0,
+            center_y: 540.0,
+            velocity_x: 0.0,
+            velocity_y: 0.0,
+            velocity_scale: 0.0,
+        }
+        edgold_check(
+            "camera",
+            edgold_obj(
+                ["previewCamera", "projectPoint", "cameraPoint", "cameraRect"],
+                [
+                    edgold_to_json(preview_camera(demo, 3.0)),
+                    edgold_point(project_point_to_camera(sf_core.Point.new(100.0, 50.0), camera, canvas)),
+                    edgold_point(camera_point_to_project(sf_core.Point.new(100.0, 50.0), camera, canvas)),
+                    edgold_rect(camera_rect(sf_core.Rect.new(100.0, 50.0, 200.0, 100.0), camera, canvas)),
+                ],
+            ),
+            edgold_fld(c8, "output"),
+        )
+
+        let c9 = edgold_case(fixture, "zooms")
+        let zoom = edgold_zoom_from(edgold_fld(edgold_fld(c9, "input"), "zoom"))
+        let zoom_list: Vec<sf_core.ZoomSegment> = [zoom.clone()]
+        edgold_check(
+            "zooms",
+            edgold_obj(
+                [
+                    "active", "inactive", "area", "focus",
+                    "focusLegacy", "setFocus", "setScale", "wheel",
+                ],
+                [
+                    edgold_opt_zoom(active_zoom(zoom_list, 3.0)),
+                    edgold_opt_zoom(active_zoom(zoom_list, 1.0)),
+                    edgold_rect(zoomed_area(zoom, canvas)),
+                    edgold_point(clamp_zoom_focus(sf_core.Point.new(0.0, 1.0), 2.0, canvas)),
+                    edgold_point(clamp_zoom_focus_with_overscan(sf_core.Point.new(0.0, 1.0), 2.0, canvas, 0.0)),
+                    edgold_zoom(set_zoom_focus(zoom, sf_core.Point.new(0.1, 0.9), canvas)),
+                    edgold_zoom(set_zoom_scale(zoom, 4.0, canvas)),
+                    edgold_f64s([
+                        zoom_scale_from_wheel(2.0, -100.0),
+                        zoom_scale_from_wheel(2.0, 100.0),
+                        zoom_scale_from_wheel(4.0, -1000.0),
+                    ]),
+                ],
+            ),
+            edgold_fld(c9, "output"),
+        )
+
+        let c10 = edgold_case(fixture, "bubble")
+        let original = edgold_transform_from(edgold_fld(edgold_fld(c10, "input"), "transform"))
+        let factor = edgold_number(edgold_fld(edgold_fld(c10, "input"), "factor"), 1.0)
+        edgold_check(
+            "bubble",
+            edgold_obj(
+                ["preset", "place", "resize"],
+                [
+                    edgold_rect(bubble_preset(canvas, sf_core.Size.new(360.0, 360.0), BubbleCorner.Ne, 48.0)),
+                    edgold_transform(place_bubble(original, canvas, BubbleCorner.Sw, 48.0)),
+                    edgold_transform(resize_bubble(original, factor)),
+                ],
+            ),
+            edgold_fld(c10, "output"),
+        )
+    }
+}
+
+// -- pending ops golden cases -----------------------------------------------------------------
+
+priv fn edgold_project_from_raw(text: str) -> sf_core.Project fails { std.json.Bad } {
+    let v = std.json.Value.parse(text)?
+    sf_core.decode_project_value(v)?
+}
+
+priv fn edgold_two_clips() -> sf_core.Project fails { std.json.Bad } {
+    edgold_project_from_raw(r##"{"version":1,"id":"project","name":"Project","createdAt":"2026-01-01T00:00:00.000Z","updatedAt":"2026-01-01T00:00:00.000Z","canvas":{"width":1920,"height":1080,"fps":60},"background":{"type":"gradient","from":"#000000","to":"#111111","angle":0,"blur":0},"tracks":[{"id":"track-screen","kind":"video","name":"track-screen","muted":false,"locked":false,"clips":[{"id":"clip-a","name":"clip-a","kind":"screen","start":0,"duration":10,"sourceIn":0,"mediaId":"asset-a","transform":{"x":0,"y":0,"width":1920,"height":1080,"scale":1,"rotation":0,"opacity":1,"radius":0},"keyframes":{},"volume":1,"fadeIn":0,"fadeOut":0,"videoFadeIn":0,"videoFadeOut":0,"muted":false,"effects":{"cursor":false,"motionBlur":0}},{"id":"clip-b","name":"clip-b","kind":"screen","start":10,"duration":10,"sourceIn":0,"mediaId":"asset-b","transform":{"x":0,"y":0,"width":1920,"height":1080,"scale":1,"rotation":0,"opacity":1,"radius":0},"keyframes":{},"volume":1,"fadeIn":0,"fadeOut":0,"videoFadeIn":0,"videoFadeOut":0,"muted":false,"effects":{"cursor":false,"motionBlur":0}}]}],"captions":[]}"##)?
+}
+
+priv fn edgold_caption_project() -> sf_core.Project fails { std.json.Bad } {
+    edgold_project_from_raw(r##"{"version":1,"id":"project","name":"Project","createdAt":"2026-01-01T00:00:00.000Z","updatedAt":"2026-01-01T00:00:00.000Z","canvas":{"width":1920,"height":1080,"fps":60},"background":{"type":"gradient","from":"#000000","to":"#111111","angle":0,"blur":0},"tracks":[{"id":"track-screen","kind":"video","name":"track-screen","muted":false,"locked":false,"clips":[{"id":"clip-a","name":"clip-a","kind":"screen","start":0,"duration":2,"sourceIn":0,"mediaId":"asset-clip-a","transform":{"x":0,"y":0,"width":1920,"height":1080,"scale":1,"rotation":0,"opacity":1,"radius":0},"keyframes":{},"volume":1,"fadeIn":0,"fadeOut":0,"videoFadeIn":0,"videoFadeOut":0,"muted":false,"effects":{"cursor":false,"motionBlur":0}}]}],"captions":[{"id":"cap-a","start":0,"end":2,"text":"one two","words":[]},{"id":"cap-b","start":2,"end":4,"text":"three four","words":[]}]}"##)?
+}
+
+priv fn edgold_clip_value(project: sf_core.Project, clip_id: str) -> std.json.Value {
+    let encoded = sf_core.encode_project_value(project)
+    let tracks = edgold_fld(encoded, "tracks")
+    for ti in 0..tracks.len() {
+        let track = edgold_at(tracks, ti)
+        let clips = edgold_fld(track, "clips")
+        for ci in 0..clips.len() {
+            let clip = edgold_at(clips, ci)
+            if edgold_text(edgold_fld(clip, "id"), "") == clip_id {
+                return clip
+            }
+        }
+    }
+    std.json.Value.Null
+}
+
+priv fn edgold_summary(project: sf_core.Project) -> std.json.Value {
+    let track_rows: Vec<std.json.Value> = []
+    for track in project.tracks {
+        let clip_rows: Vec<std.json.Value> = []
+        for clip in track.clips {
+            let b: std.json.ObjectBuilder = std.json.ObjectBuilder {
+                keys: std.buf.new(),
+                values: std.buf.new(),
+            }
+            b.push("id", edgold_str_value(clip.id))
+            b.push("kind", edgold_str_value(clip.kind.as_str()))
+            b.push("start", std.json.Value.from_f64(clip.start))
+            b.push("duration", std.json.Value.from_f64(clip.duration))
+            match clip.media_id {
+                .Some(media) => b.push("mediaId", edgold_str_value(media)),
+                .None => {}
+            }
+            clip_rows.push(b.finish())
+        }
+        track_rows.push(edgold_obj(
+            ["id", "kind", "clips"],
+            [
+                edgold_str_value(track.id),
+                edgold_str_value(track.kind.as_str()),
+                edgold_list(clip_rows),
+            ],
+        ))
+    }
+    edgold_obj(["tracks"], [edgold_list(track_rows)])
+}
+
+priv fn edgold_caption_value(c: sf_core.Caption) -> std.json.Value {
+    let p = sf_core.Project.blank("p", "p")
+    p.captions = [c.clone()]
+    let encoded = sf_core.encode_project_value(p)
+    edgold_at(edgold_fld(encoded, "captions"), 0)
+}
+
+priv fn edgold_zoom_list_json(zooms: Vec<sf_core.ZoomSegment>) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for z in zooms {
+        out.push(edgold_zoom(z))
+    }
+    edgold_list(out)
+}
+
+test "editor pendingOps track and clip golden cases" {
+    provide { std.sys.Host } {
+        let fixture = edgold_load("timeline-pendingOps")?
+        let demo = edgold_demo_project()?
+        assert fixture.len() == 10
+
+        let c0 = edgold_case(fixture, "trackExtras")
+        let patch = edgold_fld(edgold_fld(c0, "input"), "patch")
+        let extras = TrackExtras {
+            solo: .Some(edgold_bool(edgold_fld(patch, "solo"), false)),
+            hidden: .Some(edgold_bool(edgold_fld(patch, "hidden"), false)),
+            volume: .Some(edgold_number(edgold_fld(patch, "volume"), 1.0)),
+        }
+        let with_extras = set_track_extras(demo, "track-screen", extras)
+        let read: Option<ResolvedTrackExtras> = .None
+        for track in with_extras.tracks {
+            if track.id == "track-screen" {
+                read = .Some(read_track_extras(track))
+            }
+        }
+        let read_value = match read {
+            .Some(r) => edgold_to_json(r),
+            .None => std.json.Value.Null,
+        }
+        edgold_check(
+            "trackExtras",
+            edgold_obj(
+                ["project", "read"],
+                [sf_core.encode_project_value(with_extras), read_value],
+            ),
+            edgold_fld(c0, "output"),
+        )
+
+        let c1 = edgold_case(fixture, "moveClips")
+        let moves_val = edgold_fld(edgold_fld(c1, "input"), "moves")
+        let moves: Vec<ClipMove> = std.json.decode<Vec<ClipMove>>(moves_val.encode())?
+        edgold_check("moveClips", sf_core.encode_project_value(move_clips(demo, moves)), edgold_fld(c1, "output"))
+
+        let c2 = edgold_case(fixture, "removeClips")
+        let ids = edgold_collect_str_list(edgold_fld(edgold_fld(c2, "input"), "clipIds"))
+        edgold_check("removeClips", sf_core.encode_project_value(remove_clips(demo, ids)), edgold_fld(c2, "output"))
+
+        let c3 = edgold_case(fixture, "removeTrack")
+        let track_id = edgold_text(edgold_fld(edgold_fld(c3, "input"), "trackId"), "")
+        edgold_check("removeTrack", sf_core.encode_project_value(remove_track(demo, track_id)), edgold_fld(c3, "output"))
+
+        let c4 = edgold_case(fixture, "moveTrack")
+        let track_id = edgold_text(edgold_fld(edgold_fld(c4, "input"), "trackId"), "")
+        let delta = edgold_number(edgold_fld(edgold_fld(c4, "input"), "delta"), 0.0).to_i32()
+        edgold_check("moveTrack", sf_core.encode_project_value(move_track(demo, track_id, delta)), edgold_fld(c4, "output"))
+
+        let c5 = edgold_case(fixture, "splitClipsAtTime")
+        let ids = edgold_collect_str_list(edgold_fld(edgold_fld(c5, "input"), "clipIds"))
+        let split_time = edgold_number(edgold_fld(edgold_fld(c5, "input"), "time"), 0.0)
+        edgold_check(
+            "splitClipsAtTime",
+            edgold_obj(
+                ["splittable", "project"],
+                [
+                    edgold_to_json(splittable_clips_at_time(demo, ids, split_time)),
+                    sf_core.encode_project_value(split_clips_at_time(demo, ids, split_time)),
+                ],
+            ),
+            edgold_fld(c5, "output"),
+        )
+
+        let c6 = edgold_case(fixture, "rippleDelete")
+        let ids = edgold_collect_str_list(edgold_fld(edgold_fld(c6, "input"), "clipIds"))
+        edgold_check(
+            "rippleDelete",
+            sf_core.encode_project_value(ripple_delete_many(edgold_two_clips()?, ids)),
+            edgold_fld(c6, "output"),
+        )
+    }
+}
+
+test "editor pendingOps zooms golden cases" {
+    provide { std.sys.Host } {
+        let fixture = edgold_load("timeline-pendingOps")?
+        let demo = edgold_demo_project()?
+        let c7 = edgold_case(fixture, "zooms")
+        let created = create_zoom_segment("zoom-1", 2.0, 2.5)
+        let with_zoom = add_zoom(demo, created)
+        let moved = move_zoom(with_zoom, "zoom-1", 3.0)
+        let trimmed = update_zoom(with_zoom, "zoom-1", ZoomPatch {
+            scale: .Some(2.4),
+            focus: .Some(ZoomFocusPatch {
+                mode: .Some(sf_core.ZoomFocusMode.Fixed),
+                x: .Some(0.25),
+                y: .Some(0.75),
+            }),
+            start: .None,
+            end: .None,
+            spotlight: .None,
+            ease: .None,
+        })
+        let removed = remove_zoom(with_zoom, "zoom-1")
+        edgold_check(
+            "zooms",
+            edgold_obj(
+                ["created", "added", "moved", "trimmed", "read", "removed"],
+                [
+                    edgold_zoom(created),
+                    sf_core.encode_project_value(with_zoom),
+                    sf_core.encode_project_value(moved),
+                    sf_core.encode_project_value(trimmed),
+                    edgold_zoom_list_json(read_zooms(with_zoom)),
+                    sf_core.encode_project_value(removed),
+                ],
+            ),
+            edgold_fld(c7, "output"),
+        )
+    }
+}
+
+test "editor pendingOps captions golden cases" {
+    provide { std.sys.Host } {
+        let fixture = edgold_load("timeline-pendingOps")?
+        let demo = edgold_demo_project()?
+        let c8 = edgold_case(fixture, "captions")
+        let created = create_caption("cap-1", 1.0, 2.5, "Hello world")
+        let with_caption = add_caption(demo, created)
+        let edited = update_caption_text(with_caption, "cap-1", "Hello brave world")
+        let moved = move_caption(with_caption, "cap-1", 2.0)
+        let cap_s = sf_core.Caption {
+            id: "cap-s",
+            start: 0.0,
+            end: 4.0,
+            text: "Hello world",
+            words: [],
+            style: .None,
+            extra: Map.new(),
+        }
+        let split_project = split_caption(add_caption(edgold_two_clips()?, cap_s), "cap-s", 2.0)
+        let removed = remove_caption(with_caption, "cap-1")
+        edgold_check(
+            "captions",
+            edgold_obj(
+                ["created", "added", "edited", "moved", "split", "removed"],
+                [
+                    edgold_caption_value(created),
+                    sf_core.encode_project_value(with_caption),
+                    sf_core.encode_project_value(edited),
+                    sf_core.encode_project_value(moved),
+                    sf_core.encode_project_value(split_project),
+                    sf_core.encode_project_value(removed),
+                ],
+            ),
+            edgold_fld(c8, "output"),
+        )
+
+        let c9 = edgold_case(fixture, "mergeCaption")
+        let merged = merge_caption(edgold_caption_project()?, "cap-a", .None)
+        edgold_check("mergeCaption", sf_core.encode_project_value(merged), edgold_fld(c9, "output"))
+    }
+}
+
+// -- media placement golden cases -------------------------------------------------------------
+
+priv fn edgold_asset(id: str, kind: sf_core.MediaKind, clip_kind: Option<sf_core.ClipKind>) -> PlacementAsset {
+    PlacementAsset { id: id.clone(), name: "Screen take", kind, clip_kind }
+}
+
+priv fn edgold_opts(at: f64, track: Option<str>) -> PlacementOptions {
+    PlacementOptions { at, canvas: sf_core.Canvas.default(), track_id: track.clone() }
+}
+
+test "editor media placement golden cases" {
+    provide { std.sys.Host } {
+        let fixture = edgold_load("app-media-placement")?
+        let demo = edgold_demo_project()?
+        assert fixture.len() == 5
+
+        let c0 = edgold_case(fixture, "defaults")
+        let canvas = sf_core.Canvas.default()
+        let video_asset = edgold_asset("a", sf_core.MediaKind.Video, .None)
+        let image_asset = edgold_asset("a", sf_core.MediaKind.Image, .None)
+        let audio_asset = edgold_asset("a", sf_core.MediaKind.Audio, .None)
+        let webcam_asset = edgold_asset("a", sf_core.MediaKind.Video, .Some(sf_core.ClipKind.Webcam))
+        let dur_asset = PlacementAsset {
+            id: "a",
+            name: "Screen take",
+            kind: sf_core.MediaKind.Video,
+            clip_kind: .None,
+            duration: .Some(42.0),
+        }
+        let clip_kinds: Vec<str> = [
+            clip_kind_for_asset(video_asset).as_str(),
+            clip_kind_for_asset(image_asset).as_str(),
+            clip_kind_for_asset(audio_asset).as_str(),
+            clip_kind_for_asset(webcam_asset).as_str(),
+        ]
+        edgold_check(
+            "placement.defaults",
+            edgold_obj(
+                ["clipKind", "duration", "constants", "transforms"],
+                [
+                    edgold_to_json(clip_kinds),
+                    edgold_f64s([
+                        duration_for_asset(image_asset),
+                        duration_for_asset(audio_asset),
+                        duration_for_asset(dur_asset),
+                    ]),
+                    edgold_obj(
+                        ["IMAGE_CLIP_DURATION", "AUDIO_CLIP_DURATION"],
+                        [
+                            std.json.Value.from_f64(IMAGE_CLIP_DURATION),
+                            std.json.Value.from_f64(AUDIO_CLIP_DURATION),
+                        ],
+                    ),
+                    edgold_obj(
+                        ["video", "webcam", "audio"],
+                        [
+                            edgold_transform(default_transform(sf_core.ClipKind.Video, canvas, .Some((1920, 1080)))),
+                            edgold_transform(default_transform(sf_core.ClipKind.Webcam, canvas, .Some((1280, 720)))),
+                            edgold_transform(default_transform(sf_core.ClipKind.Audio, canvas, .None)),
+                        ],
+                    ),
+                ],
+            ),
+            edgold_fld(c0, "output"),
+        )
+
+        let empty = demo.clone()
+        empty.tracks = []
+        let c1 = edgold_case(fixture, "insertVideo")
+        let va = edgold_asset("media-screen", sf_core.MediaKind.Video, .None)
+        let video = insert_media_asset(empty, va, edgold_opts(4.0, .None))
+        let placed_val = match video {
+            .Some(p) => edgold_obj(
+                ["trackId", "clipId", "clip", "summary"],
+                [
+                    edgold_str_value(p.track_id),
+                    edgold_str_value(p.clip_id),
+                    edgold_clip_value(p.project, p.clip_id),
+                    edgold_summary(p.project),
+                ],
+            ),
+            .None => std.json.Value.Null,
+        }
+        edgold_check(
+            "placement.insertVideo",
+            edgold_obj(["placed"], [placed_val]),
+            edgold_fld(c1, "output"),
+        )
+
+        let empty2 = demo.clone()
+        empty2.tracks = []
+        let c2 = edgold_case(fixture, "insertAudio")
+        let aa = edgold_asset("media-mic", sf_core.MediaKind.Audio, .None)
+        let audio = insert_media_asset(empty2, aa, edgold_opts(0.0, .None))
+        let audio_track = match audio { .Some(p) => edgold_str_value(p.track_id), .None => std.json.Value.Null }
+        let audio_clip = match audio { .Some(p) => edgold_str_value(p.clip_id), .None => std.json.Value.Null }
+        let audio_clip_val = match audio { .Some(p) => edgold_clip_value(p.project, p.clip_id), .None => std.json.Value.Null }
+        let audio_summary = match audio { .Some(p) => edgold_summary(p.project), .None => std.json.Value.Null }
+        edgold_check(
+            "placement.insertAudio",
+            edgold_obj(
+                ["trackId", "clipId", "clip", "summary"],
+                [audio_track, audio_clip, audio_clip_val, audio_summary],
+            ),
+            edgold_fld(c2, "output"),
+        )
+
+        let c3 = edgold_case(fixture, "requestedTracks")
+        let ma = edgold_asset("media-audio", sf_core.MediaKind.Audio, .None)
+        let requested = insert_media_asset(demo, ma, edgold_opts(60.0, .Some("track-mic")))
+        let wrong = insert_media_asset(demo, ma, edgold_opts(60.0, .Some("track-screen")))
+        let requested_val = match requested {
+            .Some(p) => edgold_obj(
+                ["trackId", "clipId", "summary"],
+                [edgold_str_value(p.track_id), edgold_str_value(p.clip_id), edgold_summary(p.project)],
+            ),
+            .None => std.json.Value.Null,
+        }
+        let wrong_val = match wrong {
+            .Some(p) => edgold_obj(
+                ["trackId", "clipId"],
+                [edgold_str_value(p.track_id), edgold_str_value(p.clip_id)],
+            ),
+            .None => std.json.Value.Null,
+        }
+        edgold_check(
+            "placement.requestedTracks",
+            edgold_obj(
+                ["requested", "wrong"],
+                [requested_val, wrong_val],
+            ),
+            edgold_fld(c3, "output"),
+        )
+
+        let c4 = edgold_case(fixture, "pair")
+        let empty3 = demo.clone()
+        empty3.tracks = []
+        let takes: Vec<PlacementAsset> = [
+            edgold_asset("take-screen", sf_core.MediaKind.Video, .Some(sf_core.ClipKind.Screen)),
+            edgold_asset("take-webcam", sf_core.MediaKind.Video, .Some(sf_core.ClipKind.Webcam)),
+        ]
+        let pair = insert_media_assets(empty3, takes, edgold_opts(0.0, .None))
+        let media_ids: Vec<str> = []
+        for track in pair.project.tracks {
+            for clip in track.clips {
+                if clip.media_id is .Some(mid) {
+                    media_ids.push(mid.clone())
+                }
+            }
+        }
+        edgold_check(
+            "placement.pair",
+            edgold_obj(
+                ["summary", "media", "find"],
+                [
+                    edgold_summary(pair.project),
+                    edgold_to_json(media_ids),
+                    edgold_opt_str(find_clip_id_for_media(pair.project, "take-webcam")),
+                ],
+            ),
+            edgold_fld(c4, "output"),
+        )
+    }
+}

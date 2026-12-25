@@ -1,0 +1,442 @@
+namespace sf_engine.scene
+
+/// Smallest value used for log-space interpolation and scale clamps.
+pub const EPSILON: f64 = 1e-6
+
+/// Balanced motion-blur default whenever a synthetic cursor is drawn and the
+/// clip has no explicit strength.
+pub const DEFAULT_CURSOR_MOTION_BLUR: f64 = 0.48
+
+/// Screen-space camera driven by timeline keyframes or auto-edit zoom blocks.
+@derive(Copy, Eq, Show)
+pub struct Camera {
+    pub scale: f64 = 1.0,
+    pub center_x: f64 = 0.0,
+    pub center_y: f64 = 0.0,
+    pub velocity_x: f64 = 0.0,
+    pub velocity_y: f64 = 0.0,
+    pub velocity_scale: f64 = 0.0,
+    pub tilt_x: f64 = 0.0,
+    pub tilt_y: f64 = 0.0,
+    pub perspective: f64 = 0.0,
+    pub tilt_z: f64 = 0.0,
+    pub window_offset_x: f64 = 0.0,
+    pub window_offset_y: f64 = 0.0,
+    pub window_lift: f64 = 0.0,
+    pub shadow_offset_x: f64 = 0.0,
+    pub shadow_offset_y: f64 = 0.0,
+    pub shadow_lift: f64 = 0.0,
+    pub bg_offset_x: f64 = 0.0,
+    pub bg_offset_y: f64 = 0.0,
+    pub bg_scale: f64 = 1.0,
+    pub bg_blur_boost: f64 = 0.0,
+    pub lens_distortion: f64 = 0.0,
+    pub lens_vignette: f64 = 0.0,
+}
+
+/// Returns the neutral 1x camera centered at the origin.
+pub fn Camera.identity() -> Camera {
+    Camera {
+        scale: 1.0,
+        center_x: 0.0,
+        center_y: 0.0,
+        velocity_x: 0.0,
+        velocity_y: 0.0,
+        velocity_scale: 0.0,
+        tilt_x: 0.0,
+        tilt_y: 0.0,
+        perspective: 0.0,
+        tilt_z: 0.0,
+        window_offset_x: 0.0,
+        window_offset_y: 0.0,
+        window_lift: 0.0,
+        shadow_offset_x: 0.0,
+        shadow_offset_y: 0.0,
+        shadow_lift: 0.0,
+        bg_offset_x: 0.0,
+        bg_offset_y: 0.0,
+        bg_scale: 1.0,
+        bg_blur_boost: 0.0,
+        lens_distortion: 0.0,
+        lens_vignette: 0.0,
+    }
+}
+
+/// Returns the neutral 1x camera centered on a canvas.
+pub fn Camera.centered(width: f64, height: f64) -> Camera {
+    Camera {
+        center_x: width * 0.5,
+        center_y: height * 0.5,
+        ..Camera.identity()
+    }
+}
+
+/// Horizontal anchored position inside `canvas_width` respecting edge `inset`.
+pub fn anchored_x(canvas_width: f64, width: f64, align: f64, inset: f64) -> f64 {
+    let x = if align < 0.25 {
+        inset
+    } else if align > 0.75 {
+        canvas_width - inset - width
+    } else {
+        (canvas_width - width) / 2.0
+    }
+    let upper = std.f64.max(canvas_width - width, 0.0)
+    std.f64.min(std.f64.max(x, 0.0), upper)
+}
+
+/// Clamps `value` into `min_v..=max_v` (IEEE `max`/`min` semantics matching Rust).
+pub fn clamp(value: f64, min_v: f64, max_v: f64) -> f64 {
+    std.f64.min(std.f64.max(value, min_v), max_v)
+}
+
+/// Linear interpolation from `a` to `b`.
+pub fn lerp(a: f64, b: f64, t: f64) -> f64 {
+    a + (b - a) * t
+}
+
+/// Interpolates a positive quantity (zoom scale) in log space.
+pub fn log_lerp(a: f64, b: f64, t: f64) -> f64 {
+    let la = std.f64.ln(std.f64.max(a, EPSILON))
+    let lb = std.f64.ln(std.f64.max(b, EPSILON))
+    std.f64.exp(lerp(la, lb, t))
+}
+
+/// Hermite smoothstep between two edges.
+pub fn smoothstep(edge0: f64, edge1: f64, value: f64) -> f64 {
+    if edge0 == edge1 {
+        return if value < edge0 { 0.0 } else { 1.0 }
+    }
+    let t = clamp((value - edge0) / (edge1 - edge0), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Smooth ease-in-out in `0..=1`.
+pub fn ease_in_out(t: f64) -> f64 {
+    let c = clamp(t, 0.0, 1.0)
+    c * c * (3.0 - 2.0 * c)
+}
+
+/// Applies optional easing to normalized progress `t`.
+pub fn apply_easing(easing: Option<sf_core.Easing>, t: f64) -> f64 {
+    match easing {
+        .Some(sf_core.Easing.EaseInOut) => ease_in_out(t),
+        _ => clamp(t, 0.0, 1.0),
+    }
+}
+
+/// How a keyframe segment interpolates its values.
+@derive(Copy, Eq, Show)
+pub enum Interpolation {
+    Linear,
+    Log,
+}
+
+priv fn segment_value(
+    previous: sf_core.Keyframe,
+    current: sf_core.Keyframe,
+    time: f64,
+    interpolation: Interpolation,
+) -> f64 {
+    let span = current.time - previous.time
+    let raw = if span <= EPSILON {
+        1.0
+    } else {
+        (time - previous.time) / span
+    }
+    let t = apply_easing(previous.easing, raw)
+    match interpolation {
+        .Log => log_lerp(previous.value, current.value, t),
+        .Linear => lerp(previous.value, current.value, t),
+    }
+}
+
+priv fn evaluate_linear(keyframes: [sf_core.Keyframe], time: f64, interpolation: Interpolation) -> f64 {
+    let first = keyframes[0]
+    if time <= first.time {
+        return first.value
+    }
+    let previous = first
+    for i in 1..keyframes.len() {
+        let current = keyframes[i]
+        if time <= current.time {
+            return segment_value(previous, current, time, interpolation)
+        }
+        previous = current
+    }
+    previous.value
+}
+
+priv fn partition_point_kf(keyframes: [sf_core.Keyframe], time: f64) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = keyframes.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if keyframes[mid].time < time {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+/// Samples a keyframe track (binary search, linear fallback on unsorted/NaN input),
+/// clamping outside the first/last keyframe; each segment uses its left keyframe's easing.
+pub fn evaluate_keyframes(
+    keyframes: Option<[sf_core.Keyframe]>,
+    time: f64,
+    fallback: f64,
+    interpolation: Interpolation,
+) -> f64 {
+    let .Some(keys) = keyframes else { return fallback }
+    if keys.is_empty() {
+        return fallback
+    }
+    if time.is_nan() {
+        return evaluate_linear(keys, time, interpolation)
+    }
+    let index = partition_point_kf(keys, time)
+    if index == 0 {
+        return keys[0].value
+    }
+    if index == keys.len() {
+        return keys[keys.len() - 1].value
+    }
+    let previous = keys[index - 1]
+    let current = keys[index]
+    let sorted = previous.time <= current.time
+        && (index < 2 || keys[index - 2].time <= previous.time)
+        && (index + 1 >= keys.len() || current.time <= keys[index + 1].time)
+    if !sorted {
+        return evaluate_linear(keys, time, interpolation)
+    }
+    segment_value(previous, current, time, interpolation)
+}
+
+priv fn eval_opt_vec_kf(
+    keys: Option<Vec<sf_core.Keyframe>>,
+    time: f64,
+    fallback: f64,
+    interpolation: Interpolation,
+) -> f64 {
+    match keys {
+        .Some(v) => evaluate_keyframes(.Some(v.view_of()), time, fallback, interpolation),
+        .None => fallback,
+    }
+}
+
+priv fn eval_camera_state(
+    keyframes: Option<sf_core.ClipKeyframes>,
+    time: f64,
+    width: f64,
+    height: f64,
+) -> (f64, f64, f64) {
+    match keyframes {
+        .Some(keys) => {
+            let s = std.f64.max(eval_opt_vec_kf(keys.scale, time, 1.0, Interpolation.Log), EPSILON)
+            let cx = eval_opt_vec_kf(keys.x, time, width * 0.5, Interpolation.Linear)
+            let cy = eval_opt_vec_kf(keys.y, time, height * 0.5, Interpolation.Linear)
+            (s, cx, cy)
+        }
+        .None => (1.0, width * 0.5, height * 0.5),
+    }
+}
+
+/// Writes the camera state at `time` into `target` (log scale, linear center,
+/// finite-difference velocity from `previous_time`). Zero heap allocations.
+pub fn write_camera(
+    mut target: Camera,
+    keyframes: Option<sf_core.ClipKeyframes>,
+    time: f64,
+    width: f64,
+    height: f64,
+    previous_time: Option<f64>,
+) {
+    let (scale, center_x, center_y) = eval_camera_state(keyframes, time, width, height)
+    target.scale = scale
+    target.center_x = center_x
+    target.center_y = center_y
+    target.velocity_x = 0.0
+    target.velocity_y = 0.0
+    target.velocity_scale = 0.0
+    target.tilt_x = 0.0
+    target.tilt_y = 0.0
+    target.perspective = 0.0
+    target.tilt_z = 0.0
+    target.window_offset_x = 0.0
+    target.window_offset_y = 0.0
+    target.window_lift = 0.0
+    target.shadow_offset_x = 0.0
+    target.shadow_offset_y = 0.0
+    target.shadow_lift = 0.0
+    target.bg_offset_x = 0.0
+    target.bg_offset_y = 0.0
+    target.bg_scale = 1.0
+    target.bg_blur_boost = 0.0
+    target.lens_distortion = 0.0
+    target.lens_vignette = 0.0
+    if previous_time is .Some(prev) {
+        if prev < time {
+            let (prev_scale, prev_x, prev_y) = eval_camera_state(keyframes, prev, width, height)
+            let dt = time - prev
+            target.velocity_x = (center_x - prev_x) / dt
+            target.velocity_y = (center_y - prev_y) / dt
+            target.velocity_scale = (std.f64.ln(scale) - std.f64.ln(prev_scale)) / dt
+        }
+    }
+}
+
+/// Zero-alloc overload reading `ClipKeyframes` directly from a `Clip` without cloning.
+pub fn write_camera_from_clip(
+    mut target: Camera,
+    clip: sf_core.Clip,
+    time: f64,
+    width: f64,
+    height: f64,
+    previous_time: Option<f64>,
+) {
+    let s = eval_clip_scale_kf(clip, time, 1.0)
+    let scale = std.f64.max(s, EPSILON)
+    let center_x = eval_clip_x_kf(clip, time, width * 0.5)
+    let center_y = eval_clip_y_kf(clip, time, height * 0.5)
+    target.scale = scale
+    target.center_x = center_x
+    target.center_y = center_y
+    target.velocity_x = 0.0
+    target.velocity_y = 0.0
+    target.velocity_scale = 0.0
+    target.tilt_x = 0.0
+    target.tilt_y = 0.0
+    target.perspective = 0.0
+    target.tilt_z = 0.0
+    target.window_offset_x = 0.0
+    target.window_offset_y = 0.0
+    target.window_lift = 0.0
+    target.shadow_offset_x = 0.0
+    target.shadow_offset_y = 0.0
+    target.shadow_lift = 0.0
+    target.bg_offset_x = 0.0
+    target.bg_offset_y = 0.0
+    target.bg_scale = 1.0
+    target.bg_blur_boost = 0.0
+    target.lens_distortion = 0.0
+    target.lens_vignette = 0.0
+    if previous_time is .Some(prev) {
+        if prev < time {
+            let ps = std.f64.max(eval_clip_scale_kf(clip, prev, 1.0), EPSILON)
+            let px = eval_clip_x_kf(clip, prev, width * 0.5)
+            let py = eval_clip_y_kf(clip, prev, height * 0.5)
+            let dt = time - prev
+            target.velocity_x = (center_x - px) / dt
+            target.velocity_y = (center_y - py) / dt
+            target.velocity_scale = (std.f64.ln(scale) - std.f64.ln(ps)) / dt
+        }
+    }
+}
+
+pub fn eval_clip_scale_kf(clip: sf_core.Clip, time: f64, fallback: f64) -> f64 {
+    match clip.keyframes.scale {
+        .Some(v) => evaluate_keyframes(.Some(v.view_of()), time, fallback, Interpolation.Log),
+        .None => fallback,
+    }
+}
+
+pub fn eval_clip_x_kf(clip: sf_core.Clip, time: f64, fallback: f64) -> f64 {
+    match clip.keyframes.x {
+        .Some(v) => evaluate_keyframes(.Some(v.view_of()), time, fallback, Interpolation.Linear),
+        .None => fallback,
+    }
+}
+
+pub fn eval_clip_y_kf(clip: sf_core.Clip, time: f64, fallback: f64) -> f64 {
+    match clip.keyframes.y {
+        .Some(v) => evaluate_keyframes(.Some(v.view_of()), time, fallback, Interpolation.Linear),
+        .None => fallback,
+    }
+}
+
+/// One-off convenience around `write_camera`.
+pub fn camera_from_keyframes(
+    keyframes: Option<sf_core.ClipKeyframes>,
+    time: f64,
+    width: f64,
+    height: f64,
+    previous_time: Option<f64>,
+) -> Camera {
+    let camera = Camera.centered(width, height)
+    write_camera(mut camera, keyframes, time, width, height, previous_time)
+    camera
+}
+
+/// A directional motion-blur sample in normalized UV space.
+@derive(Copy, Eq, Show)
+pub struct MotionBlurSample {
+    pub u: f64 = 0.0,
+    pub v: f64 = 0.0,
+    pub strength: f64 = 0.0,
+}
+
+pub fn MotionBlurSample.default() -> MotionBlurSample {
+    MotionBlurSample { u: 0.0, v: 0.0, strength: 0.0 }
+}
+
+/// Writes a motion-blur sample for a moving camera into `out`.
+pub fn write_motion_blur_sample(
+    mut out: MotionBlurSample,
+    camera: Camera,
+    frame_seconds: f64,
+    project_to_pixels_x: f64,
+    project_to_pixels_y: f64,
+    output_width: f64,
+    output_height: f64,
+    gain: f64,
+) {
+    let dx = -camera.velocity_x * camera.scale * frame_seconds * project_to_pixels_x
+    let dy = -camera.velocity_y * camera.scale * frame_seconds * project_to_pixels_y
+    let pixels = std.f64.hypot(dx, dy)
+    let strength = clamp((pixels - 0.5) / 10.0, 0.0, 1.0) * clamp(gain, 0.0, 1.0)
+    if strength <= 0.0 || pixels <= EPSILON {
+        out.u = 0.0
+        out.v = 0.0
+        out.strength = 0.0
+        return
+    }
+    let sc = std.f64.min(16.0 / pixels, 1.0) * strength
+    out.u = (dx / std.f64.max(output_width, 1.0)) * sc
+    out.v = (dy / std.f64.max(output_height, 1.0)) * sc
+    out.strength = strength
+}
+
+/// Formats a CSS pixel number without a trailing `.0` for exact integers (matches Rust/JS).
+pub fn format_px(value: f64) -> str {
+    if value.is_finite() && value == std.f64.trunc(value) && value >= -9007199254740992.0 && value <= 9007199254740992.0 {
+        let iv = value.to_i64()
+        "$iv"
+    } else {
+        "$value"
+    }
+}
+
+/// Convenience wrapper around `write_motion_blur_sample`.
+pub fn motion_blur_sample(
+    camera: Camera,
+    frame_seconds: f64,
+    project_to_pixels_x: f64,
+    project_to_pixels_y: f64,
+    output_width: f64,
+    output_height: f64,
+    gain: f64,
+) -> MotionBlurSample {
+    let out = MotionBlurSample.default()
+    write_motion_blur_sample(
+        mut out,
+        camera,
+        frame_seconds,
+        project_to_pixels_x,
+        project_to_pixels_y,
+        output_width,
+        output_height,
+        gain,
+    )
+    out
+}

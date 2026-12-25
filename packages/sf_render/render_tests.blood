@@ -1,0 +1,442 @@
+namespace sf_render
+
+priv fn abs_i32(x: i32) -> i32 {
+    if x < 0 { -x } else { x }
+}
+
+priv fn px_offset(w: u32, x: u32, y: u32) -> u64 {
+    ((y.to_u64() * w.to_u64()) + x.to_u64()) * 4
+}
+
+priv fn make_solid_tex(w: u32, h: u32, r: u8, g: u8, b: u8, a: u8) -> Vec<u8> {
+    let count = w.to_u64() * h.to_u64() * 4
+    let buf: Vec<u8> = Vec.with_capacity<u8>(count)
+    for _ in 0..(w.to_u64() * h.to_u64()) {
+        buf.push(r)
+        buf.push(g)
+        buf.push(b)
+        buf.push(a)
+    }
+    buf
+}
+
+priv fn make_pattern_tex(w: u32, h: u32) -> Vec<u8> {
+    let count = w.to_u64() * h.to_u64() * 4
+    let buf: Vec<u8> = Vec.with_capacity<u8>(count)
+    for y in 0..h {
+        for x in 0..w {
+            buf.push((x % 256).to_u8())
+            buf.push((y % 256).to_u8())
+            buf.push(((x ^ y) % 256).to_u8())
+            buf.push(255)
+        }
+    }
+    buf
+}
+
+test "probe activates wgpu_vulkan backend" {
+    provide { GpuRaw } {
+        set_force_software(false)
+        let probed = gpu_probe()
+        assert probed == 1
+        let c = Compositor.new(64, 64)?
+        let kind = c.backend_kind()
+        let name = c.backend_name()
+        dbg("backend=$name kind=$kind")
+        c.close()
+        assert kind == BACKEND_WGPU_VULKAN
+        assert name.len() > 0
+    }
+}
+
+test "solid background pixel correctness" {
+    provide { GpuRaw } {
+        let w: u32 = 64
+        let h: u32 = 64
+        let c = Compositor.new(w, h)?
+        defer c.close()
+        let bg = GpuBackground.solid(0.25, 0.5, 0.75, 1.0)
+        let empty_layers: [GpuLayer; 0] = []
+        let empty_blurs: [GpuBlurBlock; 0] = []
+        let stats = c.render(bg, empty_layers, GpuPost.none(), GpuCursor.hidden(), empty_blurs)?
+        assert stats.draw_calls >= 1
+        let out: Vec<u8> = Vec.filled<u8>(w.to_u64() * h.to_u64() * 4, 0)
+        c.readback_rgba(mut out)?
+        let off = px_offset(w, 32, 32)
+        let r = out[off].to_i32()
+        let g = out[off + 1].to_i32()
+        let b = out[off + 2].to_i32()
+        let a = out[off + 3].to_i32()
+        assert abs_i32(r - 64) <= 6
+        assert abs_i32(g - 128) <= 6
+        assert abs_i32(b - 191) <= 6
+        assert a >= 250
+    }
+}
+
+test "linear gradient pixel correctness" {
+    provide { GpuRaw } {
+        let w: u32 = 128
+        let h: u32 = 64
+        let c = Compositor.new(w, h)?
+        defer c.close()
+        // angle = pi/2 -> left (from) to right (to)
+        let bg = GpuBackground.linear([1.0, 0.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0], 1.5707963)
+        let empty_layers: [GpuLayer; 0] = []
+        let empty_blurs: [GpuBlurBlock; 0] = []
+        let _ = c.render(bg, empty_layers, GpuPost.none(), GpuCursor.hidden(), empty_blurs)?
+        let out: Vec<u8> = Vec.filled<u8>(w.to_u64() * h.to_u64() * 4, 0)
+        c.readback_rgba(mut out)?
+        let left = px_offset(w, 8, 32)
+        let right = px_offset(w, 120, 32)
+        let lr = out[left].to_i32()
+        let lb = out[left + 2].to_i32()
+        let rr = out[right].to_i32()
+        let rb = out[right + 2].to_i32()
+        assert lr > lb + 80
+        assert rb > rr + 80
+    }
+}
+
+test "layer compositing with opacity and rounded mask" {
+    provide { GpuRaw } {
+        let w: u32 = 128
+        let h: u32 = 128
+        let c = Compositor.new(w, h)?
+        defer c.close()
+        let tex = make_solid_tex(64, 64, 0, 255, 0, 255)
+        let uploaded = c.upload_texture(0, 1, 64, 64, tex)?
+        assert uploaded
+        let bg = GpuBackground.solid(0.0, 0.0, 0.0, 1.0)
+        let layer = GpuLayer {
+            asset_slot: 0
+            x: 32.0
+            y: 32.0
+            w: 64.0
+            h: 64.0
+            opacity: 0.5
+            radius: 20.0
+            mask_shape: MASK_ROUNDED
+            ..GpuLayer {}
+        }
+        let layers: [GpuLayer; 1] = [layer]
+        let empty_blurs: [GpuBlurBlock; 0] = []
+        let _ = c.render(bg, layers, GpuPost.none(), GpuCursor.hidden(), empty_blurs)?
+        let out: Vec<u8> = Vec.filled<u8>(w.to_u64() * h.to_u64() * 4, 0)
+        c.readback_rgba(mut out)?
+        let center = px_offset(w, 64, 64)
+        let corner_in = px_offset(w, 33, 33)
+        let outside = px_offset(w, 8, 8)
+        let cg = out[center + 1].to_i32()
+        let k_g = out[corner_in + 1].to_i32()
+        let og = out[outside + 1].to_i32()
+        // Center is ~50% green over black (~127)
+        assert cg >= 95 && cg <= 165
+        // Corner inside bounding box is clipped out by radius=20 rounded mask
+        assert k_g < 20
+        // Outside rect stays black
+        assert og < 10
+    }
+}
+
+test "cursor dot renders onto frame" {
+    provide { GpuRaw } {
+        let w: u32 = 128
+        let h: u32 = 128
+        let c = Compositor.new(w, h)?
+        defer c.close()
+        let bg = GpuBackground.solid(0.0, 0.0, 0.0, 1.0)
+        let cursor = GpuCursor {
+            visible: 1
+            x: 64.0
+            y: 64.0
+            size: 40.0
+            opacity: 1.0
+            style: 1
+            shape: 3
+            ..GpuCursor {}
+        }
+        let empty_layers: [GpuLayer; 0] = []
+        let empty_blurs: [GpuBlurBlock; 0] = []
+        let _ = c.render(bg, empty_layers, GpuPost.none(), cursor, empty_blurs)?
+        let out: Vec<u8> = Vec.filled<u8>(w.to_u64() * h.to_u64() * 4, 0)
+        c.readback_rgba(mut out)?
+        let center = px_offset(w, 64, 64)
+        let far = px_offset(w, 8, 8)
+        let cr = out[center].to_i32()
+        let fr = out[far].to_i32()
+        assert cr > 120
+        assert fr < 15
+    }
+}
+
+test "texture cache skips upload on unchanged frame_key" {
+    provide { GpuRaw } {
+        let c = Compositor.new(64, 64)?
+        defer c.close()
+        let tex = make_solid_tex(32, 32, 200, 100, 50, 255)
+        let first = c.upload_texture(2, 42, 32, 32, tex)?
+        let second = c.upload_texture(2, 42, 32, 32, tex)?
+        let third = c.upload_texture(2, 43, 32, 32, tex)?
+        assert first
+        assert !second
+        assert third
+    }
+}
+
+test "resize updates compositor dimensions and output size" {
+    provide { GpuRaw } {
+        let c = Compositor.new(64, 64)?
+        defer c.close()
+        c.resize(160, 90)?
+        assert c.width() == 160
+        assert c.height() == 90
+        let bg = GpuBackground.solid(0.8, 0.2, 0.1, 1.0)
+        let empty_layers: [GpuLayer; 0] = []
+        let empty_blurs: [GpuBlurBlock; 0] = []
+        let _ = c.render(bg, empty_layers, GpuPost.none(), GpuCursor.hidden(), empty_blurs)?
+        let out: Vec<u8> = Vec.filled<u8>(160 * 90 * 4, 0)
+        c.readback_rgba(mut out)?
+        let mid = px_offset(160, 80, 45)
+        let mr = out[mid].to_i32()
+        let mb = out[mid + 2].to_i32()
+        assert mr > 180
+        assert mb < 45
+    }
+}
+
+test "adaptive next_render_scale steps cleanly" {
+    assert next_render_scale(22.0, 1.0) == 0.85
+    assert next_render_scale(22.0, 0.85) == 0.7
+    assert next_render_scale(22.0, 0.7) == 0.55
+    assert next_render_scale(22.0, 0.55) == 0.55
+    assert next_render_scale(14.0, 0.85) == 0.85
+    assert next_render_scale(6.0, 0.55) == 0.7
+    assert next_render_scale(6.0, 0.7) == 0.85
+    assert next_render_scale(6.0, 0.85) == 1.0
+    assert next_render_scale(6.0, 1.0) == 1.0
+}
+
+test "software fallback renders solid and layer cleanly" {
+    provide { GpuRaw } {
+        set_force_software(true)
+        defer set_force_software(false)
+        let c = Compositor.new(64, 64)?
+        defer c.close()
+        let kind = c.backend_kind()
+        let tex = make_solid_tex(32, 32, 0, 255, 0, 255)
+        let _ = c.upload_texture(0, 7, 32, 32, tex)?
+        let bg = GpuBackground.solid(0.0, 0.0, 1.0, 1.0)
+        let layer = GpuLayer {
+            asset_slot: 0
+            x: 16.0
+            y: 16.0
+            w: 32.0
+            h: 32.0
+            opacity: 1.0
+            radius: 0.0
+            mask_shape: MASK_RECT
+            ..GpuLayer {}
+        }
+        let layers: [GpuLayer; 1] = [layer]
+        let empty_blurs: [GpuBlurBlock; 0] = []
+        let _ = c.render(bg, layers, GpuPost.none(), GpuCursor.hidden(), empty_blurs)?
+        let out: Vec<u8> = Vec.filled<u8>(64 * 64 * 4, 0)
+        c.readback_rgba(mut out)?
+        let mid = px_offset(64, 32, 32)
+        let out_px = px_offset(64, 4, 4)
+        let mg = out[mid + 1].to_i32()
+        let ob = out[out_px + 2].to_i32()
+        assert kind == BACKEND_SOFTWARE
+        assert mg > 220
+        assert ob > 220
+    }
+}
+
+test "zero heap allocations over 60 steady-state 1080p frames" {
+    provide { GpuRaw } {
+        set_force_software(false)
+        let w: u32 = 1920
+        let h: u32 = 1080
+        let c = Compositor.new(w, h)?
+        defer c.close()
+        let screen_tex = make_pattern_tex(1920, 1080)
+        let cam_tex = make_pattern_tex(480, 270)
+        let _ = c.upload_texture(0, 1, 1920, 1080, screen_tex)?
+        let _ = c.upload_texture(1, 1, 480, 270, cam_tex)?
+        let bg = GpuBackground.linear([0.106, 0.122, 0.165, 1.0], [0.027, 0.035, 0.051, 1.0], 2.356)
+        let layers: [GpuLayer; 2] = [
+            GpuLayer {
+                asset_slot: 0
+                x: 160.0
+                y: 90.0
+                w: 1600.0
+                h: 900.0
+                opacity: 1.0
+                radius: 18.0
+                mask_shape: MASK_ROUNDED
+                shadow_opacity: 0.35
+                shadow_blur: 40.0
+                shadow_offset_y: 20.0
+                frame_kind: FRAME_MACOS
+                frame_pad: 32.0
+                ..GpuLayer {}
+            },
+            GpuLayer {
+                asset_slot: 1
+                x: 120.0
+                y: 700.0
+                w: 480.0
+                h: 270.0
+                opacity: 1.0
+                radius: 24.0
+                mask_shape: MASK_ROUNDED
+                is_webcam: 1
+                ..GpuLayer {}
+            }
+        ]
+        let blurs: [GpuBlurBlock; 1] = [
+            GpuBlurBlock { x: 384.0, y: 324.0, w: 768.0, h: 270.0, strength: 0.8, feather: 12.0, radius: 12.0 }
+        ]
+        let post = GpuPost {
+            motion_blur_x: 0.004
+            motion_blur_y: -0.002
+            spotlight_strength: 0.35
+            spotlight_x: 960.0
+            spotlight_y: 540.0
+            spotlight_radius: 420.0
+            spotlight_feather: 90.0
+            lens_distortion: 0.02
+            lens_vignette: 0.25
+            lens_cx: 960.0
+            lens_cy: 540.0
+            ..GpuPost {}
+        }
+        let cursor = GpuCursor {
+            visible: 1
+            x: 960.0
+            y: 540.0
+            size: 32.0
+            opacity: 1.0
+            style: 0
+            shape: 0
+            ripple_progress: 0.4
+            ripple_opacity: 0.5
+            ..GpuCursor {}
+        }
+        // Warm up
+        for _ in 0..8 {
+            let _ = c.submit_only(bg, layers, post, cursor, blurs, false)?
+        }
+        c.wait()?
+        let before = std.perf.heap_allocs()
+        for _ in 0..60 {
+            let _ = c.submit_only(bg, layers, post, cursor, blurs, false)?
+        }
+        let after = std.perf.heap_allocs()
+        c.wait()?
+        let delta = after - before
+        dbg("steady-state 60x1080p heap_allocs delta=$delta")
+        assert delta == 0
+    }
+}
+
+test "1080p60 frame budget" {
+    provide { GpuRaw } {
+        set_force_software(false)
+        let w: u32 = 1920
+        let h: u32 = 1080
+        let c = Compositor.new(w, h)?
+        defer c.close()
+        let adapter = c.backend_name()
+        let kind = c.backend_kind()
+        let has_ts = c.has_timestamps()
+        let screen_tex = make_pattern_tex(1920, 1080)
+        let cam_tex = make_pattern_tex(480, 270)
+        let _ = c.upload_texture(0, 1, 1920, 1080, screen_tex)?
+        let _ = c.upload_texture(1, 1, 480, 270, cam_tex)?
+        let bg = GpuBackground.linear([0.106, 0.122, 0.165, 1.0], [0.027, 0.035, 0.051, 1.0], 2.356)
+        let layers: [GpuLayer; 2] = [
+            GpuLayer {
+                asset_slot: 0
+                x: 160.0
+                y: 90.0
+                w: 1600.0
+                h: 900.0
+                opacity: 1.0
+                radius: 18.0
+                mask_shape: MASK_ROUNDED
+                shadow_opacity: 0.35
+                shadow_blur: 40.0
+                shadow_offset_y: 20.0
+                frame_kind: FRAME_MACOS
+                frame_pad: 32.0
+                ..GpuLayer {}
+            },
+            GpuLayer {
+                asset_slot: 1
+                x: 120.0
+                y: 700.0
+                w: 480.0
+                h: 270.0
+                opacity: 1.0
+                radius: 24.0
+                mask_shape: MASK_ROUNDED
+                is_webcam: 1
+                ..GpuLayer {}
+            }
+        ]
+        let blurs: [GpuBlurBlock; 1] = [
+            GpuBlurBlock { x: 384.0, y: 324.0, w: 768.0, h: 270.0, strength: 0.8, feather: 12.0, radius: 12.0 }
+        ]
+        let post = GpuPost {
+            motion_blur_x: 0.004
+            motion_blur_y: -0.002
+            spotlight_strength: 0.35
+            spotlight_x: 960.0
+            spotlight_y: 540.0
+            spotlight_radius: 420.0
+            spotlight_feather: 90.0
+            lens_distortion: 0.02
+            lens_vignette: 0.25
+            lens_cx: 960.0
+            lens_cy: 540.0
+            ..GpuPost {}
+        }
+        let cursor = GpuCursor {
+            visible: 1
+            x: 960.0
+            y: 540.0
+            size: 32.0
+            opacity: 1.0
+            style: 0
+            shape: 0
+            ripple_progress: 0.4
+            ripple_opacity: 0.5
+            ..GpuCursor {}
+        }
+        for _ in 0..8 {
+            let _ = c.submit_only(bg, layers, post, cursor, blurs, false)?
+        }
+        c.wait()?
+        let cpu_total: f64 = 0.0
+        let gpu_total: f64 = 0.0
+        let gpu_frames: u64 = 0
+        for _ in 0..60 {
+            let s = c.submit_only(bg, layers, post, cursor, blurs, has_ts)?
+            cpu_total += s.cpu_ms
+            if s.gpu_ms >= 0.0 {
+                gpu_total += s.gpu_ms
+                gpu_frames += 1
+            }
+        }
+        c.wait()?
+        let cpu_avg = cpu_total / 60.0
+        let gpu_avg = if gpu_frames > 0 { gpu_total / gpu_frames.to_f64() } else { -1.0 }
+        dbg("1080p60 adapter=$adapter kind=$kind has_ts=$has_ts cpu_ms=$cpu_avg gpu_ms=$gpu_avg gpu_frames=$gpu_frames")
+        assert cpu_avg < 2.0
+        if gpu_frames > 0 {
+            assert gpu_avg < 4.0
+        }
+    }
+}

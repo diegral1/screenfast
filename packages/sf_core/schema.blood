@@ -1,0 +1,1070 @@
+namespace sf_core
+
+// Map<str, std.json.Value> map type is `Map<str, std.json.Value>` (preserves unknown JSON fields across round-trips).
+
+// -- constants --------------------------------------------------------------------------------
+
+pub const DEFAULT_CAPTION_MARGIN: f64 = 48.0
+pub const DEFAULT_KEYSTROKE_MARGIN: f64 = 32.0
+pub const MAX_EDGE_MARGIN: f64 = 200.0
+pub const ZOOM_EDGE_OVERSCAN_DEFAULT: f64 = 0.18
+pub const DEFAULT_CAMERA_FOCUS_TRANSITION: f64 = 0.85
+pub const DEFAULT_CAMERA_FOCUS_DURATION: f64 = 4.0
+pub const ZOOM_EFFECT_KEY: str = "zoomEffect"
+pub const CAPTION_STYLE_KEY: str = "captionStyle"
+pub const LEGACY_CAPTION_STYLE_KEY: str = "cliCaptionStyle"
+pub const PLACEMENT_X_KEY: str = "placementX"
+pub const PLACEMENT_Y_KEY: str = "placementY"
+pub const PLACEMENT_SCALE_KEY: str = "placementScale"
+
+// -- enums ------------------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum TrackKind { Video, Audio }
+
+pub fn TrackKind.as_str(k: TrackKind) -> str {
+    match k { .Video => "video", .Audio => "audio" }
+}
+
+pub fn TrackKind.from_str(s: str) -> Option<TrackKind> {
+    match s { "video" => .Some(.Video), "audio" => .Some(.Audio), _ => .None }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ClipKind { Screen, Webcam, Video, Image, Audio }
+
+pub fn ClipKind.as_str(k: ClipKind) -> str {
+    match k {
+        .Screen => "screen",
+        .Webcam => "webcam",
+        .Video => "video",
+        .Image => "image",
+        .Audio => "audio",
+    }
+}
+
+pub fn ClipKind.from_str(s: str) -> Option<ClipKind> {
+    match s {
+        "screen" => .Some(.Screen),
+        "webcam" => .Some(.Webcam),
+        "video" => .Some(.Video),
+        "image" => .Some(.Image),
+        "audio" => .Some(.Audio),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Easing { Linear, EaseInOut }
+
+pub fn Easing.as_str(e: Easing) -> str {
+    match e { .Linear => "linear", .EaseInOut => "easeInOut" }
+}
+
+pub fn Easing.from_str(s: str) -> Option<Easing> {
+    match s { "linear" => .Some(.Linear), "easeInOut" => .Some(.EaseInOut), _ => .None }
+}
+
+@derive(Copy, Eq, Show)
+pub enum GradientPreset { Aurora, Mesh, Waves, Plasma, Sunset, Silk }
+
+pub fn GradientPreset.as_str(p: GradientPreset) -> str {
+    match p {
+        .Aurora => "aurora",
+        .Mesh => "mesh",
+        .Waves => "waves",
+        .Plasma => "plasma",
+        .Sunset => "sunset",
+        .Silk => "silk",
+    }
+}
+
+pub fn GradientPreset.from_str(s: str) -> Option<GradientPreset> {
+    match s {
+        "aurora" => .Some(.Aurora),
+        "mesh" => .Some(.Mesh),
+        "waves" => .Some(.Waves),
+        "plasma" => .Some(.Plasma),
+        "sunset" => .Some(.Sunset),
+        "silk" => .Some(.Silk),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum GradientMode { Linear, Radial }
+
+pub fn GradientMode.as_str(m: GradientMode) -> str {
+    match m { .Linear => "linear", .Radial => "radial" }
+}
+
+pub fn GradientMode.from_str(s: str) -> Option<GradientMode> {
+    match s { "linear" => .Some(.Linear), "radial" => .Some(.Radial), _ => .None }
+}
+
+@derive(Copy, Eq, Show)
+pub enum BackgroundType { Gradient, Color, Image, Video }
+
+pub fn BackgroundType.as_str(t: BackgroundType) -> str {
+    match t {
+        .Gradient => "gradient",
+        .Color => "color",
+        .Image => "image",
+        .Video => "video",
+    }
+}
+
+pub fn BackgroundType.from_str(s: str) -> Option<BackgroundType> {
+    match s {
+        "gradient" => .Some(.Gradient),
+        "color" => .Some(.Color),
+        "image" => .Some(.Image),
+        "video" => .Some(.Video),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum MaskShape { Rounded, Circle, Square, Rectangle, Full }
+
+pub fn MaskShape.as_str(s: MaskShape) -> str {
+    match s {
+        .Rounded => "rounded",
+        .Circle => "circle",
+        .Square => "square",
+        .Rectangle => "rectangle",
+        .Full => "full",
+    }
+}
+
+pub fn MaskShape.from_str(s: str) -> Option<MaskShape> {
+    match s {
+        "rounded" => .Some(.Rounded),
+        "circle" => .Some(.Circle),
+        "square" => .Some(.Square),
+        "rectangle" => .Some(.Rectangle),
+        "full" => .Some(.Full),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum DeviceFrameKind { Macos, Browser, Laptop, Phone }
+
+pub fn DeviceFrameKind.as_str(k: DeviceFrameKind) -> str {
+    match k {
+        .Macos => "macos",
+        .Browser => "browser",
+        .Laptop => "laptop",
+        .Phone => "phone",
+    }
+}
+
+pub fn DeviceFrameKind.from_str(s: str) -> Option<DeviceFrameKind> {
+    match s {
+        "macos" => .Some(.Macos),
+        "browser" => .Some(.Browser),
+        "laptop" => .Some(.Laptop),
+        "phone" => .Some(.Phone),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum BlurFollowMode { Fixed, Cursor, Zoom }
+
+pub fn BlurFollowMode.as_str(m: BlurFollowMode) -> str {
+    match m { .Fixed => "fixed", .Cursor => "cursor", .Zoom => "zoom" }
+}
+
+pub fn BlurFollowMode.from_str(s: str) -> Option<BlurFollowMode> {
+    match s {
+        "fixed" => .Some(.Fixed),
+        "cursor" => .Some(.Cursor),
+        "zoom" => .Some(.Zoom),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum CaptionFont { Sans, Serif, Mono }
+
+pub fn CaptionFont.as_str(f: CaptionFont) -> str {
+    match f { .Sans => "sans", .Serif => "serif", .Mono => "mono" }
+}
+
+pub fn CaptionFont.from_str(s: str) -> Option<CaptionFont> {
+    match s {
+        "sans" => .Some(.Sans),
+        "serif" => .Some(.Serif),
+        "mono" => .Some(.Mono),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ZoomFocusMode { Auto, Fixed }
+
+pub fn ZoomFocusMode.as_str(m: ZoomFocusMode) -> str {
+    match m { .Auto => "auto", .Fixed => "fixed" }
+}
+
+pub fn ZoomFocusMode.from_str(s: str) -> Option<ZoomFocusMode> {
+    match s { "auto" => .Some(.Auto), "fixed" => .Some(.Fixed), _ => .None }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ZoomEase { Linear, EaseInOut, Spring }
+
+pub fn ZoomEase.as_str(e: ZoomEase) -> str {
+    match e { .Linear => "linear", .EaseInOut => "easeInOut", .Spring => "spring" }
+}
+
+pub fn ZoomEase.from_str(s: str) -> Option<ZoomEase> {
+    match s {
+        "linear" => .Some(.Linear),
+        "easeInOut" => .Some(.EaseInOut),
+        "spring" => .Some(.Spring),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum CursorStyle { Precise, Soft, Outline, Native }
+
+pub fn CursorStyle.as_str(s: CursorStyle) -> str {
+    match s {
+        .Precise => "precise",
+        .Soft => "soft",
+        .Outline => "outline",
+        .Native => "native",
+    }
+}
+
+pub fn CursorStyle.from_str(s: str) -> Option<CursorStyle> {
+    match s {
+        "precise" => .Some(.Precise),
+        "soft" => .Some(.Soft),
+        "outline" => .Some(.Outline),
+        "native" => .Some(.Native),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum KeystrokeKind { Shortcut, Typing, Key }
+
+pub fn KeystrokeKind.as_str(k: KeystrokeKind) -> str {
+    match k { .Shortcut => "shortcut", .Typing => "typing", .Key => "key" }
+}
+
+pub fn KeystrokeKind.from_str(s: str) -> Option<KeystrokeKind> {
+    match s {
+        "shortcut" => .Some(.Shortcut),
+        "typing" => .Some(.Typing),
+        "key" => .Some(.Key),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum MediaKind { Video, Audio, Image }
+
+pub fn MediaKind.as_str(k: MediaKind) -> str {
+    match k { .Video => "video", .Audio => "audio", .Image => "image" }
+}
+
+pub fn MediaKind.from_str(s: str) -> Option<MediaKind> {
+    match s {
+        "video" => .Some(.Video),
+        "audio" => .Some(.Audio),
+        "image" => .Some(.Image),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum CaptionPosition {
+    TopLeft, Top, TopRight,
+    MiddleLeft, Middle, MiddleRight,
+    BottomLeft, Bottom, BottomRight,
+}
+
+pub fn CaptionPosition.as_str(p: CaptionPosition) -> str {
+    match p {
+        .TopLeft => "topLeft",
+        .Top => "top",
+        .TopRight => "topRight",
+        .MiddleLeft => "middleLeft",
+        .Middle => "middle",
+        .MiddleRight => "middleRight",
+        .BottomLeft => "bottomLeft",
+        .Bottom => "bottom",
+        .BottomRight => "bottomRight",
+    }
+}
+
+pub fn CaptionPosition.from_str(s: str) -> Option<CaptionPosition> {
+    match s {
+        "topLeft" => .Some(.TopLeft),
+        "top" => .Some(.Top),
+        "topRight" => .Some(.TopRight),
+        "middleLeft" => .Some(.MiddleLeft),
+        "middle" => .Some(.Middle),
+        "middleRight" => .Some(.MiddleRight),
+        "bottomLeft" => .Some(.BottomLeft),
+        "bottom" => .Some(.Bottom),
+        "bottomRight" => .Some(.BottomRight),
+        _ => .None,
+    }
+}
+
+pub fn CaptionPosition.index9(p: CaptionPosition) -> u64 {
+    match p {
+        .TopLeft => 0, .Top => 1, .TopRight => 2,
+        .MiddleLeft => 3, .Middle => 4, .MiddleRight => 5,
+        .BottomLeft => 6, .Bottom => 7, .BottomRight => 8,
+    }
+}
+
+pub fn CaptionPosition.anchor(p: CaptionPosition) -> (f64, f64) {
+    let i = p.index9()
+    ((i % 3).to_f64() * 0.5, (i / 3).to_f64() * 0.5)
+}
+
+@derive(Copy, Eq, Show)
+pub enum KeystrokePosition {
+    TopLeft, TopCenter, TopRight,
+    MiddleLeft, MiddleCenter, MiddleRight,
+    BottomLeft, BottomCenter, BottomRight,
+}
+
+pub fn KeystrokePosition.as_str(p: KeystrokePosition) -> str {
+    match p {
+        .TopLeft => "topLeft",
+        .TopCenter => "topCenter",
+        .TopRight => "topRight",
+        .MiddleLeft => "middleLeft",
+        .MiddleCenter => "middleCenter",
+        .MiddleRight => "middleRight",
+        .BottomLeft => "bottomLeft",
+        .BottomCenter => "bottomCenter",
+        .BottomRight => "bottomRight",
+    }
+}
+
+pub fn KeystrokePosition.from_str(s: str) -> Option<KeystrokePosition> {
+    match s {
+        "topLeft" => .Some(.TopLeft),
+        "topCenter" => .Some(.TopCenter),
+        "topRight" => .Some(.TopRight),
+        "middleLeft" => .Some(.MiddleLeft),
+        "middleCenter" => .Some(.MiddleCenter),
+        "middleRight" => .Some(.MiddleRight),
+        "bottomLeft" => .Some(.BottomLeft),
+        "bottomCenter" => .Some(.BottomCenter),
+        "bottomRight" => .Some(.BottomRight),
+        _ => .None,
+    }
+}
+
+pub fn KeystrokePosition.index9(p: KeystrokePosition) -> u64 {
+    match p {
+        .TopLeft => 0, .TopCenter => 1, .TopRight => 2,
+        .MiddleLeft => 3, .MiddleCenter => 4, .MiddleRight => 5,
+        .BottomLeft => 6, .BottomCenter => 7, .BottomRight => 8,
+    }
+}
+
+pub fn KeystrokePosition.anchor(p: KeystrokePosition) -> (f64, f64) {
+    let i = p.index9()
+    ((i % 3).to_f64() * 0.5, (i / 3).to_f64() * 0.5)
+}
+
+/// Visual treatment of a zoom; kebab-case in JSON (`tilt-3d`, `dynamic-3d`).
+@derive(Copy, Eq, Show)
+pub enum ZoomEffect { Classic, Tilt3d, Dynamic3d, Dolly, Float, Lens }
+
+pub fn ZoomEffect.as_str(e: ZoomEffect) -> str {
+    match e {
+        .Classic => "classic",
+        .Tilt3d => "tilt-3d",
+        .Dynamic3d => "dynamic-3d",
+        .Dolly => "dolly",
+        .Float => "float",
+        .Lens => "lens",
+    }
+}
+
+pub fn ZoomEffect.from_str(s: str) -> Option<ZoomEffect> {
+    match s {
+        "classic" => .Some(.Classic),
+        "tilt-3d" => .Some(.Tilt3d),
+        "dynamic-3d" => .Some(.Dynamic3d),
+        "dolly" => .Some(.Dolly),
+        "float" => .Some(.Float),
+        "lens" => .Some(.Lens),
+        _ => .None,
+    }
+}
+
+pub fn ZoomEffect.label(e: ZoomEffect) -> str {
+    match e {
+        .Classic => "Classic",
+        .Tilt3d => "3D Stage",
+        .Dynamic3d => "Parallax",
+        .Dolly => "Dolly",
+        .Float => "Float",
+        .Lens => "Lens Focus",
+    }
+}
+
+// -- structs ----------------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct Keyframe {
+    pub time: f64 = 0.0,
+    pub value: f64 = 0.0,
+    pub easing: Option<Easing> = .None,
+}
+
+@derive(Copy, Eq, Show)
+pub struct CropRect {
+    pub x: f64 = 0.0,
+    pub y: f64 = 0.0,
+    pub width: f64 = 0.0,
+    pub height: f64 = 0.0,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Transform {
+    pub x: f64 = 0.0,
+    pub y: f64 = 0.0,
+    pub width: f64 = 0.0,
+    pub height: f64 = 0.0,
+    pub scale: f64 = 1.0,
+    pub rotation: f64 = 0.0,
+    pub opacity: f64 = 1.0,
+    pub radius: f64 = 0.0,
+}
+
+pub fn Transform.default() -> Transform {
+    Transform { x: 0.0, y: 0.0, width: 0.0, height: 0.0, scale: 1.0, rotation: 0.0, opacity: 1.0, radius: 0.0 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Shadow {
+    pub opacity: Option<f64> = .None,
+    pub blur: Option<f64> = .None,
+    pub offset_y: Option<f64> = .None,
+}
+
+pub fn Shadow.default() -> Shadow {
+    Shadow { opacity: .None, blur: .None, offset_y: .None }
+}
+
+@derive(Eq, Show)
+pub struct ClipEffects {
+    pub cursor: bool = false,
+    pub cursor_style: Option<CursorStyle> = .None,
+    pub cursor_size: Option<f64> = .None,
+    pub cursor_idle_hide: Option<f64> = .None,
+    pub motion_blur: f64 = 0.0,
+    pub matte: Option<bool> = .None,
+    pub matte_softness: Option<f64> = .None,
+    pub background_blur: Option<bool> = .None,
+    pub background_blur_strength: Option<f64> = .None,
+}
+
+pub fn ClipEffects.default() -> ClipEffects {
+    ClipEffects {
+        cursor: false,
+        cursor_style: .None,
+        cursor_size: .None,
+        cursor_idle_hide: .None,
+        motion_blur: 0.0,
+        matte: .None,
+        matte_softness: .None,
+        background_blur: .None,
+        background_blur_strength: .None,
+    }
+}
+
+pub fn ClipEffects.background_blur_enabled(e: ClipEffects) -> bool {
+    e.background_blur ?? (e.matte ?? false)
+}
+
+pub fn ClipEffects.background_blur_strength_value(e: ClipEffects) -> f64 {
+    let s = e.background_blur_strength ?? (e.matte_softness ?? 0.5)
+    if s.is_finite() { clamp_f64(s, 0.0, 1.0) } else { 0.5 }
+}
+
+pub fn ClipEffects.cursor_visible(e: ClipEffects) -> bool {
+    e.cursor || e.cursor_style == .Some(CursorStyle.Native)
+}
+
+@derive(Copy, Eq, Show)
+pub struct MaskKeyframe {
+    pub time: f64 = 0.0,
+    pub shape: MaskShape = MaskShape.Rounded,
+    pub duration: Option<f64> = .None,
+    pub easing: Option<Easing> = .None,
+}
+
+@derive(Eq, Show)
+pub struct MaskStyle {
+    pub shape: MaskShape = MaskShape.Rounded,
+    pub radius: Option<f64> = .None,
+    pub feather: Option<f64> = .None,
+    pub border_width: Option<f64> = .None,
+    pub border_color: Option<str> = .None,
+    pub keyframes: Option<Vec<MaskKeyframe>> = .None,
+}
+
+pub fn MaskStyle.default() -> MaskStyle {
+    MaskStyle {
+        shape: MaskShape.Rounded,
+        radius: .None,
+        feather: .None,
+        border_width: .None,
+        border_color: .None,
+        keyframes: .None,
+    }
+}
+
+@derive(Eq, Show)
+pub struct DeviceFrame {
+    pub kind: DeviceFrameKind,
+    pub color: Option<str> = .None,
+}
+
+@derive(Eq, Show)
+pub struct ClipKeyframes {
+    pub scale: Option<Vec<Keyframe>> = .None,
+    pub x: Option<Vec<Keyframe>> = .None,
+    pub y: Option<Vec<Keyframe>> = .None,
+}
+
+pub fn ClipKeyframes.default() -> ClipKeyframes {
+    ClipKeyframes { scale: .None, x: .None, y: .None }
+}
+
+@derive(Eq)
+pub struct Clip {
+    pub id: str = "",
+    pub name: str = "",
+    pub kind: ClipKind = ClipKind.Screen,
+    pub start: f64 = 0.0,
+    pub duration: f64 = 0.0,
+    pub source_in: f64 = 0.0,
+    pub media_id: Option<str> = .None,
+    pub transform: Transform,
+    pub keyframes: ClipKeyframes,
+    pub volume: f64 = 1.0,
+    pub fade_in: f64 = 0.0,
+    pub fade_out: f64 = 0.0,
+    pub video_fade_in: f64 = 0.0,
+    pub video_fade_out: f64 = 0.0,
+    pub crossfade: Option<f64> = .None,
+    pub muted: bool = false,
+    pub effects: ClipEffects,
+    pub shadow: Option<Shadow> = .None,
+    pub crop: Option<CropRect> = .None,
+    pub mask: Option<MaskStyle> = .None,
+    pub frame: Option<DeviceFrame> = .None,
+    pub extra: Map<str, std.json.Value>,
+}
+
+pub fn Clip.default() -> Clip {
+    Clip {
+        id: "",
+        name: "",
+        kind: ClipKind.Screen,
+        start: 0.0,
+        duration: 0.0,
+        source_in: 0.0,
+        media_id: .None,
+        transform: Transform.default(),
+        keyframes: ClipKeyframes.default(),
+        volume: 1.0,
+        fade_in: 0.0,
+        fade_out: 0.0,
+        video_fade_in: 0.0,
+        video_fade_out: 0.0,
+        crossfade: .None,
+        muted: false,
+        effects: ClipEffects.default(),
+        shadow: .None,
+        crop: .None,
+        mask: .None,
+        frame: .None,
+        extra: Map.new(),
+    }
+}
+
+@derive(Eq)
+pub struct Track {
+    pub id: str = "",
+    pub kind: TrackKind = TrackKind.Video,
+    pub name: str = "",
+    pub muted: bool = false,
+    pub locked: bool = false,
+    pub clips: Vec<Clip>,
+    pub extra: Map<str, std.json.Value>,
+}
+
+pub fn Track.default() -> Track {
+    Track {
+        id: "",
+        kind: TrackKind.Video,
+        name: "",
+        muted: false,
+        locked: false,
+        clips: [],
+        extra: Map.new(),
+    }
+}
+
+@derive(Eq)
+pub struct Background {
+    pub kind: BackgroundType = BackgroundType.Gradient,
+    pub from: str = "#151513",
+    pub to: str = "#10100f",
+    pub angle: f64 = 135.0,
+    pub url: Option<str> = .None,
+    pub blur: f64 = 0.0,
+    pub gradient: Option<GradientMode> = .None,
+    pub preset: Option<GradientPreset> = .None,
+    pub asset_id: Option<str> = .None,
+    pub duration: Option<f64> = .None,
+    pub padding: Option<f64> = .None,
+    pub extra: Map<str, std.json.Value>,
+}
+
+pub fn Background.default() -> Background {
+    Background {
+        kind: BackgroundType.Gradient,
+        from: "#151513",
+        to: "#10100f",
+        angle: 135.0,
+        url: .None,
+        blur: 0.0,
+        gradient: .None,
+        preset: .None,
+        asset_id: .None,
+        duration: .None,
+        padding: .None,
+        extra: Map.new(),
+    }
+}
+
+@derive(Eq)
+pub struct BlurBlock {
+    pub id: str = "",
+    pub start: f64 = 0.0,
+    pub duration: f64 = 0.0,
+    pub x: f64 = 0.0,
+    pub y: f64 = 0.0,
+    pub width: f64 = 0.0,
+    pub height: f64 = 0.0,
+    pub rotation: f64 = 0.0,
+    pub strength: f64 = 0.0,
+    pub feather: f64 = 0.0,
+    pub radius: Option<f64> = .None,
+    pub follow: BlurFollowMode = BlurFollowMode.Fixed,
+    pub fade: Option<f64> = .None,
+    pub extra: Map<str, std.json.Value>,
+}
+
+@derive(Eq, Show)
+pub struct CaptionWord {
+    pub text: str = "",
+    pub start: f64 = 0.0,
+    pub end: f64 = 0.0,
+}
+
+@derive(Eq, Show)
+pub struct CaptionStyle {
+    pub font: CaptionFont = CaptionFont.Sans,
+    pub size: f64 = 48.0,
+    pub position: CaptionPosition = CaptionPosition.Bottom,
+    pub highlight_word: bool = true,
+    pub text_color: Option<str> = .None,
+    pub outline_color: Option<str> = .None,
+    pub outline_width: Option<f64> = .None,
+    pub background_color: Option<str> = .None,
+    pub background_opacity: Option<f64> = .None,
+    pub background_radius: Option<f64> = .None,
+    pub highlight_color: Option<str> = .None,
+    pub font_weight: Option<u32> = .None,
+    pub margin: Option<f64> = .None,
+}
+
+pub fn CaptionStyle.default() -> CaptionStyle {
+    CaptionStyle {
+        font: CaptionFont.Sans,
+        size: 48.0,
+        position: CaptionPosition.Bottom,
+        highlight_word: true,
+        text_color: .None,
+        outline_color: .None,
+        outline_width: .None,
+        background_color: .None,
+        background_opacity: .None,
+        background_radius: .None,
+        highlight_color: .None,
+        font_weight: .None,
+        margin: .None,
+    }
+}
+
+pub fn CaptionStyle.margin_value(s: CaptionStyle) -> f64 {
+    match s.margin {
+        .Some(v) if v.is_finite() => clamp_f64(v, 0.0, MAX_EDGE_MARGIN),
+        _ => DEFAULT_CAPTION_MARGIN,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct TextPlacement {
+    pub x: f64,
+    pub y: f64,
+    pub scale: f64,
+}
+
+priv fn placement_from_extra(extra: Map<str, std.json.Value>) -> Option<TextPlacement> {
+    let x = match extra.get_view(PLACEMENT_X_KEY) { .Some(v) => v.as_f64()?, .None => return .None }
+    let y = match extra.get_view(PLACEMENT_Y_KEY) { .Some(v) => v.as_f64()?, .None => return .None }
+    if !x.is_finite() || !y.is_finite() {
+        return .None
+    }
+    let scale = match extra.get_view(PLACEMENT_SCALE_KEY) {
+        .Some(v) => match v.as_f64() {
+            .Some(s) if s.is_finite() && s > 0.0 => s,
+            _ => 1.0,
+        }
+        .None => 1.0,
+    }
+    .Some(TextPlacement {
+        x: clamp_f64(x, 0.0, 1.0),
+        y: clamp_f64(y, 0.0, 1.0),
+        scale: clamp_f64(scale, 0.1, 8.0),
+    })
+}
+
+priv fn placement_into_extra(mut extra: Map<str, std.json.Value>, placement: Option<TextPlacement>) {
+    match placement {
+        .Some(p) => {
+            let cx = if p.x.is_finite() { clamp_f64(p.x, 0.0, 1.0) } else { 0.5 }
+            let cy = if p.y.is_finite() { clamp_f64(p.y, 0.0, 1.0) } else { 0.5 }
+            let s = if p.scale.is_finite() && p.scale > 0.0 { clamp_f64(p.scale, 0.1, 8.0) } else { 1.0 }
+            extra.insert(PLACEMENT_X_KEY.clone(), std.json.Value.from_f64(cx))
+            extra.insert(PLACEMENT_Y_KEY.clone(), std.json.Value.from_f64(cy))
+            extra.insert(PLACEMENT_SCALE_KEY.clone(), std.json.Value.from_f64(s))
+        }
+        .None => {
+            let _ = extra.remove(PLACEMENT_X_KEY)
+            let _ = extra.remove(PLACEMENT_Y_KEY)
+            let _ = extra.remove(PLACEMENT_SCALE_KEY)
+        }
+    }
+}
+
+@derive(Eq)
+pub struct Caption {
+    pub id: str = "",
+    pub start: f64 = 0.0,
+    pub end: f64 = 0.0,
+    pub text: str = "",
+    pub words: Vec<CaptionWord>,
+    pub style: Option<CaptionStyle> = .None,
+    pub extra: Map<str, std.json.Value>,
+}
+
+pub fn Caption.placement(c: Caption) -> Option<TextPlacement> {
+    placement_from_extra(c.extra)
+}
+
+pub fn Caption.with_placement(c: Caption, placement: Option<TextPlacement>) -> Caption {
+    let out = c.clone()
+    placement_into_extra(mut out.extra, placement)
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub struct KeystrokeOverlayStyle {
+    pub enabled: bool = false,
+    pub position: KeystrokePosition = KeystrokePosition.BottomLeft,
+    pub size: f64 = 30.0,
+    pub opacity: f64 = 0.92,
+    pub margin: Option<f64> = .None,
+}
+
+pub fn KeystrokeOverlayStyle.default() -> KeystrokeOverlayStyle {
+    KeystrokeOverlayStyle {
+        enabled: false,
+        position: KeystrokePosition.BottomLeft,
+        size: 30.0,
+        opacity: 0.92,
+        margin: .None,
+    }
+}
+
+pub fn KeystrokeOverlayStyle.margin_value(s: KeystrokeOverlayStyle) -> f64 {
+    match s.margin {
+        .Some(v) if v.is_finite() => clamp_f64(v, 0.0, MAX_EDGE_MARGIN),
+        _ => DEFAULT_KEYSTROKE_MARGIN,
+    }
+}
+
+@derive(Eq)
+pub struct KeystrokeChip {
+    pub id: str = "",
+    pub start: f64 = 0.0,
+    pub end: f64 = 0.0,
+    pub text: str = "",
+    pub kind: KeystrokeKind = KeystrokeKind.Shortcut,
+    pub keys: Vec<str>,
+    pub modifiers: KeyModifiers,
+    pub key_count: u32 = 0,
+    pub extra: Map<str, std.json.Value>,
+}
+
+pub fn KeystrokeChip.placement(c: KeystrokeChip) -> Option<TextPlacement> {
+    placement_from_extra(c.extra)
+}
+
+pub fn KeystrokeChip.with_placement(c: KeystrokeChip, placement: Option<TextPlacement>) -> KeystrokeChip {
+    let out = c.clone()
+    placement_into_extra(mut out.extra, placement)
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub struct ZoomFocus {
+    pub mode: ZoomFocusMode = ZoomFocusMode.Auto,
+    pub x: f64 = 0.5,
+    pub y: f64 = 0.5,
+}
+
+pub fn ZoomFocus.default() -> ZoomFocus {
+    ZoomFocus { mode: ZoomFocusMode.Auto, x: 0.5, y: 0.5 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ZoomSpotlight {
+    pub enabled: bool = false,
+    pub dim: f64 = 0.5,
+    pub radius: f64 = 0.0,
+    pub feather: f64 = 0.3,
+}
+
+@derive(Eq)
+pub struct ZoomSegment {
+    pub id: str = "",
+    pub start: f64 = 0.0,
+    pub end: f64 = 0.0,
+    pub scale: f64 = 1.0,
+    pub focus: ZoomFocus,
+    pub spotlight: Option<ZoomSpotlight> = .None,
+    pub ease: Option<ZoomEase> = .None,
+    pub effect: Option<ZoomEffect> = .None,
+    pub ramp_in: Option<f64> = .None,
+    pub ramp_out: Option<f64> = .None,
+    pub clicks: Option<u32> = .None,
+    pub focus_width: Option<f64> = .None,
+    pub focus_height: Option<f64> = .None,
+    pub extra: Map<str, std.json.Value>,
+}
+
+pub fn ZoomSegment.resolved_effect(z: ZoomSegment, global: ZoomEffect) -> ZoomEffect {
+    z.effect ?? global
+}
+
+@derive(Eq)
+pub struct CameraFocusSegment {
+    pub id: str = "",
+    pub start: f64 = 0.0,
+    pub end: f64 = 0.0,
+    pub transition_in: f64 = 0.85,
+    pub transition_out: f64 = 0.85,
+    pub extra: Map<str, std.json.Value>,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Canvas {
+    pub width: u32 = 1920,
+    pub height: u32 = 1080,
+    pub fps: f64 = 60.0,
+}
+
+pub fn Canvas.default() -> Canvas {
+    Canvas { width: 1920, height: 1080, fps: 60.0 }
+}
+
+@derive(Eq, Show)
+pub struct AssetMetadata {
+    pub kind: MediaKind = MediaKind.Video,
+    pub duration: f64 = 0.0,
+    pub width: u32 = 0,
+    pub height: u32 = 0,
+    pub fps: Option<f64> = .None,
+    pub video_codec: Option<str> = .None,
+    pub audio_codec: Option<str> = .None,
+    pub has_video: bool = false,
+    pub has_audio: bool = false,
+    pub rotation: u32 = 0,
+    pub sample_rate: Option<u32> = .None,
+    pub channels: Option<u32> = .None,
+    pub bitrate: Option<f64> = .None,
+    pub file_size: u64 = 0,
+    pub mime_type: str = "",
+}
+
+pub fn AssetMetadata.default() -> AssetMetadata {
+    AssetMetadata {
+        kind: MediaKind.Video,
+        duration: 0.0,
+        width: 0,
+        height: 0,
+        fps: .None,
+        video_codec: .None,
+        audio_codec: .None,
+        has_video: false,
+        has_audio: false,
+        rotation: 0,
+        sample_rate: .None,
+        channels: .None,
+        bitrate: .None,
+        file_size: 0,
+        mime_type: "",
+    }
+}
+
+pub fn AssetMetadata.image(width: u32, height: u32, mime_type: str) -> AssetMetadata {
+    AssetMetadata {
+        kind: MediaKind.Image,
+        duration: 0.0,
+        width,
+        height,
+        fps: .None,
+        video_codec: .None,
+        audio_codec: .None,
+        has_video: true,
+        has_audio: false,
+        rotation: 0,
+        sample_rate: .None,
+        channels: .None,
+        bitrate: .None,
+        file_size: 0,
+        mime_type: mime_type.clone(),
+    }
+}
+
+@derive(Eq)
+pub struct ProjectAsset {
+    pub id: str = "",
+    pub name: str = "",
+    pub rel_path: Option<str> = .None,
+    pub abs_path: Option<str> = .None,
+    pub fingerprint: str = "",
+    pub metadata: AssetMetadata,
+    pub extra: Map<str, std.json.Value>,
+}
+
+@derive(Eq)
+pub struct Project {
+    pub version: u32 = 2,
+    pub id: str = "",
+    pub name: str = "",
+    pub created_at: str = "",
+    pub updated_at: str = "",
+    pub canvas: Canvas,
+    pub background: Background,
+    pub tracks: Vec<Track>,
+    pub captions: Vec<Caption>,
+    pub zooms: Option<Vec<ZoomSegment>> = .None,
+    pub blurs: Option<Vec<BlurBlock>> = .None,
+    pub camera_focus: Vec<CameraFocusSegment>,
+    pub keystrokes: Option<Vec<KeystrokeChip>> = .None,
+    pub keystroke_style: Option<KeystrokeOverlayStyle> = .None,
+    pub assets: Option<Vec<ProjectAsset>> = .None,
+    pub extra: Map<str, std.json.Value>,
+}
+
+/// Creates a blank 1080p60 project at `PROJECT_VERSION`.
+pub fn Project.blank(id: str, name: str) -> Project {
+    Project {
+        version: PROJECT_VERSION,
+        id: id.clone(),
+        name: name.clone(),
+        created_at: "",
+        updated_at: "",
+        canvas: Canvas.default(),
+        background: Background.default(),
+        tracks: [],
+        captions: [],
+        zooms: .None,
+        blurs: .None,
+        camera_focus: [],
+        keystrokes: .None,
+        keystroke_style: .None,
+        assets: .None,
+        extra: Map.new(),
+    }
+}
+
+/// Finds a clip by id across all tracks.
+pub fn Project.find_clip(p: Project, clip_id: str) -> Option<Clip> {
+    for t in p.tracks {
+        for c in t.clips {
+            if c.id == clip_id {
+                return .Some(c.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Finds the track containing a clip id.
+pub fn Project.find_track_of_clip(p: Project, clip_id: str) -> Option<Track> {
+    for t in p.tracks {
+        for c in t.clips {
+            if c.id == clip_id {
+                return .Some(t.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Returns the timeline end of the last clip or keystroke block, at least 1.0 second.
+pub fn Project.duration(p: Project) -> f64 {
+    let max_end: f64 = 1.0
+    for t in p.tracks {
+        for c in t.clips {
+            let e = c.start + c.duration
+            if e > max_end {
+                max_end = e
+            }
+        }
+    }
+    if p.keystrokes is .Some(ks) {
+        for k in ks {
+            if k.end > max_end {
+                max_end = k.end
+            }
+        }
+    }
+    max_end
+}
+
+/// Converts a timeline time to a time inside the clip's source media.
+pub fn timeline_to_source(clip: Clip, timeline_time: f64) -> f64 {
+    clip.source_in + (timeline_time - clip.start)
+}
+
+/// Converts a source-media time back to a timeline time.
+pub fn source_to_timeline(clip: Clip, source_time: f64) -> f64 {
+    clip.start + (source_time - clip.source_in)
+}

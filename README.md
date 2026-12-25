@@ -1,189 +1,77 @@
 <p align="center">
-  <img src="assets/screenfast.svg" width="200" alt="ScreenFast" />
+  <img src="assets/screenfast.svg" width="180" alt="ScreenFast" />
 </p>
 
 <h1 align="center">ScreenFast</h1>
 
 <p align="center">
-  <strong>Fast, local-first video editing for software demos.</strong><br />
-  A native desktop app in Rust, with a <a href="https://github.com/anomalyco/rune">Rune</a> UI and a
-  <a href="https://github.com/gfx-rs/wgpu">wgpu</a> compositor. Record, auto-zoom, caption, matte and
-  export a hardware-encoded MP4, WebM or GIF. Nothing leaves your machine.
+  <strong>Local-first native video editor for software demos — written in <a href="https://blood-lang.org">Blood</a>.</strong><br />
+  Record, auto-zoom, caption, matte and export hardware-accelerated MP4, WebM or GIF. Nothing leaves your machine.
 </p>
 
-<p align="center"><strong>v0.5.0</strong></p>
+<p align="center"><strong>v0.6.0 (Blood)</strong></p>
 
-## Performance at a glance
+## Performance
 
-| | ScreenFast v0.5.0 | Typical Electron recorder |
-| --- | --- | --- |
-| Stripped binary | **~54 MB** | — |
-| Idle memory (RSS) | **~183 MB** | installer alone is 200–272 MB |
-| GPU frame submit at 1080p60 | **~1.5 ms** | — |
-| CPU per frame at 1080p60 | < 2 ms | — |
-| Cold start to an interactive window | < 500 ms | — |
+Measured on Linux x86-64 (Intel UHD Graphics TGL GT1 Vulkan, FFmpeg 9 LGPL):
 
-No browser runtime, no bundled Chromium, no server render, no upload.
-
-## What's new in v0.5.0
-
-- **Synchronized multi-stream capture** — screen, webcam, microphone and system audio are recorded
-  as aligned, separate sources on one timeline, with late-starting sources re-aligned to a shared
-  clock.
-- **Auto-zoom with a pinned webcam** — pointer telemetry still becomes editable zoom blocks, and the
-  webcam now stays pinned in place while the screen zooms underneath it.
-- **Layered direct-manipulation canvas** — drag and resize captions, keystrokes, blur blocks, the
-  webcam and the screen directly on the preview, hit-tested in z-order. Hold **Shift** (or Lock
-  ratio) to aspect-lock any resize.
-- **Draggable fade curves** — fade pins on the timeline can be dragged to shape clip fades and
-  crossfades by hand.
-- **Real recorded sound effects** — clicks and typing are genuine recordings (a real mouse-switch
-  click and a mechanical keyboard), not synthesised blips, mixed quietly by default.
-- **Built-in backgrounds** — five seamless looping video backgrounds and five mesh-gradient images
-  ship in the binary, alongside animated shader presets and your own media.
-- **[Hex](https://anoma.ly/hex) transcription** — captions are transcribed locally on the GPU by the
-  Hex app, with its vocabulary swaps, replacements and spoken-formatting pipeline applied, so
-  product names come out spelled right. Whisper remains available as a fallback path.
-- **More export formats** — hardware-accelerated MP4 and WebM, a palette-optimised **GIF** preset
-  (≤15 fps, ≤720p long edge, for READMEs and posts), and **SRT/VTT subtitle export** — an `.srt`
-  sidecar lands next to your MP4 from the export dialog, and the export engine renders WebVTT too.
+| Metric | ScreenFast v0.6.0 (Blood) | Previous v0.5.0 (Rust) |
+| --- | ---: | ---: |
+| Stripped binary | **2.0 MB** | 82.7 MB |
+| External package dependencies | **0** | 679 crates |
+| 1080p60 GPU frame (CPU / GPU) | **0.28 ms / 2.86 ms** | 0.45 ms / 3.55 ms |
+| 1080p60 H.264 export throughput | **53.2 fps** (260 MB RSS) | 22.4 fps (495 MB RSS) |
+| Cold start (`--help`) | **20 ms** (32.6 MB RSS) | 40 ms (55.2 MB RSS) |
+| Scene build (1080p, 0 allocs) | **391 ns/frame** | — |
+| Realtime audio mixer (16 voices, 0 allocs) | **8.5 µs / 256 frames** | — |
+| Incremental typecheck (1 file) | **< 0.01 s** | 7.72 s |
+| Full test suite (120 tests, 37 golden fixtures) | **3.30 s** | 56.68 s |
 
 ## Features
 
-- **Record** the desktop, a window or a display, plus webcam, microphone and system audio. A
-  floating native HUD keeps the timer and controls above your other apps and stays out of the
-  recording where the OS allows it.
-- **Auto-zoom** from real pointer telemetry: clicks and cursor movement become editable zoom blocks
-  on the Effects lane, with spring camera motion and optional motion blur.
-- **Keys**: recorded keystrokes become editable chips on the Keys lane, with real recorded
-  click/typing SFX on generated audio tracks.
-- **Look**: animated backgrounds, built-in looping video and image backgrounds, padding, shadows,
-  device frames, webcam shapes and a virtual green screen from an on-device matte.
-- **Captions**: word-level transcripts from [Hex](https://anoma.ly/hex) (local, GPU-accelerated),
-  editable in the timeline and burned into preview and export — or exported as an SRT/VTT sidecar.
-  Models are downloaded once and verified locally.
-- **Edit**: multi-track timeline, split, trim, snapping, draggable fade pins, crossfade, voiceover,
-  blur and redaction blocks — all with undo/redo, and a canvas you manipulate directly.
-- **Export**: deterministic offline render to H.264/HEVC MP4, VP9/AV1 WebM where available, or a
-  palette GIF, in 16:9, 9:16 or 1:1, with the platform hardware encoder and the same scene the
-  preview shows.
+- **Record**: screen, webcam, mic and system audio with pause-excluding clock and synchronized pointer/keyboard telemetry.
+- **Auto-zoom & camera**: click clusters become editable spring-smoothed zoom segments (`classic`, `tilt-3d`, `float`, `lens`, spotlight) with pinned webcam and fullscreen camera focus.
+- **Keys & SFX**: recorded keystrokes become editable overlay chips with click/typing SFX placement.
+- **Look**: solid/gradient/image/video/animated shader backgrounds, rounded/circle/custom masks, shadows, device frames (`macos`, `browser`, `laptop`, `phone`), redaction blur blocks, and portrait matte smoothing.
+- **Captions**: local [Hex](https://anoma.ly/hex) transcription integration, word-level karaoke layout, SRT/VTT export, and energy VAD idle speedup.
+- **Edit**: multi-track timeline, split, trim, snap, crossfades, undo/redo store (cap 100) with atomic `.ezdit` project bundles.
+- **Export**: GPU-composited offline render to MP4 (H.264/HEVC), WebM (VP9), palette GIF, and SRT/VTT sidecars.
 
-Everything runs locally. There is no account, no server render and no upload.
+## Quick start
 
-## Install
+Requires [Blood 0.0.22](https://blood-lang.org), Clang 16+, and FFmpeg 9 development libraries (`libavformat`, `libavcodec`, `libavutil`, `libswscale`, `libswresample`). On Linux, install `libasound2-dev`, `libx11-dev`, `libfreetype6-dev`, and optionally [`wgpu-native` v29](https://github.com/gfx-rs/wgpu-native/releases) for hardware Vulkan compositing (falls back cleanly to CPU software compositing if absent).
 
-Download the installer for your platform from
-[GitHub Releases](https://github.com/diegraldev/screenfast/releases/latest):
+```sh
+# Install Blood
+curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh
+export PATH="$HOME/.blood/bin:$PATH"
 
-| Platform | Package                                  |
-| -------- | ---------------------------------------- |
-| macOS    | `.dmg` / `.zip` (Apple silicon)          |
-| Windows  | `.msi` / NSIS `.exe`                     |
-| Linux    | `.AppImage`, `.deb` and `.rpm`           |
-
-Ubuntu/Debian users can install the `.deb` directly; Fedora users can run
-[`packaging/linux/install-fedora.sh`](packaging/linux/install-fedora.sh). A Flatpak manifest lives in
-[`packaging/flatpak/`](packaging/flatpak/) while Flathub submission is pending.
-
-The builds are unsigned by default: macOS needs **Open Anyway** in System Settings, and Windows
-SmartScreen needs **More info → Run anyway**. Code signing is optional and never blocks a release.
-
-For captions, install [Hex](https://anoma.ly/hex) and open it once to finish setup. ScreenFast
-detects it automatically and guides you if it's missing or stopped.
-
-## Build from source
-
-Requires Rust stable (the pinned toolchain in `rust-toolchain.toml` installs automatically), a Vulkan
-or Metal capable GPU, and FFmpeg 9 development libraries.
-
-```bash
-cargo run -p ezdit       # build and launch the editor
-cargo xtask package      # build a platform installer
+# Verify, test, and build
+blood check
+blood lint
+blood test
+blood build --release sf_app.main -o build/screenfast
 ```
 
-Platform prerequisites:
+## CLI & headless UI
 
-- **macOS 13+**: Xcode command line tools, `brew install ffmpeg pkg-config`. System audio needs
-  macOS 13; screen capture needs the Screen Recording permission.
-- **Windows 10/11**: the MSVC toolchain and FFmpeg via `vcpkg install ffmpeg:x64-windows` (set
-  `FFMPEG_DIR` to `…\vcpkg\installed\x64-windows`).
-- **Linux**: the development packages listed in
-  [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (PipeWire, Wayland, ALSA, FFmpeg,
-  Vulkan). Wayland capture goes through the xdg-desktop-portal ScreenCast dialog.
+The same 2 MB binary runs both the native desktop GUI and a scriptable headless CLI (`--json` supported everywhere; exit codes `0` ok, `1` error, `2` usage):
 
-## Development
+```sh
+./build/screenfast --help
+./build/screenfast --json project create "Launch demo"
+./build/screenfast --project "Launch demo" --json media import take.mp4 --at 0
+./build/screenfast --project "Launch demo" --json export run --output out.mp4 --preset 1080p --fps 60 --captions-srt
+./build/screenfast --project "Launch demo" --json export run --output out.gif --preset gif
+./build/screenfast --project "Launch demo" --json export snap --output frame.png --at 0.4
 
-| Command                              | What it does                                          |
-| ------------------------------------ | ----------------------------------------------------- |
-| `cargo run -p ezdit`                 | Run the desktop app                                   |
-| `cargo check --workspace -q`         | Type check without linking                            |
-| `cargo xtask verify`                 | Definition of done: fmt, clippy, nextest, cargo deny |
-| `cargo xtask verify --quick`         | Fast pre-push gate (<15 s, pure crates)               |
-| `cargo xtask install-hooks`          | Wire `.githooks/pre-push`                             |
-| `cargo xtask generate-sfx`           | Validate the bundled click/typing recordings          |
-| `cargo xtask package`                | Build the installer for the current platform          |
-| `cargo xtask bundle-ffmpeg`          | Stage the LGPL FFmpeg dynamic libraries               |
-| `cargo run -p ezdit -- --snap …`     | Headless screenshot/tree/script for UI checks         |
-
-See [AGENTS.md](AGENTS.md) for the full conventions and the definition of done.
-
-## CLI & Agent Control
-
-The same binary is a headless, scriptable CLI — no GUI needed to create projects, import media,
-add zoom/blur/captions/keys edits, or export. Exit codes are `0` ok / `1` error / `2` usage, and
-`--json` (accepted anywhere) switches stdout to machine-readable JSON:
-
-```bash
-screenfast --help
-screenfast --json project create "Launch demo"
-screenfast --project "Launch demo" --json media import take.mp4 --at 0
-screenfast --project "Launch demo" export run --output out.mp4 --preset 1080p --quality high --captions-srt --json
-screenfast --project "Launch demo" export run --output out.gif --preset gif --json
+# Headless UI inspection & screenshot
+./build/screenfast --tree /tmp/tree.json --settle
+./build/screenfast --snap /tmp/editor.png --at 0.4 --size 1280x800
 ```
 
-Agents (OpenCode/Claude/Codex) should use the bundled skill at
-[`skills/screenfast/SKILL.md`](skills/screenfast/SKILL.md) — full command reference, JSON/exit-code
-contract, and end-to-end recipes (demo-from-recording, batch polish, inspect-first). Copy it to
-`~/.config/opencode/skills/screenfast/SKILL.md` to make it available to OpenCode sessions.
+See [skills/screenfast/SKILL.md](skills/screenfast/SKILL.md) for the complete CLI contract and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the package layout.
 
-## Documentation
+## License
 
-- [Product requirements](docs/PRODUCT.md)
-- [Stack and rationale](docs/STACK.md)
-- [Architecture](docs/ARCHITECTURE.md)
-- [Recorder and permissions](docs/RECORDER.md)
-- [UI direction](docs/UI_PLAN.md)
-- [Roadmap](docs/ROADMAP.md)
-- [Contributing](docs/CONTRIBUTING.md)
-
-## Built on
-
-- **[Rune](https://github.com/anomalyco/rune)** — the native Rust UI framework (Taffy layout, Parley
-  text) ScreenFast's shell is built with.
-- **[Hex](https://anoma.ly/hex)** ([source](https://github.com/anomalyco/hex)) — local,
-  GPU-accelerated transcription. ScreenFast talks to the installed Hex app for captions.
-- **[wgpu](https://github.com/gfx-rs/wgpu)** + WGSL — the GPU compositor behind preview and export.
-- **[FFmpeg](https://ffmpeg.org)** 9 (LGPL, dynamically linked) — decode, hardware encode and mux.
-- **[ONNX Runtime](https://onnxruntime.ai)** — on-device inference for the webcam matte and voice
-  activity detection.
-
-Rust 2024 · Rune UI · `wgpu` + WGSL · FFmpeg 9 (LGPL) · ScreenCaptureKit / Windows Graphics Capture
-/ PipeWire · WASAPI loopback · `cpal` + `rtrb` · Hex · `whisper-rs` · ONNX Runtime · `serde_json`
-project bundles · `cargo-packager` · nextest + insta + `cargo-deny`.
-
-## Platform support
-
-| Platform           | Record                        | Edit | Export                             |
-| ------------------ | ----------------------------- | ---- | ---------------------------------- |
-| macOS 13+          | Full (ScreenCaptureKit)       | Full | H.264/HEVC via VideoToolbox; GIF   |
-| Windows 10/11      | Full (WGC + WASAPI loopback)  | Full | H.264/HEVC via Media Found.; GIF   |
-| Linux (Wayland/X11)| Full (portal + PipeWire)      | Full | H.264/HEVC/VP9/AV1 via VAAPI; GIF  |
-
-Missing permissions and unsupported codecs surface as one actionable message; the app never writes
-a corrupt file. Details per OS are in [docs/RECORDER.md](docs/RECORDER.md).
-
-## Licence
-
-MIT. FFmpeg is dynamically linked under LGPL; no GPL or AGPL code ships in the binary. Bundled
-sound and background assets carry their own licences — see `assets/sounds/README.md`,
-`assets/backgrounds/README.md` and `packaging/THIRD_PARTY_LICENSES.md`.
+MIT. FFmpeg is dynamically linked under LGPL; third-party and bundled asset credits are in [packaging/THIRD_PARTY_LICENSES.md](packaging/THIRD_PARTY_LICENSES.md).

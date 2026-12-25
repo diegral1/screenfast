@@ -1,0 +1,64 @@
+namespace sf_core
+
+/// A point in project pixels or normalized coordinates, depending on the caller.
+@derive(Copy, Eq, Show)
+pub struct Point {
+    pub x: f64 = 0.0,
+    pub y: f64 = 0.0,
+}
+
+pub fn Point.new(x: f64, y: f64) -> Point {
+    Point { x, y }
+}
+
+pub fn Point.default() -> Point {
+    Point { x: 0.0, y: 0.0 }
+}
+
+/// A width/height pair.
+@derive(Copy, Eq, Show)
+pub struct Size {
+    pub width: f64 = 0.0,
+    pub height: f64 = 0.0,
+}
+
+pub fn Size.new(width: f64, height: f64) -> Size {
+    Size { width, height }
+}
+
+pub fn Size.default() -> Size {
+    Size { width: 0.0, height: 0.0 }
+}
+
+/// An axis-aligned rectangle with a top-left origin.
+@derive(Copy, Eq, Show)
+pub struct Rect {
+    pub x: f64 = 0.0,
+    pub y: f64 = 0.0,
+    pub width: f64 = 0.0,
+    pub height: f64 = 0.0,
+}
+
+pub fn Rect.new(x: f64, y: f64, width: f64, height: f64) -> Rect {
+    Rect { x, y, width, height }
+}
+
+pub fn Rect.default() -> Rect {
+    Rect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }
+}
+
+/// Maps project pixels to a preview canvas in CSS pixels.
+@derive(Copy, Eq, Show)
+pub struct Viewport {
+    pub offset_x: f64 = 0.0,
+    pub offset_y: f64 = 0.0,
+    pub scale: f64 = 1.0,
+}
+
+pub fn Viewport.new(offset_x: f64, offset_y: f64, scale: f64) -> Viewport {
+    Viewport { offset_x, offset_y, scale }
+}
+
+pub fn Viewport.default() -> Viewport {
+    Viewport { offset_x: 0.0, offset_y: 0.0, scale: 1.0 }
+}

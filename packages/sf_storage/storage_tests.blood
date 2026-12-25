@@ -1,0 +1,655 @@
+namespace sf_storage
+
+priv fn make_project(id: str, name: str, updated_at: str) -> sf_core.Project {
+    let p = sf_core.Project.blank(id, name)
+    p.updated_at = updated_at.clone()
+    p
+}
+
+priv fn sample_telemetry_track() -> sf_core.TelemetryTrack {
+    let track = sf_core.TelemetryTrack.new(sf_core.TelemetrySource.Companion, 1920, 1080)
+    track.events = [
+        sf_core.TelemetryEvent.Move { t: 2.0, x: 0.5, y: 0.5 },
+        sf_core.TelemetryEvent.Down { t: 1.0, x: 0.25, y: 0.75, button: sf_core.MouseButton.Left },
+    ]
+    track
+}
+
+priv fn pending_temps_count(dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(dir)?
+    let count: u64 = 0
+    for e in entries {
+        if e.name.contains(TEMP_MARKER) {
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn make_test_dir(prefix: str) -> std.r#test.TempDir needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    std.r#test.TempDir.with_prefix(prefix)?
+}
+
+// -- lib.rs tests -----------------------------------------------------------------------------
+
+test "layout and path helpers" {
+    let paths = BundlePaths.new("/tmp/My Project.ezdit")
+    assert paths.root() == "/tmp/My Project.ezdit"
+    assert paths.project_json() == "/tmp/My Project.ezdit/project.json"
+    assert paths.media_dir() == "/tmp/My Project.ezdit/media"
+    assert paths.telemetry_dir() == "/tmp/My Project.ezdit/telemetry"
+    assert paths.cache_dir() == "/tmp/My Project.ezdit/cache"
+    assert paths.media_path("a1", "mp4") == "/tmp/My Project.ezdit/media/a1.mp4"
+    assert paths.media_path("a1", ".MOV") == "/tmp/My Project.ezdit/media/a1.mov"
+    assert paths.media_path("a1", "") == "/tmp/My Project.ezdit/media/a1.bin"
+    assert paths.media_path("a1", "...") == "/tmp/My Project.ezdit/media/a1.bin"
+    assert paths.telemetry_path("a1") == "/tmp/My Project.ezdit/telemetry/a1.json"
+    assert paths.resolve_relative("media/a1.mp4") == "/tmp/My Project.ezdit/media/a1.mp4"
+    assert paths.resolve_relative("/abs/file.mp4") == "/abs/file.mp4"
+}
+
+test "is_safe_relative rejects traversal and absolute paths" {
+    assert is_safe_relative("media/a1.mp4")
+    assert is_safe_relative("a.mp4")
+    assert is_safe_relative("sub/dir/file.bin")
+    assert !is_safe_relative("")
+    assert !is_safe_relative("/etc/passwd")
+    assert !is_safe_relative("\\windows\\system32")
+    assert !is_safe_relative("..")
+    assert !is_safe_relative(".")
+    assert !is_safe_relative("./a.mp4")
+    assert !is_safe_relative("media/./a.mp4")
+    assert !is_safe_relative("media/../../keep.txt")
+    assert !is_safe_relative("media/..")
+    assert !is_safe_relative("C:/temp/a.mp4")
+    assert !is_safe_relative("a\0b.mp4")
+}
+
+test "storage error display and user error mapping" {
+    let missing = StorageError.MissingMedia { asset: "a1" }
+    let missing_msg = std.text.show(missing)
+    assert missing_msg.contains("a1")
+    assert missing_msg.contains("Relink")
+    let user_missing = missing.to_user_error()
+    assert user_missing.message().contains("missing")
+
+    let io_other = StorageError.io("/tmp/x", std.sys.IoError { kind: std.sys.IoKind.Other { code: 5 }, path: "/tmp/x" })
+    assert std.text.show(io_other).starts_with("Could not access /tmp/x:")
+
+    let io_perm = StorageError.io("/tmp/locked", std.sys.IoError { kind: std.sys.IoKind.Denied, path: "/tmp/locked" })
+    assert io_perm is .Permission { .. }
+    assert std.text.show(io_perm).contains("Permission denied")
+
+    let io_nf = StorageError.io("/tmp/gone", std.sys.IoError { kind: std.sys.IoKind.NotFound, path: "/tmp/gone" })
+    assert io_nf is .NotFound { .. }
+    assert std.text.show(io_nf).contains("is missing")
+
+    let io_quota = StorageError.io("/tmp/full", std.sys.IoError { kind: std.sys.IoKind.Other { code: std.os.ENOSPC }, path: "/tmp/full" })
+    assert io_quota is .Quota
+    assert std.text.show(io_quota).contains("disk space")
+
+    let inv_proj = StorageError.InvalidProject { message: "bad json" }
+    assert std.text.show(inv_proj) == "This project file is damaged: bad json"
+    assert inv_proj.to_user_error() == sf_core.UserError.project("bad json")
+
+    let inv_lib = StorageError.InvalidLibrary { message: "bad list" }
+    assert std.text.show(inv_lib) == "The project list is damaged: bad list"
+    assert inv_lib.to_user_error() == sf_core.UserError.project("bad list")
+
+    let inv_tel = StorageError.InvalidTelemetry { message: "bad track" }
+    assert std.text.show(inv_tel) == "This recording's input data is damaged: bad track"
+    assert inv_tel.to_user_error() == sf_core.UserError.project("bad track")
+
+    let exists = StorageError.AlreadyExists { path: "/tmp/p.ezdit" }
+    assert std.text.show(exists).contains("already contains a project")
+
+    let nf_user = (StorageError.NotFound { path: "/tmp/f" }).to_user_error()
+    assert nf_user == sf_core.UserError.io("/tmp/f", "the file is missing")
+}
+
+// -- atomic.rs tests --------------------------------------------------------------------------
+
+test "atomic writes replace content and recover stale temps" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let dir = "/atomic-test"
+        ensure_dir(dir)?
+        let path = std.path.join(dir, "project.json")
+
+        write_atomic_bytes(path, std.bytes.of_str("first"))?
+        write_atomic_bytes(path, std.bytes.of_str("second"))?
+        assert std.text.from_utf8(read_file(path)?)? == "second"
+        assert pending_temps_count(dir)? == 0
+
+        // Simulate dying after temp creation, before rename: old document stays intact.
+        let crashed = temp_path(path)
+        std.sys.write_text(crashed, "{\"version\":2,\"id\":\"half-writ")?
+        assert std.text.from_utf8(read_file(path)?)? == "second"
+        assert recover_stale_temps(dir)? == 1
+        assert !std.sys.Fs.exists(crashed)?
+
+        write_atomic_bytes(path, std.bytes.of_str("{\"version\":2,\"id\":\"new\"}"))?
+        assert std.text.from_utf8(read_file(path)?)? == "{\"version\":2,\"id\":\"new\"}"
+        assert recover_stale_temps(dir)? == 0
+
+        // Missing directory returns 0 recovered.
+        assert recover_stale_temps("/does-not-exist")? == 0
+
+        // copy_atomic reports copied byte count and creates nested parent dirs.
+        let source = std.path.join(dir, "source.bin")
+        let destination = std.path.join(std.path.join(dir, "nested"), "media.bin")
+        std.sys.write_text(source, "hello media")?
+        let copied = copy_atomic(source, destination)?
+        assert copied == 11
+        assert std.text.from_utf8(read_file(destination)?)? == "hello media"
+    }
+}
+
+// -- bundle.rs tests --------------------------------------------------------------------------
+
+test "bundle lifecycle create save load import delete" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let root = "/bundles/Demo.ezdit"
+        let bundle = Bundle.create(root, make_project("p1", "Demo", "2026-01-01"))?
+        assert Bundle.exists(root)
+        assert !Bundle.exists("/bundles/Missing.ezdit")
+
+        let dup_err = try {
+            let _ = Bundle.create(root, make_project("p2", "Other", "2026-01-01"))?
+            ""
+        } catch {
+            StorageError.AlreadyExists { .. } => "already_exists"
+            e => std.text.show(e)
+        }
+        assert dup_err == "already_exists"
+
+        let empty = "/bundles/Empty.ezdit"
+        ensure_dir(empty)?
+        let open_err = try {
+            let _ = Bundle.open(empty)?
+            ""
+        } catch {
+            StorageError.NotFound { .. } => "not_found"
+            e => std.text.show(e)
+        }
+        assert open_err == "not_found"
+
+        assert std.sys.Fs.exists(bundle.paths().project_json())?
+        assert is_dir(bundle.paths().media_dir())?
+        assert is_dir(bundle.paths().telemetry_dir())?
+        assert is_dir(bundle.paths().cache_dir())?
+
+        // Plant stale temp files and verify open sweeps them.
+        std.sys.write_text(std.path.join(root, "project.json.ezdit-tmp-1-1-0"), "stale")?
+        std.sys.write_text(std.path.join(bundle.paths().media_dir(), "a.mp4.ezdit-tmp-1-1-1"), "stale")?
+        std.sys.write_text(std.path.join(bundle.paths().telemetry_dir(), "a.json.ezdit-tmp-1-1-2"), "stale")?
+
+        let loaded = Bundle.open(root)?.load()?
+        assert pending_temps_count(root)? == 0
+        assert pending_temps_count(bundle.paths().media_dir())? == 0
+        assert pending_temps_count(bundle.paths().telemetry_dir())? == 0
+        assert loaded.id == "p1"
+        assert loaded.name == "Demo"
+        assert loaded.version == sf_core.PROJECT_VERSION
+
+        bundle.save(make_project("p1", "After", "2026-01-02"))?
+        assert bundle.load()?.name == "After"
+        assert pending_temps_count(root)? == 0
+
+        // Corrupt JSON fails with InvalidProject.
+        std.sys.write_text(bundle.paths().project_json(), "{ half")?
+        let bad_err = try {
+            let _ = bundle.load()?
+            ""
+        } catch {
+            StorageError.InvalidProject { .. } => "invalid"
+            e => std.text.show(e)
+        }
+        assert bad_err == "invalid"
+
+        // Newer format version fails with InvalidProject mentioning version.
+        std.sys.write_text(bundle.paths().project_json(), "{\"version\":99,\"id\":\"p1\",\"name\":\"Future\"}")?
+        let future_msg = try {
+            let _ = bundle.load()?
+            ""
+        } catch {
+            StorageError.InvalidProject { message } => message
+            e => std.text.show(e)
+        }
+        assert future_msg.contains("newer version")
+
+        // Older format version (v1) migrates to PROJECT_VERSION.
+        std.sys.write_text(bundle.paths().project_json(), "{\"version\":1,\"id\":\"p1\",\"name\":\"Legacy\",\"tracks\":[]}")?
+        let migrated = bundle.load()?
+        assert migrated.version == sf_core.PROJECT_VERSION
+        assert migrated.name == "Legacy"
+
+        // Import media (copy & link & missing).
+        bundle.save(make_project("p1", "After", "2026-01-02"))?
+        let source = "/sources/take.mp4"
+        ensure_dir("/sources")?
+        std.sys.write_text(source, "fake video")?
+        let outcome = bundle.import_media(source, "a1", true)?
+        let copied_path = match outcome {
+            .Copied(p) => p,
+            .Linked(_) => "",
+        }
+        assert copied_path == "/bundles/Demo.ezdit/media/a1.mp4"
+        assert std.text.from_utf8(read_file(copied_path)?)? == "fake video"
+
+        let linked_outcome = bundle.import_media(source, "a2", false)?
+        let linked_path = match linked_outcome {
+            .Linked(p) => p,
+            .Copied(_) => "",
+        }
+        assert linked_path == "/sources/take.mp4"
+
+        let miss_src = try {
+            let _ = bundle.import_media("/sources/nope.mp4", "a3", true)?
+            ""
+        } catch {
+            StorageError.NotFound { .. } => "not_found"
+            e => std.text.show(e)
+        }
+        assert miss_src == "not_found"
+
+        delete_bundle(root)?
+        assert !std.sys.Fs.exists(root)?
+        let del_miss = try {
+            delete_bundle(root)?
+            ""
+        } catch {
+            StorageError.NotFound { .. } => "not_found"
+            e => std.text.show(e)
+        }
+        assert del_miss == "not_found"
+    }
+}
+
+// -- library.rs tests -------------------------------------------------------------------------
+
+test "library index round trips sorts replaces caps and reports damage" {
+    assert format_epoch_seconds(0) == "1970-01-01T00:00:00Z"
+    assert format_epoch_seconds(1704067200) == "2024-01-01T00:00:00Z"
+
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let now_str = now_iso8601()
+        assert now_str.ends_with("Z")
+        assert now_str == "1970-01-01T00:00:00Z"
+
+        let app_data = "/app-data"
+        let s = LibraryStore.open(app_data)?
+        s.record_saved(make_project("old", "Old", "2026-01-01"), "/tmp/o.ezdit", .None)
+        s.record_saved(make_project("new", "New", "2026-06-01"), "/tmp/n.ezdit", .Some("/tmp/t.webp"))
+        s.mark_opened("new")
+        s.save()?
+
+        let r = LibraryStore.open(app_data)?
+        let sorted = r.newest_first()
+        assert sorted.len() == 2
+        assert sorted[0].name == "New"
+        assert sorted[0].thumbnail == .Some("/tmp/t.webp")
+        assert r.last_opened() == .Some("new")
+        assert r.index().entries.len() == 2
+
+        r.record_saved(make_project("new", "Renamed", "2026-07-01"), "/tmp/n.ezdit", .None)
+        assert r.index().entries.len() == 2
+        assert r.newest_first()[0].name == "Renamed"
+
+        assert r.remove("new")
+        assert !r.remove("new")
+        assert r.last_opened() == .None
+        assert r.index().entries.len() == 1
+
+        // Cap at 100 entries, keeping newest.
+        let cap_store = LibraryStore.open("/cap-data")?
+        for i in 0..115 {
+            let num = std.text.show(i)
+            let padded = if i < 10 {
+                "00$num"
+            } else if i < 100 {
+                "0$num"
+            } else {
+                num
+            }
+            cap_store.record_saved(make_project("p$i", "Proj $i", "2026-01-01T$padded"), "/tmp/p$i.ezdit", .None)
+        }
+        assert cap_store.index().entries.len() == 100
+        assert cap_store.newest_first()[0].id == "p114"
+
+        // Damaged JSON fails with InvalidLibrary.
+        let damaged = "/damaged-data"
+        ensure_dir(damaged)?
+        std.sys.write_text(library_path(damaged), "{ not json")?
+        let dmg_err = try {
+            let _ = LibraryStore.open(damaged)?
+            ""
+        } catch {
+            StorageError.InvalidLibrary { .. } => "invalid"
+            e => std.text.show(e)
+        }
+        assert dmg_err == "invalid"
+
+        // Directory at library.json fails with InvalidLibrary.
+        let dir_lib = "/dir-lib"
+        ensure_dir(library_path(dir_lib))?
+        let dir_err = try {
+            let _ = LibraryStore.open(dir_lib)?
+            ""
+        } catch {
+            StorageError.InvalidLibrary { .. } => "invalid"
+            e => std.text.show(e)
+        }
+        assert dir_err == "invalid"
+    }
+}
+
+// -- registry.rs tests ------------------------------------------------------------------------
+
+test "registry copy link fingerprint relink and traversal cases" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let paths = BundlePaths.new("/reg/Demo.ezdit")
+        paths.ensure_layout()?
+        let source = "/reg/take.mp4"
+        std.sys.write_text(source, "video bytes")?
+
+        let reg = FileRegistry.empty(paths)
+        let registered = reg.register("a1", source, true)?
+        let resolved = reg.resolve("a1")?
+        assert resolved.starts_with(paths.media_dir())
+        assert registered.rel_path == .Some("media/a1.mp4")
+        assert registered.abs_path == .None
+        assert registered.metadata.mime_type == "video/mp4"
+        assert registered.metadata.file_size == 11
+        assert reg.verify_fingerprint("a1")?
+
+        let proj = make_project("p1", "Demo", "2026-01-01")
+        proj.assets = .Some(reg.assets().clone())
+        assert FileRegistry.from_project(paths, proj).assets().len() == 1
+
+        // Linked asset.
+        let paths2 = BundlePaths.new("/reg2/Demo.ezdit")
+        paths2.ensure_layout()?
+        let lib_src = "/reg2/library.mov"
+        std.sys.write_text(lib_src, "linked")?
+        let reg2 = FileRegistry.empty(paths2)
+        let rec = reg2.register("a2", lib_src, false)?
+        assert rec.rel_path == .None
+        assert rec.abs_path == .Some(std.sys.Fs.resolve(lib_src)?)
+        assert rec.metadata.mime_type == "video/quicktime"
+
+        // Missing linked file & relink.
+        let temp_src = "/reg2/temp.mp4"
+        std.sys.write_text(temp_src, "original")?
+        let _ = reg2.register("a1", temp_src, false)?
+        std.sys.Fs.remove(temp_src)?
+        let miss_err = try {
+            let _ = reg2.resolve("a1")?
+            ""
+        } catch {
+            StorageError.MissingMedia { .. } => "missing"
+            e => std.text.show(e)
+        }
+        assert miss_err == "missing"
+        let missing = reg2.missing_assets()
+        assert missing.len() == 1
+        assert missing[0] == "a1"
+
+        let replacement = "/reg2/replacement.mp4"
+        std.sys.write_text(replacement, "replacement")?
+        let relinked = reg2.relink("a1", replacement, false)?
+        assert relinked.id == "a1"
+        assert reg2.resolve("a1")? == std.sys.Fs.resolve(replacement)?
+        assert reg2.missing_assets().is_empty()
+
+        let relink_unknown = try {
+            let _ = reg2.relink("unknown", replacement, false)?
+            ""
+        } catch {
+            StorageError.MissingMedia { .. } => "missing"
+            e => std.text.show(e)
+        }
+        assert relink_unknown == "missing"
+
+        // Remove asset record.
+        assert reg2.remove("a1")
+        assert !reg2.remove("a1")
+
+        // Fingerprint changes with contents, stable otherwise, detects drift.
+        let fp_src = "/reg3/take.mp4"
+        ensure_dir("/reg3")?
+        std.sys.write_text(fp_src, "first")?
+        let fp1 = fingerprint_file(fp_src)?
+        std.sys.write_text(fp_src, "second version")?
+        let fp2 = fingerprint_file(fp_src)?
+        assert fp1 != fp2
+        assert fp2 == fingerprint_file(fp_src)?
+
+        let reg3_paths = BundlePaths.new("/reg3/Demo.ezdit")
+        reg3_paths.ensure_layout()?
+        let reg3 = FileRegistry.empty(reg3_paths)
+        let _ = reg3.register("a1", fp_src, false)?
+        assert reg3.verify_fingerprint("a1")?
+        std.sys.write_text(fp_src, "modified after register")?
+        assert !reg3.verify_fingerprint("a1")?
+
+        // Delete managed file works only for copied media inside media/.
+        let copied_asset = reg3.register("c1", fp_src, true)?
+        let copied_file = reg3.resolve("c1")?
+        assert delete_managed_file(reg3_paths, copied_asset)?
+        assert !std.sys.Fs.exists(copied_file)?
+        assert !delete_managed_file(reg3_paths, copied_asset)?
+        if reg3.get("a1") is .Some(linked_asset) {
+            assert !delete_managed_file(reg3_paths, linked_asset)?
+            assert std.sys.Fs.exists(fp_src)?
+        }
+
+        // Path traversal must fail resolve and never delete outside files.
+        let outside = "/reg4/keep.txt"
+        ensure_dir("/reg4")?
+        std.sys.write_text(outside, "user data")?
+        let paths4 = BundlePaths.new("/reg4/Demo.ezdit")
+        paths4.ensure_layout()?
+        let evil = sf_core.ProjectAsset {
+            id: "evil",
+            name: "Evil",
+            rel_path: .Some("media/../../keep.txt"),
+            abs_path: .None,
+            fingerprint: "",
+            metadata: sf_core.AssetMetadata.default(),
+            extra: Map.new(),
+        }
+        let proj4 = make_project("p4", "Demo", "2026-01-01")
+        proj4.assets = .Some([evil.clone()])
+        let reg4 = FileRegistry.from_project(paths4, proj4)
+        let evil_err = try {
+            let _ = reg4.resolve("evil")?
+            ""
+        } catch {
+            StorageError.MissingMedia { .. } => "missing"
+            e => std.text.show(e)
+        }
+        assert evil_err == "missing"
+        assert !delete_managed_file(paths4, evil)?
+        assert std.sys.Fs.exists(outside)?
+    }
+}
+
+// -- autosave.rs tests ------------------------------------------------------------------------
+
+test "autosave debounce flush cancel and serialized states" {
+    let a = Autosave.new(30)
+    assert a.status() == SaveStatus.Idle
+    assert !a.is_dirty()
+
+    // Rapid edits coalesce to newest snapshot after debounce window.
+    a.mark_dirty(make_project("p1", "one", "t1"), 100)
+    a.mark_dirty(make_project("p1", "two", "t2"), 110)
+    a.mark_dirty(make_project("p1", "three", "t3"), 120)
+    assert a.is_dirty()
+    assert a.poll_due(149).is_none()
+    let due = a.poll_due(150)
+    assert due is .Some(_)
+    if due is .Some(p) {
+        assert p.name == "three"
+    }
+    assert a.status() == SaveStatus.Saving
+    assert !a.is_dirty()
+
+    // While a save is in flight, a new edit waits until mark_saved.
+    a.mark_dirty(make_project("p1", "four", "t4"), 160)
+    assert a.is_dirty()
+    assert a.poll_due(500).is_none()
+    a.mark_saved()
+    // Still dirty, so status stays Saving until newer snapshot finishes.
+    let due2 = a.poll_due(500)
+    assert due2 is .Some(_)
+    if due2 is .Some(p) {
+        assert p.name == "four"
+    }
+    a.mark_saved()
+    assert a.status() == SaveStatus.Saved
+    assert !a.is_dirty()
+
+    // Flush bypasses a long debounce window immediately.
+    let long_a = Autosave.new(60000)
+    long_a.mark_dirty(make_project("p1", "now", "t1"), 0)
+    let flushed = long_a.flush()
+    assert flushed is .Some(_)
+    if flushed is .Some(p) {
+        assert p.name == "now"
+    }
+    long_a.mark_saved()
+    assert long_a.status() == SaveStatus.Saved
+
+    // Error status surfaces message.
+    let fail_a = Autosave.new(10)
+    fail_a.mark_dirty(make_project("p1", "doomed", "t1"), 0)
+    assert fail_a.flush().is_some()
+    fail_a.mark_error("the disk went away")
+    match fail_a.status() {
+        .Error(msg) => assert msg.contains("the disk went away"),
+        _ => assert false,
+    }
+
+    // Cancel drops pending snapshot and keeps Idle.
+    let cancel_a = Autosave.new(150)
+    cancel_a.mark_dirty(make_project("p1", "discarded", "t1"), 0)
+    cancel_a.cancel()
+    assert !cancel_a.is_dirty()
+    assert cancel_a.poll_due(1000).is_none()
+    assert cancel_a.status() == SaveStatus.Idle
+
+    // After cancel, new edit + flush works.
+    cancel_a.mark_dirty(make_project("p1", "kept", "t2"), 1000)
+    let kept = cancel_a.flush()
+    assert kept is .Some(_)
+    if kept is .Some(p) {
+        assert p.name == "kept"
+    }
+}
+
+// -- telemetry.rs tests -----------------------------------------------------------------------
+
+test "telemetry save load legacy sidecar validation and clip lookup" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let paths = BundlePaths.new("/tel/Demo.ezdit")
+        paths.ensure_layout()?
+        let path = save_telemetry(paths, "a1", sample_telemetry_track())?
+        assert path == "/tel/Demo.ezdit/telemetry/a1.json"
+
+        let loaded = load_telemetry(paths, "a1")?
+        assert loaded.width == 1920
+        assert loaded.height == 1080
+        assert loaded.events.len() == 2
+        assert loaded.events[0].time() <= loaded.events[1].time()
+
+        // Legacy media/<session>-telemetry.json sidecar loads for <session>-screen.
+        let legacy_json = sf_core.encode_telemetry_track(sample_telemetry_track())
+        std.sys.write_text(std.path.join(paths.media_dir(), "rec-42-telemetry.json"), legacy_json)?
+        let legacy = load_telemetry(paths, "rec-42-screen")?
+        assert legacy.events.len() == 2
+
+        // Corrupt payload returns InvalidTelemetry.
+        std.sys.write_text(paths.telemetry_path("a1"), "{ nope")?
+        let corrupt_msg = try {
+            let _ = load_telemetry(paths, "a1")?
+            ""
+        } catch {
+            StorageError.InvalidTelemetry { .. } => std.text.show(StorageError.InvalidTelemetry { message: "bad" })
+            e => std.text.show(e)
+        }
+        assert corrupt_msg.starts_with("This recording's input data is damaged")
+
+        // Unsupported version fails.
+        let bad_ver = try {
+            let _ = parse_telemetry(std.bytes.of_str("{\"version\":2,\"source\":\"companion\",\"width\":1920,\"height\":1080,\"events\":[]}"))?
+            ""
+        } catch {
+            StorageError.InvalidTelemetry { message } => message
+            e => std.text.show(e)
+        }
+        assert bad_ver.contains("unsupported track version 2")
+
+        // Zero dimensions fail.
+        let bad_dim = try {
+            let _ = parse_telemetry(std.bytes.of_str("{\"version\":1,\"source\":\"companion\",\"width\":0,\"height\":1080,\"events\":[]}"))?
+            ""
+        } catch {
+            StorageError.InvalidTelemetry { message } => message
+            e => std.text.show(e)
+        }
+        assert bad_dim.contains("no size")
+
+        // telemetry_for_clip lookup.
+        let _ = save_telemetry(paths, "a1", sample_telemetry_track())?
+        let project = make_project("p1", "Demo", "2026-01-01")
+        let screen_clip = sf_core.Clip.default()
+        screen_clip.id = "c1"
+        screen_clip.name = "Screen"
+        screen_clip.kind = sf_core.ClipKind.Screen
+        screen_clip.duration = 5.0
+        screen_clip.media_id = .Some("a1")
+        let audio_clip = sf_core.Clip.default()
+        audio_clip.id = "c2"
+        audio_clip.name = "Audio"
+        audio_clip.kind = sf_core.ClipKind.Audio
+        audio_clip.duration = 5.0
+        audio_clip.media_id = .Some("a1")
+        let track = sf_core.Track.default()
+        track.id = "t1"
+        track.kind = sf_core.TrackKind.Video
+        track.clips = [screen_clip, audio_clip]
+        project.tracks = [track]
+
+        let found = telemetry_for_clip(project, "c1", paths)
+        assert found is .Some(_)
+        if found is .Some(t) {
+            assert t.events.len() == 2
+        }
+        assert telemetry_for_clip(project, "c2", paths).is_none()
+        assert telemetry_for_clip(project, "nope", paths).is_none()
+    }
+}
+
+// -- real filesystem smoke test ---------------------------------------------------------------
+
+test "bundle and registry work on real temp directory" {
+    provide { std.sys.Host } {
+        let dir = make_test_dir("sf_storage_")?
+        defer dir.close_quiet()
+        let root = dir.join("Smoke.ezdit")?
+        let bundle = Bundle.create(root, make_project("s1", "Smoke", "2026-05-01"))?
+        let loaded = Bundle.open(root)?.load()?
+        assert loaded.id == "s1"
+        assert loaded.name == "Smoke"
+
+        let src = dir.join("sample.mp4")?
+        std.sys.write_text(src, "real bytes")?
+        let reg = FileRegistry.empty(bundle.paths().clone())
+        let asset = reg.register("a1", src, true)?
+        assert reg.verify_fingerprint("a1")?
+        assert delete_managed_file(bundle.paths(), asset)?
+        delete_bundle(root)?
+        assert !std.sys.Fs.exists(root)?
+    }
+}

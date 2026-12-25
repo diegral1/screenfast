@@ -1,0 +1,52 @@
+namespace sf_io
+
+pub const SF_IO_VERSION: str = "0.1.0"
+
+/// Low-level C23 ALSA audio playback service.
+pub extern service AudioRaw {
+    fn probe() -> i32 = "sf_audio_probe"
+    fn device_count() -> i32 = "sf_audio_device_count"
+    fn open_playback(sample_rate: u32, channels: u16, buffer_frames: u32) -> i64 = "sf_audio_open_playback"
+    fn write_f32(handle: i64, samples: [f32], frames: u64) -> i32 = "sf_audio_write_f32"
+    fn close_playback(handle: i64) = "sf_audio_close_playback"
+}
+
+/// Low-level C23 Linux capture probing service (V4L2, ALSA capture, X11/Wayland/PipeWire).
+pub extern service CapRaw {
+    fn probe_video_devices() -> i32 = "sf_cap_probe_video_devices"
+    fn probe_audio_devices() -> i32 = "sf_cap_probe_audio_devices"
+    fn probe_display() -> i32 = "sf_cap_probe_display"
+    fn grab_frame_stub(width: u32, height: u32, mut out_rgba: [u8]) -> i32 = "sf_cap_grab_frame_stub"
+}
+
+/// Low-level C23 evdev permission probe service.
+pub extern service InputRaw {
+    fn probe_evdev() -> i32 = "sf_input_probe_evdev"
+}
+
+/// Low-level C23 ML runtime probe and fast mask smoothing/feathering service.
+pub extern service MlRaw {
+    fn ort_available() -> i32 = "sf_ml_ort_available"
+    fn smooth_mask(prev: [f32], next: [f32], mut out: [f32], smoothing: f32, threshold: f32, softness: f32) -> i32 = "sf_ml_smooth_mask"
+    fn feather_mask(src: [f32], mut tmp: [f32], mut out: [f32], width: u32, height: u32, radius: u32) -> i32 = "sf_ml_feather_mask"
+}
+
+/// Returns 1 when the native audio FFI shim is linked and callable.
+pub fn audio_probe() -> i32 needs { AudioRaw } {
+    AudioRaw.probe()
+}
+
+/// Returns a bitmask of detected display/capture stacks (1=X11, 2=Wayland, 4=XShm, 8=PipeWire).
+pub fn cap_probe_display() -> i32 needs { CapRaw } {
+    CapRaw.probe_display()
+}
+
+/// Probes `/dev/input/event*` readability: 1=Granted, 0=Denied, -1=Unsupported.
+pub fn input_probe_evdev() -> i32 needs { InputRaw } {
+    InputRaw.probe_evdev()
+}
+
+/// Returns `true` when `libonnxruntime` can be loaded dynamically.
+pub fn ml_ort_available() -> bool needs { MlRaw } {
+    MlRaw.ort_available() != 0
+}

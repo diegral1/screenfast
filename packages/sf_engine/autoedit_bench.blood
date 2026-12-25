@@ -1,0 +1,111 @@
+namespace sf_engine.autoedit
+
+// -- Benchmark helpers (built once outside b.step()) ------------------------------------------
+
+priv fn bench_keys_track() -> sf_core.TelemetryTrack {
+    let evs: Vec<sf_core.TelemetryEvent> = Vec.with_capacity(2000)
+    let letters: [str; 10] = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"]
+    let codes: [str; 10] = ["KeyA", "KeyB", "KeyC", "KeyD", "KeyE", "KeyF", "KeyG", "KeyH", "KeyI", "KeyJ"]
+    for i in 0..2000 {
+        let t = i.to_f64() * 0.08
+        let idx = i % 10
+        let is_sc = (i % 50) == 0
+        let mods = if is_sc {
+            sf_core.KeyModifiers { ctrl: true, shift: true, alt: false, meta: false }
+        } else {
+            sf_core.KeyModifiers.default()
+        }
+        evs.push(sf_core.TelemetryEvent.Key {
+            t,
+            key: letters[idx].clone(),
+            code: codes[idx].clone(),
+            modifiers: mods,
+            down: true,
+        })
+    }
+    sf_core.TelemetryTrack {
+        version: 1,
+        source: sf_core.TelemetrySource.Companion,
+        width: 1920,
+        height: 1080,
+        events: evs,
+        hud_rects: .None,
+    }
+}
+
+priv fn bench_speed_map_data() -> SpeedMap {
+    let segs: Vec<SpeedSegment> = Vec.with_capacity(200)
+    for i in 0..200 {
+        let s = i.to_f64() * 10.0 + 1.0
+        segs.push(SpeedSegment {
+            id: "s-${i}",
+            start: s,
+            end: s + 6.0,
+            speed: 4.0,
+            ramp_in: 0.35,
+            ramp_out: 0.35,
+        })
+    }
+    create_speed_map(segs, 2010.0)
+}
+
+priv fn bench_zoom_track() -> sf_core.TelemetryTrack {
+    let evs: Vec<sf_core.TelemetryEvent> = Vec.with_capacity(400)
+    for i in 0..20 {
+        let t = i.to_f64() * 5.0 + 2.0
+        let x = 0.2 + (i % 5).to_f64() * 0.15
+        let y = 0.2 + ((i / 5) % 4).to_f64() * 0.2
+        evs.push(sf_core.TelemetryEvent.Move { t: t - 0.5, x: x - 0.05, y })
+        evs.push(sf_core.TelemetryEvent.Move { t: t - 0.05, x, y })
+        evs.push(sf_core.TelemetryEvent.Down { t, x, y, button: sf_core.MouseButton.Left })
+        evs.push(sf_core.TelemetryEvent.Up { t: t + 0.08, x, y, button: sf_core.MouseButton.Left })
+        evs.push(sf_core.TelemetryEvent.Down { t: t + 0.2, x, y, button: sf_core.MouseButton.Left })
+        evs.push(sf_core.TelemetryEvent.Up { t: t + 0.28, x, y, button: sf_core.MouseButton.Left })
+    }
+    sf_core.TelemetryTrack {
+        version: 1,
+        source: sf_core.TelemetrySource.Companion,
+        width: 1920,
+        height: 1080,
+        events: evs,
+        hud_rects: .None,
+    }
+}
+
+pub fn bench_autoedit_keys(mut b: std.perf.Bencher) -> u64 {
+    let track = bench_keys_track()
+    let opts = KeystrokeOptions { smart_filter: true, max_chips: 40, ..KeystrokeOptions.default() }
+    let acc: u64 = 0
+    while b.step() {
+        let chips = build_keystroke_chips(track, opts)
+        acc = acc.wrapping_add(chips.len())
+    }
+    acc
+}
+
+pub fn bench_speed_map_20k(mut b: std.perf.Bencher) -> u64 {
+    let map = bench_speed_map_data()
+    let acc: u64 = 0
+    while b.step() {
+        let sum = 0.0
+        for i in 0..20000 {
+            let t = (i.to_f64() * 0.1) % 2000.0
+            let o = map.source_to_output(t)
+            let s = map.output_to_source(o)
+            sum = sum + s
+        }
+        acc = acc.wrapping_add(sum.to_u64())
+    }
+    acc
+}
+
+pub fn bench_auto_zoom(mut b: std.perf.Bencher) -> u64 {
+    let track = bench_zoom_track()
+    let opts = AutoZoomOptions { min_scale: 1.25, max_scale: 1.8, end_time: .Some(105.0), ..AutoZoomOptions.default() }
+    let acc: u64 = 0
+    while b.step() {
+        let plan = plan_auto_zoom(track, opts)
+        acc = acc.wrapping_add(plan.segments.len() + plan.keyframes.len())
+    }
+    acc
+}

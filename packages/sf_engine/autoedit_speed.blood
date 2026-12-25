@@ -1,0 +1,483 @@
+namespace sf_engine.autoedit
+
+@derive(Eq, Show)
+pub struct SpeedupOptions {
+    pub speech: Vec<SpeechSpan>,
+    pub end_time: Option<f64> = .None,
+    pub activity_gap: f64 = 0.5,
+    pub min_inactive: f64 = 2.0,
+    pub padding: f64 = 0.25,
+    pub edge_guard: f64 = 0.4,
+    pub min_speed: f64 = 4.0,
+    pub max_speed: f64 = 8.0,
+    pub ramp: f64 = 0.35,
+}
+
+pub fn SpeedupOptions.default() -> SpeedupOptions {
+    SpeedupOptions {
+        speech: [], end_time: .None, activity_gap: 0.5, min_inactive: 2.0,
+        padding: 0.25, edge_guard: 0.4, min_speed: 4.0, max_speed: 8.0, ramp: 0.35,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct VadOptions {
+    pub window: f64 = 0.03,
+    pub threshold: f64 = 0.02,
+    pub min_speech: f64 = 0.25,
+    pub min_silence: f64 = 0.3,
+    pub merge_gap: f64 = 0.3,
+    pub padding: f64 = 0.05,
+}
+
+pub fn VadOptions.default() -> VadOptions {
+    VadOptions { window: 0.03, threshold: 0.02, min_speech: 0.25, min_silence: 0.3, merge_gap: 0.3, padding: 0.05 }
+}
+
+priv fn merge_ranges(ranges: Vec<SpeechRange>, join_gap: f64) -> Vec<SpeechRange> {
+    let merged: Vec<SpeechRange> = Vec.with_capacity(ranges.len())
+    for r in ranges {
+        let n = merged.len()
+        if n > 0 && r.start - merged[n - 1].end <= join_gap {
+            merged[n - 1].end = max_f64(merged[n - 1].end, r.end)
+        } else {
+            merged.push(r)
+        }
+    }
+    merged
+}
+
+priv fn normalize_spans(spans: Vec<SpeechSpan>) -> Vec<SpeechRange> {
+    let ranges: Vec<SpeechRange> = Vec.with_capacity(spans.len())
+    for sp in spans {
+        let (s, e) = sp.range()
+        if !s.is_finite() || !e.is_finite() || e <= s { continue }
+        ranges.push(SpeechRange { start: max_f64(s, 0.0), end: e })
+    }
+    ranges.sort_by { (a: SpeechRange, b: SpeechRange) -> Ordering => f64_cmp(a.start, b.start) }
+    ranges
+}
+
+pub fn detect_speech_ranges(samples: Vec<f32>, sample_rate: Option<f64>, options: VadOptions) -> Vec<SpeechRange> {
+    let rate = max_f64(sample_rate ?? 48000.0, 1.0)
+    if samples.is_empty() { return [] }
+    let window = max_f64(options.window, 0.01)
+    let threshold = max_f64(options.threshold, 1e-5)
+    let low = threshold * 0.6
+    let min_speech = max_f64(options.min_speech, 0.0)
+    let min_silence = max_f64(options.min_silence, 0.05)
+    let merge_gap = max_f64(options.merge_gap, 0.0)
+    let padding = max_f64(options.padding, 0.0)
+    let ws_raw = (window * rate).round().to_u64()
+    let window_samples = if ws_raw < 1 { 1 } else { ws_raw }
+    let hs_raw = (0.02 * rate).round().to_u64()
+    let hop_samples = if hs_raw < 1 { 1 } else { hs_raw }
+    let hop = hop_samples.to_f64() / rate
+    let duration = samples.len().to_f64() / rate
+
+    // Precompute hop-block squared energy sums
+    let nblocks = (samples.len() + hop_samples - 1) / hop_samples
+    let blocks: Vec<f64> = Vec.with_capacity(nblocks)
+    let bi: u64 = 0
+    while bi < samples.len() {
+        let b_end = bi + hop_samples
+        if b_end > samples.len() { b_end = samples.len() }
+        let s = 0.0
+        for j in bi..b_end {
+            let v = samples[j].to_f64()
+            s = s + v * v
+        }
+        blocks.push(s)
+        bi += hop_samples
+    }
+
+    let ranges: Vec<SpeechRange> = []
+    let speaking = false
+    let start = 0.0
+    let quiet_run: u64 = 0
+    let quiet_start = 0.0
+    let offset: u64 = 0
+    while offset + window_samples <= samples.len() {
+        let end = offset + window_samples
+        let sum = 0.0
+        let pos = offset
+        while pos < end {
+            let block = pos / hop_samples
+            let block_end = (block + 1) * hop_samples
+            if block_end > samples.len() { block_end = samples.len() }
+            let take = if block_end < end { block_end } else { end }
+            if pos == block * hop_samples && take == block_end {
+                sum = sum + blocks[block]
+            } else {
+                for j in pos..take {
+                    let v = samples[j].to_f64()
+                    sum = sum + v * v
+                }
+            }
+            pos = take
+        }
+        let rms = (sum / window_samples.to_f64()).sqrt()
+        let t = offset.to_f64() / rate
+        if !speaking {
+            if rms >= threshold {
+                speaking = true
+                start = t
+                quiet_run = 0
+            }
+        } else if rms >= low {
+            quiet_run = 0
+        } else {
+            if quiet_run == 0 { quiet_start = t }
+            quiet_run += 1
+            if quiet_run.to_f64() * hop >= min_silence {
+                if quiet_start - start >= min_speech {
+                    ranges.push(SpeechRange { start, end: quiet_start })
+                }
+                speaking = false
+                quiet_run = 0
+            }
+        }
+        offset += hop_samples
+    }
+    if speaking && duration - start >= min_speech {
+        ranges.push(SpeechRange { start, end: duration })
+    }
+    let padded: Vec<SpeechRange> = Vec.with_capacity(ranges.len())
+    for r in ranges {
+        padded.push(SpeechRange {
+            start: max_f64(r.start - padding, 0.0),
+            end: min_f64(r.end + padding, duration),
+        })
+    }
+    merge_ranges(padded, merge_gap)
+}
+
+priv fn collect_activity_times(track: sf_core.TelemetryTrack) -> Vec<f64> {
+    let times: Vec<f64> = Vec.with_capacity(track.events.len())
+    for ev in track.events {
+        let active = match ev {
+            .Cursor { .. } => false,
+            _ => true,
+        }
+        if active {
+            let t = ev.time()
+            if t.is_finite() { times.push(t) }
+        }
+    }
+    times.sort_by { (a: f64, b: f64) -> Ordering => f64_cmp(a, b) }
+    times
+}
+
+priv fn pick_speed(duration: f64, min_speed: f64, max_speed: f64) -> f64 {
+    let low = max_f64(min_f64(min_speed, max_speed), 1.0)
+    let high = max_f64(max_speed, low)
+    if high <= low { return low }
+    let middle = min_f64(high, max_f64(6.0, low))
+    if duration >= 7.0 {
+        high
+    } else if duration >= 3.5 {
+        middle
+    } else {
+        low
+    }
+}
+
+pub fn plan_speed_segments(track: sf_core.TelemetryTrack, options: SpeedupOptions) -> Vec<SpeedSegment> {
+    let duration = track_duration(track, options.end_time)
+    if duration <= 0.0 { return [] }
+    let activity_gap = max_f64(options.activity_gap, 0.0)
+    let min_inactive = max_f64(options.min_inactive, 0.1)
+    let padding = max_f64(options.padding, 0.0)
+    let edge_guard = max_f64(options.edge_guard, 0.0)
+    let min_speed = max_f64(options.min_speed, 1.0)
+    let max_speed = max_f64(options.max_speed, min_speed)
+    let ramp = max_f64(options.ramp, 0.0)
+
+    let times = collect_activity_times(track)
+    let pts: Vec<SpeechRange> = Vec.with_capacity(times.len())
+    for t in times {
+        if t >= 0.0 && t <= duration {
+            pts.push(SpeechRange { start: t, end: t })
+        }
+    }
+    let active = merge_ranges(pts, activity_gap)
+    let sp_ranges = normalize_spans(options.speech)
+    for r in sp_ranges { active.push(r) }
+    active.sort_by { (a: SpeechRange, b: SpeechRange) -> Ordering => f64_cmp(a.start, b.start) }
+    let merged_active = merge_ranges(active, 0.0)
+
+    let limit_start = min_f64(duration, edge_guard)
+    let limit_end = max_f64(duration - edge_guard, limit_start)
+    let segments: Vec<SpeedSegment> = []
+    let cursor = limit_start
+    for r in merged_active {
+        if r.start > cursor {
+            let g_end = min_f64(r.start, limit_end)
+            let s = cursor + padding
+            let e = g_end - padding
+            if e - s >= min_inactive {
+                let ramp_len = min_f64(ramp, (e - s) * 0.25)
+                segments.push(SpeedSegment {
+                    id: "speed-${segments.len()}",
+                    start: s, end: e,
+                    speed: pick_speed(e - s, min_speed, max_speed),
+                    ramp_in: ramp_len, ramp_out: ramp_len,
+                })
+            }
+        }
+        cursor = max_f64(cursor, r.end)
+        if cursor >= limit_end { break }
+    }
+    if cursor < limit_end {
+        let s = cursor + padding
+        let e = limit_end - padding
+        if e - s >= min_inactive {
+            let ramp_len = min_f64(ramp, (e - s) * 0.25)
+            segments.push(SpeedSegment {
+                id: "speed-${segments.len()}",
+                start: s, end: e,
+                speed: pick_speed(e - s, min_speed, max_speed),
+                ramp_in: ramp_len, ramp_out: ramp_len,
+            })
+        }
+    }
+    segments
+}
+
+// 8-point Gauss-Legendre nodes/weights on [-1, 1]
+priv const GAUSS_X: [f64; 8] = [
+    -0.9602898565, -0.7966664774, -0.5255324099, -0.1834346425,
+     0.1834346425,  0.5255324099,  0.7966664774,  0.9602898565,
+]
+priv const GAUSS_W: [f64; 8] = [
+    0.101228536, 0.2223810345, 0.3137066459, 0.3626837834,
+    0.3626837834, 0.3137066459, 0.2223810345, 0.101228536,
+]
+
+@inline(always)
+priv fn speed_inside(segment: SpeedSegment, t: f64) -> f64 {
+    let length = segment.end - segment.start
+    if length <= 0.0 { return 1.0 }
+    let local = t - segment.start
+    if segment.ramp_in > 0.0 && local < segment.ramp_in {
+        return 1.0 + (segment.speed - 1.0) * smoothstep(local / segment.ramp_in)
+    }
+    if segment.ramp_out > 0.0 && local > length - segment.ramp_out {
+        return 1.0 + (segment.speed - 1.0) * smoothstep((length - local) / segment.ramp_out)
+    }
+    segment.speed
+}
+
+priv fn integrate_inverse(segment: SpeedSegment, from: f64, to: f64) -> f64 {
+    if to <= from { return 0.0 }
+    let half = (to - from) * 0.5
+    let middle = (from + to) * 0.5
+    let sum = 0.0
+    for i in 0..8 {
+        sum = sum + GAUSS_W[i] / speed_inside(segment, middle + half * GAUSS_X[i])
+    }
+    sum * half
+}
+
+@inline(always)
+priv fn ramp_bounds(segment: SpeedSegment) -> (f64, f64) {
+    let length = segment.end - segment.start
+    let ri = min_f64(segment.ramp_in, length)
+    let ro = min_f64(segment.ramp_out, length - ri)
+    (ri, length - ro)
+}
+
+priv fn partial_fast(segment: SpeedSegment, parts: SegPrefix, t: f64) -> f64 {
+    let length = segment.end - segment.start
+    let local = clamp(t - segment.start, 0.0, length)
+    let (ramp_in, flat_end) = ramp_bounds(segment)
+    if local <= ramp_in {
+        integrate_inverse(segment, segment.start, segment.start + local)
+    } else if local <= flat_end {
+        parts.ramp_in_out + (local - ramp_in) / max_f64(segment.speed, 1.0)
+    } else {
+        parts.flat_out + integrate_inverse(segment, segment.start + flat_end, segment.start + local)
+    }
+}
+
+priv fn invert_ramp_in(segment: SpeedSegment, hi_in: f64, target: f64) -> f64 {
+    if hi_in <= 0.0 { return 0.0 }
+    let lo = 0.0
+    let hi = hi_in
+    let x = hi * 0.5
+    for _ in 0..80 {
+        let fx = integrate_inverse(segment, segment.start, segment.start + x)
+        if fx < target { lo = x } else { hi = x }
+        if hi - lo <= 1e-11 * (1.0 + hi.abs()) { break }
+        let slope = 1.0 / speed_inside(segment, segment.start + x)
+        let newton = x + (target - fx) / slope
+        x = if newton > lo && newton < hi { newton } else { (lo + hi) * 0.5 }
+    }
+    (lo + hi) * 0.5
+}
+
+priv fn invert_ramp_out(segment: SpeedSegment, parts: SegPrefix, flat_end: f64, length: f64, target: f64) -> f64 {
+    if length <= flat_end { return flat_end }
+    let lo = flat_end
+    let hi = length
+    let x = (lo + hi) * 0.5
+    for _ in 0..80 {
+        let fx = parts.flat_out + integrate_inverse(segment, segment.start + flat_end, segment.start + x)
+        if fx < target { lo = x } else { hi = x }
+        if hi - lo <= 1e-11 * (1.0 + hi.abs()) { break }
+        let slope = 1.0 / speed_inside(segment, segment.start + x)
+        let newton = x + (target - fx) / slope
+        x = if newton > lo && newton < hi { newton } else { (lo + hi) * 0.5 }
+    }
+    (lo + hi) * 0.5
+}
+
+priv fn invert_segment(segment: SpeedSegment, parts: SegPrefix, delta: f64) -> f64 {
+    let (ramp_in, flat_end) = ramp_bounds(segment)
+    let length = segment.end - segment.start
+    let local = if delta <= parts.ramp_in_out {
+        invert_ramp_in(segment, max_f64(ramp_in, 0.0), delta)
+    } else if delta <= parts.flat_out {
+        ramp_in + (delta - parts.ramp_in_out) * max_f64(segment.speed, 1.0)
+    } else {
+        invert_ramp_out(segment, parts, flat_end, length, delta)
+    }
+    segment.start + local
+}
+
+priv fn sanitize_segments(segments: Vec<SpeedSegment>, total_duration: f64) -> Vec<SpeedSegment> {
+    let sorted = segments.clone()
+    sorted.sort_by { (a: SpeedSegment, b: SpeedSegment) -> Ordering => f64_cmp(a.start, b.start) }
+    let clean: Vec<SpeedSegment> = Vec.with_capacity(sorted.len())
+    let prev_end = 0.0
+    for seg in sorted {
+        if !seg.start.is_finite() || !seg.end.is_finite() { continue }
+        let start = clamp(max_f64(seg.start, prev_end), 0.0, total_duration)
+        let end = clamp(seg.end, 0.0, total_duration)
+        if end - start <= 0.01 { continue }
+        let length = end - start
+        let ri = if seg.ramp_in.is_finite() { max_f64(seg.ramp_in, 0.0) } else { 0.0 }
+        let ro = if seg.ramp_out.is_finite() { max_f64(seg.ramp_out, 0.0) } else { 0.0 }
+        if ri + ro > length {
+            let f = length / (ri + ro)
+            ri = ri * f
+            ro = ro * f
+        }
+        let id = if seg.id.is_empty() { "speed-${clean.len()}" } else { seg.id.clone() }
+        let speed = if seg.speed.is_finite() { max_f64(seg.speed, 1.0) } else { 1.0 }
+        clean.push(SpeedSegment { id, start, end, speed, ramp_in: ri, ramp_out: ro })
+        prev_end = end
+    }
+    clean
+}
+
+pub fn create_speed_map(segments: Vec<SpeedSegment>, total_duration: f64) -> SpeedMap {
+    let total = if total_duration.is_finite() { max_f64(total_duration, 0.0) } else { 0.0 }
+    let clean = sanitize_segments(segments, total)
+    let out_cursor = 0.0
+    let src_cursor = 0.0
+    let prefix: Vec<SegPrefix> = Vec.with_capacity(clean.len())
+    for seg in clean {
+        out_cursor = out_cursor + max_f64(seg.start - src_cursor, 0.0)
+        let (ramp_in, flat_end) = ramp_bounds(seg)
+        let ri_out = if ramp_in > 0.0 {
+            integrate_inverse(seg, seg.start, seg.start + ramp_in)
+        } else {
+            0.0
+        }
+        let parts = SegPrefix {
+            out_start: out_cursor,
+            out_len: integrate_inverse(seg, seg.start, seg.end),
+            ramp_in_out: ri_out,
+            flat_out: ri_out + max_f64(flat_end - ramp_in, 0.0) / max_f64(seg.speed, 1.0),
+        }
+        out_cursor = out_cursor + parts.out_len
+        prefix.push(parts)
+        src_cursor = seg.end
+    }
+    let out_dur = out_cursor + (total - src_cursor)
+    SpeedMap {
+        segments: clean,
+        total_duration: total,
+        output_duration: max_f64(out_dur, 0.0),
+        prefix,
+    }
+}
+
+pub fn SpeedMap.speed_at(m: SpeedMap, time: f64) -> f64 {
+    if time.is_nan() || time < 0.0 || time > m.total_duration {
+        return 1.0
+    }
+    if !m.prefix_valid() {
+        return create_speed_map(m.segments, m.total_duration).speed_at(time)
+    }
+    let lo: u64 = 0
+    let hi: u64 = m.segments.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if m.segments[mid].end < time { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < m.segments.len() && time >= m.segments[lo].start {
+        speed_inside(m.segments[lo], time)
+    } else {
+        1.0
+    }
+}
+
+pub fn SpeedMap.source_to_output(m: SpeedMap, time: f64) -> f64 {
+    if time.is_nan() || time <= 0.0 {
+        return 0.0
+    }
+    if !m.prefix_valid() {
+        return create_speed_map(m.segments, m.total_duration).source_to_output(time)
+    }
+    let lo: u64 = 0
+    let hi: u64 = m.segments.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if m.segments[mid].start <= time { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 {
+        return time
+    }
+    let idx = lo - 1
+    let seg = m.segments[idx]
+    let parts = m.prefix[idx]
+    if time <= seg.end {
+        parts.out_start + partial_fast(seg, parts, time)
+    } else {
+        parts.out_start + parts.out_len + (time - seg.end)
+    }
+}
+
+pub fn SpeedMap.output_to_source(m: SpeedMap, time: f64) -> f64 {
+    if time.is_nan() || time <= 0.0 {
+        return 0.0
+    }
+    if time >= m.output_duration {
+        return m.total_duration
+    }
+    if !m.prefix_valid() {
+        return create_speed_map(m.segments, m.total_duration).output_to_source(time)
+    }
+    if m.segments.is_empty() {
+        return min_f64(time, m.total_duration)
+    }
+    let lo: u64 = 0
+    let hi: u64 = m.prefix.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if m.prefix[mid].out_start <= time { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 {
+        return time
+    }
+    let idx = lo - 1
+    let seg = m.segments[idx]
+    let parts = m.prefix[idx]
+    let out_end = parts.out_start + parts.out_len
+    if time > out_end {
+        return seg.end + (time - out_end)
+    }
+    invert_segment(seg, parts, time - parts.out_start)
+}

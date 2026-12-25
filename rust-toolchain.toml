@@ -1,5 +1,0 @@
-[toolchain]
-# Latest stable at scaffold time (2026-11-25). Bump in one PR with a changelog note.
-channel = "1.100.1"
-components = ["clippy", "rustfmt"]
-profile = "minimal"

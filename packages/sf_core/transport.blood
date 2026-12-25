@@ -1,0 +1,177 @@
+namespace sf_core
+
+/// Minimum duration allowed on a playback transport (seconds).
+pub const MIN_TRANSPORT_DURATION: f64 = 0.1
+
+/// Tracks one active listener on a `Transport` without storing closures.
+@derive(Copy, Eq, Show)
+pub struct Subscription {
+    pub id: u64,
+    pub ticks: u64 = 0,
+}
+
+/// Pure playback transport state with versioned, closure-free subscription tracking.
+@derive(Eq, Show)
+pub struct Transport {
+    priv cur_time: f64 = 0.0,
+    priv dur: f64 = 27.0,
+    priv play_rate: f64 = 1.0,
+    priv playing: bool = false,
+    priv rev: u64 = 0,
+    priv next_id: u64 = 1,
+    priv subs: Vec<Subscription>,
+}
+
+priv fn clamp_duration(duration: f64) -> f64 {
+    if duration.is_finite() {
+        if duration < MIN_TRANSPORT_DURATION { MIN_TRANSPORT_DURATION } else { duration }
+    } else {
+        MIN_TRANSPORT_DURATION
+    }
+}
+
+/// Creates a paused transport with a duration in seconds.
+pub fn Transport.new(duration: f64) -> Transport {
+    Transport {
+        cur_time: 0.0,
+        dur: clamp_duration(duration),
+        play_rate: 1.0,
+        playing: false,
+        rev: 0,
+        next_id: 1,
+        subs: [],
+    }
+}
+
+/// Creates a default 27-second paused transport.
+pub fn Transport.default() -> Transport {
+    Transport.new(27.0)
+}
+
+/// Returns the current playhead in seconds.
+pub fn Transport.time(t: Transport) -> f64 {
+    t.cur_time
+}
+
+/// Returns the transport duration in seconds.
+pub fn Transport.duration(t: Transport) -> f64 {
+    t.dur
+}
+
+/// Returns the playback rate multiplier (`1.0` is normal speed).
+pub fn Transport.rate(t: Transport) -> f64 {
+    t.play_rate
+}
+
+/// Returns `true` while playback is running.
+pub fn Transport.is_playing(t: Transport) -> bool {
+    t.playing
+}
+
+/// Returns the monotonic change counter incremented on every emitted event.
+pub fn Transport.version(t: Transport) -> u64 {
+    t.rev
+}
+
+priv fn emit_transport(mut t: Transport) {
+    t.rev += 1
+    for sub in mut t.subs {
+        sub.ticks += 1
+    }
+}
+
+/// Moves the playhead, clamped to `[0, duration]`, and emits a notification.
+pub fn Transport.seek(mut t: Transport, time: f64) {
+    let clamped = if time.is_finite() { clamp_f64(time, 0.0, t.dur) } else { 0.0 }
+    t.cur_time = clamped
+    emit_transport(mut t)
+}
+
+/// Moves the playhead silently (never emits), clamped to `[0, duration]`.
+pub fn Transport.set_time(mut t: Transport, time: f64) {
+    t.cur_time = if time.is_finite() { clamp_f64(time, 0.0, t.dur) } else { 0.0 }
+}
+
+/// Replaces the duration, clamps the playhead, and emits.
+pub fn Transport.set_duration(mut t: Transport, duration: f64) {
+    let next = clamp_duration(duration)
+    t.dur = next
+    if t.cur_time > next {
+        t.cur_time = next
+    }
+    emit_transport(mut t)
+}
+
+/// Starts playback, rewinding to `0.0` if parked at the end.
+pub fn Transport.play(mut t: Transport) {
+    if t.playing {
+        return
+    }
+    if t.cur_time >= t.dur {
+        t.cur_time = 0.0
+    }
+    t.playing = true
+    emit_transport(mut t)
+}
+
+/// Pauses playback.
+pub fn Transport.pause(mut t: Transport) {
+    if !t.playing {
+        return
+    }
+    t.playing = false
+    emit_transport(mut t)
+}
+
+/// Toggles between play and pause.
+pub fn Transport.toggle(mut t: Transport) {
+    if t.playing {
+        t.pause()
+    } else {
+        t.play()
+    }
+}
+
+/// Advances the playhead while playing, stopping at the end.
+/// Returns `true` if still playing after the step.
+pub fn Transport.advance(mut t: Transport, delta_seconds: f64) -> bool {
+    if !t.playing {
+        return false
+    }
+    let delta = if delta_seconds.is_finite() { delta_seconds } else { 0.0 }
+    let next = t.cur_time + delta * t.play_rate
+    if next >= t.dur {
+        t.cur_time = t.dur
+        t.playing = false
+        emit_transport(mut t)
+        false
+    } else {
+        t.cur_time = if next < 0.0 { 0.0 } else { next }
+        emit_transport(mut t)
+        true
+    }
+}
+
+/// Registers a subscription that counts notifications until unsubscribed.
+pub fn Transport.subscribe(mut t: Transport) -> Subscription {
+    let id = t.next_id
+    t.next_id += 1
+    let sub = Subscription { id, ticks: 0 }
+    t.subs.push(sub)
+    sub
+}
+
+/// Removes an active subscription so future changes no longer increment its counter.
+pub fn Transport.unsubscribe(mut t: Transport, id: u64) {
+    t.subs.retain { s => s.id != id }
+}
+
+/// Returns the notification count recorded for `id`, or `0` if not subscribed.
+pub fn Transport.sub_ticks(t: Transport, id: u64) -> u64 {
+    for sub in t.subs {
+        if sub.id == id {
+            return sub.ticks
+        }
+    }
+    0
+}

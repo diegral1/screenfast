@@ -1,0 +1,1009 @@
+namespace sf_engine.autoedit
+
+// -- Keystrokes -------------------------------------------------------------------------------
+
+priv const SMART_ISOLATED_QUIET_SECS: f64 = 0.45
+priv const SMART_BURST_WINDOW_SECS: f64 = 1.5
+priv const SMART_BURST_MIN_KEYS: u64 = 3
+
+@derive(Copy, Eq, Show)
+pub struct KeystrokeOptions {
+    pub merge_gap: f64 = 0.8,
+    pub typing_hold: f64 = 0.3,
+    pub shortcut_hold: f64 = 1.4,
+    pub key_hold: f64 = 0.9,
+    pub hide_typing: bool = false,
+    pub max_chips: u64 = 12,
+    pub max_typing_length: u64 = 32,
+    pub modifier_glyphs: bool = false,
+    pub label_os: sf_core.KeyLabelOs = sf_core.KeyLabelOs.Linux,
+    pub smart_filter: bool = true,
+}
+
+pub fn KeystrokeOptions.default() -> KeystrokeOptions {
+    KeystrokeOptions {
+        merge_gap: 0.8, typing_hold: 0.3, shortcut_hold: 1.4, key_hold: 0.9,
+        hide_typing: false, max_chips: 12, max_typing_length: 32,
+        modifier_glyphs: false, label_os: sf_core.KeyLabelOs.Linux, smart_filter: true,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct KeystrokeGenerateOptions {
+    pub glyphs: bool = true,
+    pub label_os: sf_core.KeyLabelOs = sf_core.KeyLabelOs.Linux,
+    pub hide_typing: bool = false,
+    pub max_chips: u64 = 400,
+    pub replace_existing: bool = true,
+    pub smart_filter: bool = true,
+}
+
+pub fn KeystrokeGenerateOptions.default() -> KeystrokeGenerateOptions {
+    KeystrokeGenerateOptions {
+        glyphs: true, label_os: sf_core.KeyLabelOs.Linux, hide_typing: false,
+        max_chips: 400, replace_existing: true, smart_filter: true,
+    }
+}
+
+@derive(Eq)
+pub struct KeystrokeGenerateResult {
+    pub project: sf_core.Project,
+    pub added: u64 = 0,
+    pub removed: u64 = 0,
+}
+
+priv fn utf16_unit_count(s: str) -> u64 {
+    let count: u64 = 0
+    for c in s.chars() {
+        let cp = c
+        count += if cp > 0xffff { 2 } else { 1 }
+    }
+    count
+}
+
+priv fn char_count(s: str) -> u64 {
+    let count: u64 = 0
+    for _ in s.chars() { count += 1 }
+    count
+}
+
+priv fn is_printable(key: str) -> bool {
+    utf16_unit_count(key) == 1 && key != "\u{0}"
+}
+
+priv fn is_function_key(value: str) -> bool {
+    if !value.starts_with("F") || value.len() < 2 { return false }
+    let num: u32 = 0
+    for i in 1..value.len() {
+        let b = value.byte(i)
+        if b < '0' || b > '9' { return false }
+        num = num * 10 + (b - '0').to_u32()
+        if num > 12 { return false }
+    }
+    num >= 1 && num <= 12
+}
+
+priv fn is_command_key(key: str, code: str) -> bool {
+    is_function_key(key) || is_function_key(code) ||
+    (match key { "Escape" | "Esc" | "PrintScreen" | "Delete" | "Insert" => true, _ => false }) ||
+    (match code { "PrintScreen" | "Delete" | "Insert" => true, _ => false })
+}
+
+priv fn is_bare_alphanumeric(key: str, m: sf_core.KeyModifiers) -> bool {
+    if m.ctrl || m.meta || m.alt { return false }
+    if key.len() == 1 {
+        let b = key.byte(0)
+        return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+    }
+    if char_count(key) != 1 { return false }
+    let dec = std.text.decode_char(key, 0)
+    std.text.is_alphanumeric(dec.c)
+}
+
+priv fn named_key(key: str) -> Option<str> {
+    match key {
+        "Enter" => .Some("Enter"),
+        "Backspace" => .Some("Backspace"),
+        "Delete" => .Some("Delete"),
+        "Tab" => .Some("Tab"),
+        "Home" => .Some("Home"),
+        "End" => .Some("End"),
+        "PageUp" => .Some("PageUp"),
+        "PageDown" => .Some("PageDown"),
+        "Insert" => .Some("Insert"),
+        "Pause" => .Some("Pause"),
+        "Escape" => .Some("Esc"),
+        "ArrowUp" => .Some("↑"),
+        "ArrowDown" => .Some("↓"),
+        "ArrowLeft" => .Some("←"),
+        "ArrowRight" => .Some("→"),
+        "ContextMenu" => .Some("Menu"),
+        "PrintScreen" => .Some("Print"),
+        "ScrollLock" => .Some("Scroll"),
+        "CapsLock" => .Some("Caps"),
+        "NumLock" => .Some("Num"),
+        _ => .None,
+    }
+}
+
+priv fn is_ascii_already_upper(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 128 || (b >= 'a' && b <= 'z') { return false }
+    }
+    true
+}
+
+priv fn upper_str(s: str) -> str {
+    if is_ascii_already_upper(s) { return s.clone() }
+    std.text.upper(s)
+}
+
+priv fn key_label(key: str, code: str, upper: bool) -> str {
+    if key == " " { return "Space" }
+    if named_key(key) is .Some(n) { return n }
+    if utf16_unit_count(key) == 1 {
+        return if upper { upper_str(key) } else { key.clone() }
+    }
+    if code.len() == 4 && code.starts_with("Key") {
+        let b = code.byte(3)
+        if b >= 'A' && b <= 'Z' {
+            let r = code[3..4].clone()
+            return if upper { upper_str(r) } else { r }
+        }
+    }
+    if code.len() == 6 && code.starts_with("Digit") {
+        let b = code.byte(5)
+        if b >= '0' && b <= '9' {
+            let r = code[5..6].clone()
+            return r
+        }
+    }
+    let out = ""
+    let taken: u64 = 0
+    let pos: u64 = 0
+    while pos < key.len() && taken < 8 {
+        let dec = std.text.decode_char(key, pos)
+        out.push(key[pos..pos + dec.len])
+        pos += dec.len
+        taken += 1
+    }
+    out
+}
+
+priv fn modifier_sep(glyphs: bool, os: sf_core.KeyLabelOs) -> str {
+    if glyphs && os == sf_core.KeyLabelOs.MacOs { "" } else { "+" }
+}
+
+priv fn push_modifier_labels(mut out: str, m: sf_core.KeyModifiers, glyphs: bool, os: sf_core.KeyLabelOs) -> u64 {
+    let meta_word = match os {
+        .MacOs => "Cmd",
+        .Linux => "Super",
+        .Windows => "Win",
+    }
+    let sep = modifier_sep(glyphs, os)
+    let count: u64 = 0
+    if m.ctrl {
+        out.push(if glyphs { os.ctrl() } else { "Ctrl" })
+        count += 1
+    }
+    if m.shift {
+        if count > 0 { out.push(sep) }
+        out.push(if glyphs { os.shift() } else { "Shift" })
+        count += 1
+    }
+    if m.alt {
+        if count > 0 { out.push(sep) }
+        out.push(if glyphs { os.alt() } else { "Alt" })
+        count += 1
+    }
+    if m.meta {
+        if count > 0 { out.push(sep) }
+        out.push(if glyphs { os.meta() } else { meta_word })
+        count += 1
+    }
+    count
+}
+
+priv fn shortcut_text(key: str, code: str, m: sf_core.KeyModifiers, glyphs: bool, os: sf_core.KeyLabelOs) -> str {
+    let label = key_label(key, code, true)
+    let out = ""
+    let count = push_modifier_labels(mut out, m, glyphs, os)
+    if count > 0 { out.push(modifier_sep(glyphs, os)) }
+    out.push(label)
+    out
+}
+
+priv fn chip_rank(kind: sf_core.KeystrokeKind) -> u8 {
+    match kind {
+        .Shortcut => 3,
+        .Key => 2,
+        .Typing => 1,
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv struct BurstSpan {
+    start: f64,
+    end: f64,
+}
+
+priv fn is_isolated_bare_press(t: f64, alnum: Vec<f64>, bursts: Vec<BurstSpan>) -> bool {
+    let lo1: u64 = 0
+    let hi1: u64 = alnum.len()
+    while lo1 < hi1 {
+        let mid = lo1 + (hi1 - lo1) / 2
+        if alnum[mid] < t { lo1 = mid + 1 } else { hi1 = mid }
+    }
+    let lo2: u64 = 0
+    let hi2: u64 = alnum.len()
+    while lo2 < hi2 {
+        let mid = lo2 + (hi2 - lo2) / 2
+        if alnum[mid] <= t { lo2 = mid + 1 } else { hi2 = mid }
+    }
+    let prev_far = lo1 == 0 || (t - alnum[lo1 - 1] >= SMART_ISOLATED_QUIET_SECS)
+    let next_far = lo2 >= alnum.len() || (alnum[lo2] - t >= SMART_ISOLATED_QUIET_SECS)
+    let bl: u64 = 0
+    let bh: u64 = bursts.len()
+    while bl < bh {
+        let mid = bl + (bh - bl) / 2
+        if bursts[mid].start <= t { bl = mid + 1 } else { bh = mid }
+    }
+    prev_far && next_far && (bl == 0 || bursts[bl - 1].end < t)
+}
+
+priv struct ChipEntry {
+    seq: u64,
+    chip: sf_core.KeystrokeChip,
+}
+
+priv fn entry_cmp(a: ChipEntry, b: ChipEntry) -> Ordering {
+    let ra = chip_rank(a.chip.kind)
+    let rb = chip_rank(b.chip.kind)
+    if rb < ra { return Ordering.Less }
+    if rb > ra { return Ordering.Greater }
+    let tc = f64_cmp(a.chip.start, b.chip.start)
+    if tc != Ordering.Equal { return tc }
+    if a.seq < b.seq { Ordering.Less } else if a.seq > b.seq { Ordering.Greater } else { Ordering.Equal }
+}
+
+priv struct ChipSink {
+    buf: Vec<ChipEntry>,
+    max: u64,
+    seq: u64,
+    worst: Option<u64>,
+}
+
+priv fn ChipSink.new(max: u64, cap: u64) -> ChipSink {
+    let c = if cap < max { cap } else { max }
+    let init_cap = if c > 1024 { 1024 } else { c }
+    ChipSink { buf: Vec.with_capacity(init_cap), max, seq: 0, worst: .None }
+}
+
+priv fn ChipSink.recompute_worst(mut s: ChipSink) {
+    if s.buf.is_empty() {
+        s.worst = .None
+        return
+    }
+    let best_i: u64 = 0
+    for i in 1..s.buf.len() {
+        if entry_cmp(s.buf[i], s.buf[best_i]) == Ordering.Greater {
+            best_i = i
+        }
+    }
+    s.worst = .Some(best_i)
+}
+
+priv fn ChipSink.claim(mut s: ChipSink, kind: sf_core.KeystrokeKind, start: f64) -> Option<u64> {
+    let seq = s.seq
+    s.seq += 1
+    if s.buf.len() < s.max {
+        return .Some(seq)
+    }
+    if s.worst.is_none() { s.recompute_worst() }
+    let .Some(wi) = s.worst else { return .Some(seq) }
+    let wr = chip_rank(s.buf[wi].chip.kind)
+    let ws = s.buf[wi].chip.start
+    let wseq = s.buf[wi].seq
+    let r = chip_rank(kind)
+    let better = r > wr || (r == wr && (start < ws || (start == ws && seq < wseq)))
+    if better { .Some(seq) } else { .None }
+}
+
+priv fn ChipSink.store(mut s: ChipSink, seq: u64, move chip: sf_core.KeystrokeChip) {
+    if s.buf.len() < s.max {
+        let idx = s.buf.len()
+        s.buf.push(ChipEntry { seq, chip })
+        match s.worst {
+            .None => s.worst = .Some(idx),
+            .Some(w) => if entry_cmp(s.buf[idx], s.buf[w]) == Ordering.Greater {
+                s.worst = .Some(idx)
+            }
+        }
+    } else {
+        if s.worst.is_none() { s.recompute_worst() }
+        if s.worst is .Some(w) {
+            s.buf[w] = ChipEntry { seq, chip }
+            s.recompute_worst()
+        }
+    }
+}
+
+priv fn collapse_draft(events: Vec<sf_core.TelemetryEvent>, indices: Vec<u64>) -> (str, Vec<str>, bool) {
+    let out = ""
+    let keys: Vec<str> = Vec.with_capacity(indices.len())
+    let in_word = false
+    let pending_space = false
+    let has_non_ws = false
+    for idx in indices {
+        if events[idx] is .Key { key, .. } {
+            keys.push(key.clone())
+            let pos: u64 = 0
+            while pos < key.len() {
+                let dec = std.text.decode_char(key, pos)
+                if std.text.is_whitespace(dec.c) {
+                    if in_word {
+                        pending_space = true
+                        in_word = false
+                    }
+                } else {
+                    has_non_ws = true
+                    if pending_space {
+                        out.push(" ")
+                        pending_space = false
+                    }
+                    out.push(key[pos..pos + dec.len])
+                    in_word = true
+                }
+                pos += dec.len
+            }
+        }
+    }
+    (out, keys, has_non_ws)
+}
+
+priv fn truncate_chars(text: str, max_len: u64) -> str {
+    let count = char_count(text)
+    if count <= max_len { return text.clone() }
+    let limit = if max_len > 1 { max_len - 1 } else { 0 }
+    let out = ""
+    let taken: u64 = 0
+    let pos: u64 = 0
+    while pos < text.len() && taken < limit {
+        let dec = std.text.decode_char(text, pos)
+        out.push(text[pos..pos + dec.len])
+        pos += dec.len
+        taken += 1
+    }
+    out.push("…")
+    out
+}
+
+priv fn flush_typing(
+    events: Vec<sf_core.TelemetryEvent>,
+    has_draft: bool,
+    draft_start: f64,
+    draft_last: f64,
+    draft_indices: Vec<u64>,
+    draft_mods: sf_core.KeyModifiers,
+    mut sink: ChipSink,
+    options: KeystrokeOptions,
+) {
+    if !has_draft || options.hide_typing || draft_indices.is_empty() {
+        return
+    }
+    let has_non_ws = false
+    for idx in draft_indices {
+        if events[idx] is .Key { key, .. } {
+            let pos: u64 = 0
+            while pos < key.len() {
+                let dec = std.text.decode_char(key, pos)
+                if !std.text.is_whitespace(dec.c) {
+                    has_non_ws = true
+                    break
+                }
+                pos += dec.len
+            }
+            if has_non_ws { break }
+        }
+    }
+    if !has_non_ws { return }
+    let typing_hold = max_f64(options.typing_hold, 0.05)
+    let end = max_f64(draft_start + 0.4, draft_last + typing_hold)
+    let max_typing_len = if options.max_typing_length < 4 { 4 } else { options.max_typing_length }
+    if sink.claim(sf_core.KeystrokeKind.Typing, draft_start) is .Some(seq) {
+        let (text, keys, _) = collapse_draft(events, draft_indices)
+        let display = truncate_chars(text, max_typing_len)
+        sink.store(seq, sf_core.KeystrokeChip {
+            id: "key-${seq}",
+            start: draft_start,
+            end,
+            text: display,
+            kind: sf_core.KeystrokeKind.Typing,
+            keys,
+            modifiers: draft_mods,
+            key_count: draft_indices.len().to_u32(),
+            extra: Map.new(),
+        })
+    }
+}
+
+/// Zero-clone hot path: indexes into `track.events` and only materializes strings for chips accepted by `ChipSink`.
+pub fn build_keystroke_chips(track: sf_core.TelemetryTrack, options: KeystrokeOptions) -> Vec<sf_core.KeystrokeChip> {
+    let merge_gap = max_f64(options.merge_gap, 0.05)
+    let shortcut_hold = max_f64(options.shortcut_hold, 0.2)
+    let key_hold = max_f64(options.key_hold, 0.2)
+    let max_chips = if options.max_chips < 1 { 1 } else { options.max_chips }
+    let max_typing_len = if options.max_typing_length < 4 { 4 } else { options.max_typing_length }
+
+    // Pass 1: collect indices of non-modifier key-down events (zero string clones!)
+    let presses: Vec<u64> = Vec.with_capacity(if track.events.len() < 32768 { track.events.len() } else { 32768 })
+    let last_key_idx: Option<u64> = .None
+    let last_time = std.f64.NEG_INFINITY
+    for i in 0..track.events.len() {
+        if track.events[i] is .Key { t, key, down, .. } {
+            if !down || !t.is_finite() { continue }
+            let is_repeat = match last_key_idx {
+                .Some(li) => match track.events[li] {
+                    .Key { key: lk, .. } => lk == key && (t - last_time < 0.05),
+                    _ => false,
+                }
+                .None => false,
+            }
+            if is_repeat { continue }
+            last_key_idx = .Some(i)
+            last_time = t
+            if !is_modifier_key(key) {
+                presses.push(i)
+            }
+        }
+    }
+
+    // Pass 2: bare alphanumeric timestamps & bursts for smart filter
+    let alnum_times: Vec<f64> = []
+    let bursts: Vec<BurstSpan> = []
+    if options.smart_filter {
+        for pi in presses {
+            if track.events[pi] is .Key { t, key, modifiers, .. } {
+                if is_bare_alphanumeric(key, modifiers) {
+                    alnum_times.push(t)
+                }
+            }
+        }
+        alnum_times.sort_by { (a: f64, b: f64) -> Ordering => f64_cmp(a, b) }
+        if alnum_times.len() >= SMART_BURST_MIN_KEYS {
+            let widest = std.f64.NEG_INFINITY
+            let limit = alnum_times.len() - (SMART_BURST_MIN_KEYS - 1)
+            for j in 0..limit {
+                let s = alnum_times[j]
+                let e = alnum_times[j + SMART_BURST_MIN_KEYS - 1]
+                if e - s <= SMART_BURST_WINDOW_SECS {
+                    widest = max_f64(widest, e)
+                    bursts.push(BurstSpan { start: s, end: widest })
+                }
+            }
+        }
+    }
+
+    let sink = ChipSink.new(max_chips, presses.len())
+    let has_draft = false
+    let draft_start = 0.0
+    let draft_last = 0.0
+    let draft_indices: Vec<u64> = []
+    let draft_mods = sf_core.KeyModifiers.default()
+
+    for pi in presses {
+        if track.events[pi] is .Key { t, key, code, modifiers, .. } {
+            let shortcut = modifiers.ctrl || modifiers.meta || modifiers.alt || (options.smart_filter && modifiers.shift && !is_printable(key))
+            if shortcut {
+                flush_typing(track.events, has_draft, draft_start, draft_last, draft_indices, draft_mods, mut sink, options)
+                has_draft = false
+                draft_indices.clear()
+                if sink.claim(sf_core.KeystrokeKind.Shortcut, t) is .Some(seq) {
+                    let lbl = key_label(key, code, true)
+                    let text = shortcut_text(key, code, modifiers, options.modifier_glyphs, options.label_os)
+                    sink.store(seq, sf_core.KeystrokeChip {
+                        id: "key-${seq}",
+                        start: t,
+                        end: t + shortcut_hold,
+                        text,
+                        kind: sf_core.KeystrokeKind.Shortcut,
+                        keys: [lbl],
+                        modifiers,
+                        key_count: 1,
+                        extra: Map.new(),
+                    })
+                }
+                continue
+            }
+            if is_printable(key) {
+                if options.smart_filter {
+                    if is_isolated_bare_press(t, alnum_times, bursts) {
+                        if sink.claim(sf_core.KeystrokeKind.Key, t) is .Some(seq) {
+                            let lbl = key_label(key, code, true)
+                            sink.store(seq, sf_core.KeystrokeChip {
+                                id: "key-${seq}",
+                                start: t,
+                                end: t + key_hold,
+                                text: lbl.clone(),
+                                kind: sf_core.KeystrokeKind.Key,
+                                keys: [lbl],
+                                modifiers,
+                                key_count: 1,
+                                extra: Map.new(),
+                            })
+                        }
+                    }
+                    continue
+                }
+                if has_draft && t - draft_last <= merge_gap && draft_indices.len() < max_typing_len {
+                    draft_indices.push(pi)
+                    draft_last = t
+                } else {
+                    flush_typing(track.events, has_draft, draft_start, draft_last, draft_indices, draft_mods, mut sink, options)
+                    has_draft = true
+                    draft_start = t
+                    draft_last = t
+                    draft_indices.clear()
+                    draft_indices.push(pi)
+                    draft_mods = modifiers
+                }
+                continue
+            }
+            flush_typing(track.events, has_draft, draft_start, draft_last, draft_indices, draft_mods, mut sink, options)
+            has_draft = false
+            draft_indices.clear()
+            let keep_named = !options.smart_filter || is_command_key(key, code) || named_key(key).is_some()
+            if keep_named {
+                if sink.claim(sf_core.KeystrokeKind.Key, t) is .Some(seq) {
+                    let lbl = key_label(key, code, true)
+                    sink.store(seq, sf_core.KeystrokeChip {
+                        id: "key-${seq}",
+                        start: t,
+                        end: t + key_hold,
+                        text: lbl.clone(),
+                        kind: sf_core.KeystrokeKind.Key,
+                        keys: [lbl],
+                        modifiers,
+                        key_count: 1,
+                        extra: Map.new(),
+                    })
+                }
+            }
+        }
+    }
+    flush_typing(track.events, has_draft, draft_start, draft_last, draft_indices, draft_mods, mut sink, options)
+
+    if sink.seq > sink.max {
+        sink.buf.sort_by { (a: ChipEntry, b: ChipEntry) -> Ordering => entry_cmp(a, b) }
+    }
+    sink.buf.sort_by { (a: ChipEntry, b: ChipEntry) -> Ordering => f64_cmp(a.chip.start, b.chip.start) }
+    let result: Vec<sf_core.KeystrokeChip> = Vec.with_capacity(sink.buf.len())
+    for e in move sink.buf {
+        result.push(e.chip)
+    }
+    result
+}
+
+pub fn describe_modifiers_for(m: sf_core.KeyModifiers, glyphs: bool, os: sf_core.KeyLabelOs) -> str {
+    let out = ""
+    if push_modifier_labels(mut out, m, glyphs, os) == 0 { "None" } else { out }
+}
+
+pub fn describe_modifiers(m: sf_core.KeyModifiers, glyphs: bool) -> str {
+    describe_modifiers_for(m, glyphs, sf_core.KeyLabelOs.Linux)
+}
+
+pub fn normalize_chip(chip: sf_core.KeystrokeChip, duration: f64) -> sf_core.KeystrokeChip {
+    let next = chip.clone()
+    next.start = clamp(chip.start, 0.0, max_f64(duration, 0.0))
+    next.end = clamp(max_f64(chip.end, next.start + 0.1), next.start, max_f64(next.start + 0.1, duration))
+    next
+}
+
+pub fn plan_keystroke_blocks(clip: sf_core.Clip, telemetry: sf_core.TelemetryTrack, options: KeystrokeGenerateOptions) -> Vec<sf_core.KeystrokeChip> {
+    let window = window_of(clip)
+    let chips = build_keystroke_chips(telemetry, KeystrokeOptions {
+        modifier_glyphs: options.glyphs,
+        label_os: options.label_os,
+        hide_typing: options.hide_typing,
+        smart_filter: options.smart_filter,
+        max_chips: if options.max_chips < 1 { 1 } else { options.max_chips },
+        ..KeystrokeOptions.default()
+    })
+    let prefix = "key-${clip.id}-"
+    let out: Vec<sf_core.KeystrokeChip> = Vec.with_capacity(chips.len())
+    for i in 0..chips.len() {
+        let chip = chips[i]
+        let ms = source_to_timeline_win(window, chip.start)
+        let me = source_to_timeline_win(window, chip.end)
+        if me <= window.start || ms >= window.end { continue }
+        let start = max_f64(window.start, ms)
+        let end = max_f64(start + MIN_KEYSTROKE_DURATION, min_f64(window.end, me))
+        if end > start {
+            let next = chip.clone()
+            next.id = "${prefix}${i}"
+            next.start = start
+            next.end = end
+            out.push(next)
+        }
+    }
+    out
+}
+
+pub fn apply_keystrokes_from_telemetry(
+    project: sf_core.Project,
+    clip_id: str,
+    telemetry: sf_core.TelemetryTrack,
+    options: KeystrokeGenerateOptions,
+) -> KeystrokeGenerateResult {
+    let .Some(clip) = find_clip_view(project, clip_id) else {
+        return KeystrokeGenerateResult { project: project.clone(), added: 0, removed: 0 }
+    }
+    let generated = plan_keystroke_blocks(clip, telemetry, options)
+    let prefix = "key-${clip_id}-"
+    let raw_kept = project.keystrokes ?? []
+    let kept: Vec<sf_core.KeystrokeChip> = Vec.with_capacity(raw_kept.len() + generated.len())
+    let removed: u64 = 0
+    for b in raw_kept {
+        if options.replace_existing && b.id.starts_with(prefix) {
+            removed += 1
+        } else {
+            kept.push(b.clone())
+        }
+    }
+    if generated.is_empty() && removed == 0 {
+        return KeystrokeGenerateResult { project: project.clone(), added: 0, removed: 0 }
+    }
+    let added = generated.len()
+    for g in move generated { kept.push(g) }
+    kept.sort_by { (a: sf_core.KeystrokeChip, b: sf_core.KeystrokeChip) -> Ordering => f64_cmp(a.start, b.start) }
+    let next = project.clone()
+    next.keystrokes = .Some(kept)
+    KeystrokeGenerateResult { project: next, added, removed }
+}
+
+pub fn clear_keystrokes_for_clip(project: sf_core.Project, clip_id: str) -> KeystrokeGenerateResult {
+    let prefix = "key-${clip_id}-"
+    let raw_kept = project.keystrokes ?? []
+    let kept: Vec<sf_core.KeystrokeChip> = Vec.with_capacity(raw_kept.len())
+    let removed: u64 = 0
+    for b in raw_kept {
+        if b.id.starts_with(prefix) {
+            removed += 1
+        } else {
+            kept.push(b.clone())
+        }
+    }
+    if removed == 0 {
+        return KeystrokeGenerateResult { project: project.clone(), added: 0, removed: 0 }
+    }
+    let next = project.clone()
+    next.keystrokes = .Some(kept)
+    KeystrokeGenerateResult { project: next, added: 0, removed }
+}
+
+// -- SFX planner ------------------------------------------------------------------------------
+
+priv const MIN_SFX_CLIP: f64 = 0.05
+
+@derive(Copy, Eq, Show)
+pub struct ClickSfxHit {
+    pub t: f64 = 0.0,
+    pub button: sf_core.MouseButton = sf_core.MouseButton.Left,
+    pub gain: f64 = 0.25,
+}
+
+@derive(Copy, Eq, Show)
+pub struct TypingSfxBurst {
+    pub start: f64 = 0.0,
+    pub end: f64 = 0.0,
+    pub key_count: u32 = 0,
+    pub source_in: f64 = 0.0,
+    pub gain: f64 = 0.25,
+}
+
+@derive(Eq, Show)
+pub struct SfxPlan {
+    pub clicks: Vec<ClickSfxHit>,
+    pub bursts: Vec<TypingSfxBurst>,
+}
+
+@derive(Eq, Show)
+pub struct SfxPlanOptions {
+    pub click_min_gap: f64 = 0.09,
+    pub typing_merge_gap: f64 = 1.2,
+    pub typing_min_keys: u32 = 2,
+    pub typing_max_duration: f64 = 8.0,
+    pub typing_min_duration: f64 = 0.3,
+    pub typing_tail: f64 = 0.18,
+    pub max_clicks: u64 = 400,
+    pub max_bursts: u64 = 160,
+    pub click_gain: f64 = 0.25,
+    pub typing_gain: f64 = 0.25,
+    pub include_typing: bool = false,
+}
+
+pub fn SfxPlanOptions.default() -> SfxPlanOptions {
+    SfxPlanOptions {
+        click_min_gap: 0.09, typing_merge_gap: 1.2, typing_min_keys: 2,
+        typing_max_duration: 8.0, typing_min_duration: 0.3, typing_tail: 0.18,
+        max_clicks: 400, max_bursts: 160,
+        click_gain: SFX_DEFAULT_GAIN, typing_gain: SFX_DEFAULT_GAIN, include_typing: false,
+    }
+}
+
+@derive(Eq)
+pub struct SfxGenerateResult {
+    pub project: sf_core.Project,
+    pub clicks: u64 = 0,
+    pub bursts: u64 = 0,
+    pub removed: u64 = 0,
+    pub ok: bool = true,
+}
+
+pub fn is_typing_sound_key(key: str) -> bool {
+    !key.is_empty() && key != "Dead" && key != "Unidentified" && !is_modifier_key(key)
+}
+
+priv fn button_gain(b: sf_core.MouseButton) -> f64 {
+    match b { .Left => 1.0, .Right => 0.8, .Middle => 0.85 }
+}
+
+@overflow(wrap)
+priv fn offset_hash(time: f64) -> f64 {
+    let scaled = (time * 1000.0).floor().to_i64().to_u32()
+    let v = scaled ^ 0x9e3779b9
+    v = (v ^ (v >> 16)) * 0x21f0aaad
+    v = (v ^ (v >> 15)) * 0x735a2d97
+    (v ^ (v >> 15)).to_f64() / 4294967296.0
+}
+
+priv fn flush_burst(
+    draft_start: f64,
+    draft_last: f64,
+    draft_keys: u32,
+    min_keys: u32,
+    min_dur: f64,
+    tail: f64,
+    gain: f64,
+    mut bursts: Vec<TypingSfxBurst>,
+) {
+    if draft_keys < min_keys { return }
+    let start = max_f64(draft_start, 0.0)
+    let end = max_f64(start + min_dur, draft_last + tail)
+    let dur = end - start
+    let room = max_f64(SFX_TYPING_BED_SECONDS - min_f64(dur, SFX_TYPING_BED_SECONDS), 0.0)
+    let source_in = if dur >= SFX_TYPING_BED_SECONDS { 0.0 } else { offset_hash(start) * room }
+    bursts.push(TypingSfxBurst { start, end, key_count: draft_keys, source_in, gain })
+}
+
+pub fn plan_sfx(track: sf_core.TelemetryTrack, options: SfxPlanOptions) -> SfxPlan {
+    let click_min_gap = max_f64(options.click_min_gap, 0.01)
+    let typing_merge_gap = max_f64(options.typing_merge_gap, 0.05)
+    let typing_min_keys = if options.typing_min_keys < 1 { 1 } else { options.typing_min_keys }
+    let typing_max_dur = max_f64(options.typing_max_duration, 0.2)
+    let typing_min_dur = max_f64(options.typing_min_duration, 0.05)
+    let typing_tail = max_f64(options.typing_tail, 0.0)
+    let click_gain = clamp01(options.click_gain)
+    let typing_gain = clamp01(options.typing_gain)
+
+    let clicks: Vec<ClickSfxHit> = []
+    let bursts: Vec<TypingSfxBurst> = []
+    let last_click_t = std.f64.NEG_INFINITY
+    let draft_start = 0.0
+    let draft_last = 0.0
+    let draft_keys: u32 = 0
+
+    for ev in track.events {
+        let time = ev.time()
+        if !time.is_finite() || time < 0.0 { continue }
+        match ev {
+            .Down { t, button, .. } => {
+                if t - last_click_t < click_min_gap { continue }
+                last_click_t = t
+                if clicks.len() >= options.max_clicks { continue }
+                clicks.push(ClickSfxHit { t, button, gain: click_gain * button_gain(button) })
+            }
+            .Key { t, key, modifiers, down, .. } => {
+                if !down || !is_typing_sound_key(key) || modifiers.ctrl || modifiers.meta || modifiers.alt || !options.include_typing {
+                    continue
+                }
+                if draft_keys > 0 && (t - draft_last > typing_merge_gap || t - draft_start > typing_max_dur) {
+                    flush_burst(draft_start, draft_last, draft_keys, typing_min_keys, typing_min_dur, typing_tail, typing_gain, mut bursts)
+                    draft_keys = 0
+                }
+                if draft_keys == 0 { draft_start = t }
+                draft_keys += 1
+                draft_last = t
+            }
+            _ => (),
+        }
+    }
+    flush_burst(draft_start, draft_last, draft_keys, typing_min_keys, typing_min_dur, typing_tail, typing_gain, mut bursts)
+    clicks.sort_by { (a: ClickSfxHit, b: ClickSfxHit) -> Ordering => f64_cmp(a.t, b.t) }
+    if bursts.len() > options.max_bursts {
+        bursts.sort_by { (a: TypingSfxBurst, b: TypingSfxBurst) -> Ordering => f64_cmp(a.start, b.start) }
+        bursts.truncate(options.max_bursts)
+    }
+    SfxPlan { clicks, bursts }
+}
+
+pub fn source_time_to_timeline(source_time: f64, start: f64, source_in: f64) -> f64 {
+    start - source_in + source_time
+}
+
+pub fn source_interval_visible(start: f64, duration: f64, clip_start: f64, clip_duration: f64, source_in: f64) -> bool {
+    let ts = source_time_to_timeline(start, clip_start, source_in)
+    ts + duration > clip_start && ts < clip_start + clip_duration
+}
+
+priv fn find_sfx_track_idx(project: sf_core.Project, id: str, name: str) -> Option<u64> {
+    for i in 0..project.tracks.len() {
+        if project.tracks[i].id == id && project.tracks[i].kind == sf_core.TrackKind.Audio {
+            return .Some(i)
+        }
+    }
+    for i in 0..project.tracks.len() {
+        if project.tracks[i].kind == sf_core.TrackKind.Audio && project.tracks[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn ensure_sfx_track(mut project: sf_core.Project, id: str, name: str) {
+    if find_sfx_track_idx(project, id, name).is_some() { return }
+    for t in project.tracks {
+        if t.id == id { return }
+    }
+    let track = sf_core.Track {
+        id: id.clone(),
+        kind: sf_core.TrackKind.Audio,
+        name: name.clone(),
+        muted: false,
+        locked: false,
+        clips: [],
+        extra: Map.new(),
+    }
+    let insert_at = project.tracks.len()
+    for i in 0..project.tracks.len() {
+        if project.tracks[i].kind == sf_core.TrackKind.Audio {
+            insert_at = i + 1
+        }
+    }
+    if insert_at >= project.tracks.len() {
+        project.tracks.push(track)
+    } else {
+        project.tracks.push(track)
+        let j = project.tracks.len() - 1
+        while j > insert_at {
+            let tmp = project.tracks[j].clone()
+            project.tracks[j] = project.tracks[j - 1].clone()
+            project.tracks[j - 1] = tmp
+            j -= 1
+        }
+    }
+}
+
+priv fn make_sfx_clip(id: str, name: str, start: f64, duration: f64, media_id: str, source_in: f64, volume: f64) -> sf_core.Clip {
+    let fade_in = if media_id == SFX_CLICK_ASSET_ID { 0.001 } else { 0.005 }
+    let fade_out = if media_id == SFX_CLICK_ASSET_ID { 0.003 } else { 0.005 }
+    let c = sf_core.Clip.default()
+    c.id = id.clone()
+    c.name = name.clone()
+    c.kind = sf_core.ClipKind.Audio
+    c.start = start
+    c.duration = duration
+    c.source_in = source_in
+    c.media_id = .Some(media_id.clone())
+    c.volume = volume
+    c.fade_in = fade_in
+    c.fade_out = fade_out
+    c
+}
+
+priv fn strip_generated_sfx(mut project: sf_core.Project, clip_id: str) -> u64 {
+    let cp = "sfx-click-${clip_id}-"
+    let kp = "sfx-keys-${clip_id}-"
+    let removed: u64 = 0
+    for tr in mut project.tracks {
+        let kept: Vec<sf_core.Clip> = []
+        for c in tr.clips.clone() {
+            if c.id.starts_with(cp) || c.id.starts_with(kp) {
+                removed += 1
+            } else {
+                kept.push(c.clone())
+            }
+        }
+        tr.clips = kept
+    }
+    removed
+}
+
+pub fn apply_sfx_from_telemetry(
+    project: sf_core.Project,
+    clip_id: str,
+    telemetry: sf_core.TelemetryTrack,
+    options: SfxPlanOptions,
+    replace_existing: bool,
+) -> SfxGenerateResult {
+    let .Some(clip) = find_clip_view(project, clip_id) else {
+        return SfxGenerateResult { project: project.clone(), clicks: 0, bursts: 0, removed: 0, ok: false }
+    }
+    let window = window_of(clip)
+    let plan = plan_sfx(telemetry, options)
+    let next = project.clone()
+    let removed = if replace_existing { strip_generated_sfx(mut next, clip_id) } else { 0 }
+
+    let click_hits: Vec<(f64, f64)> = []
+    for h in plan.clicks {
+        let at = source_time_to_timeline(h.t, window.start, window.source_in)
+        if at >= window.start && at + SFX_CLICK_SECONDS <= window.end + 1e-6 {
+            click_hits.push((at, h.gain))
+        }
+    }
+    let typing: Vec<TypingSfxBurst> = []
+    for b in plan.bursts {
+        let cs = max_f64(window.start, source_time_to_timeline(b.start, window.start, window.source_in))
+        let ce = min_f64(window.end, source_time_to_timeline(b.end, window.start, window.source_in))
+        if ce - cs >= MIN_SFX_CLIP && b.key_count >= 2 {
+            typing.push(TypingSfxBurst { start: cs, end: ce, key_count: b.key_count, source_in: b.source_in, gain: b.gain })
+        }
+    }
+    let has_clicks = !click_hits.is_empty()
+    let has_typing = !typing.is_empty()
+    if !has_clicks && !has_typing {
+        return SfxGenerateResult { project: next, clicks: 0, bursts: 0, removed, ok: true }
+    }
+    if has_clicks { ensure_sfx_track(mut next, SFX_TRACK_ID, SFX_TRACK_NAME) }
+    if has_typing { ensure_sfx_track(mut next, SFX_KEYS_TRACK_ID, SFX_KEYS_TRACK_NAME) }
+    let cti = find_sfx_track_idx(next, SFX_TRACK_ID, SFX_TRACK_NAME)
+    let kti = find_sfx_track_idx(next, SFX_KEYS_TRACK_ID, SFX_KEYS_TRACK_NAME)
+    let click_bad = has_clicks && match cti { .Some(i) => next.tracks[i].locked, .None => true }
+    let keys_bad = has_typing && match kti { .Some(i) => next.tracks[i].locked, .None => true }
+    if click_bad || keys_bad {
+        return SfxGenerateResult { project: next, clicks: 0, bursts: 0, removed, ok: false }
+    }
+    if cti is .Some(ci) && has_clicks {
+        for i in 0..click_hits.len() {
+            let (at, gain) = click_hits[i]
+            next.tracks[ci].clips.push(make_sfx_clip(
+                "sfx-click-${clip_id}-${i}", "Click", at,
+                min_f64(SFX_CLICK_SECONDS, window.end - at),
+                SFX_CLICK_ASSET_ID, 0.0, gain,
+            ))
+        }
+        next.tracks[ci].clips.sort_by { (a: sf_core.Clip, b: sf_core.Clip) -> Ordering => f64_cmp(a.start, b.start) }
+    }
+    if kti is .Some(ki) && has_typing {
+        let max_chunk = max_f64(SFX_TYPING_BED_SECONDS - 0.15, MIN_SFX_CLIP)
+        for bi in 0..typing.len() {
+            let b = typing[bi]
+            let cursor = b.start
+            let chunk: u32 = 0
+            while cursor < b.end - 1e-6 {
+                let dur = min_f64(b.end - cursor, max_chunk)
+                let room = max_f64(SFX_TYPING_BED_SECONDS - dur, 0.0)
+                let si = if room <= 0.0 { 0.0 } else {
+                    let raw = b.source_in + chunk.to_f64() * 0.83
+                    raw - (raw / room).floor() * room
+                }
+                next.tracks[ki].clips.push(make_sfx_clip(
+                    "sfx-keys-${clip_id}-${bi}-${chunk}", "Typing · ${b.key_count} keys",
+                    cursor, dur, SFX_TYPING_ASSET_ID, si, b.gain,
+                ))
+                cursor = cursor + dur
+                chunk += 1
+            }
+        }
+        next.tracks[ki].clips.sort_by { (a: sf_core.Clip, b: sf_core.Clip) -> Ordering => f64_cmp(a.start, b.start) }
+    }
+    SfxGenerateResult { project: next, clicks: click_hits.len(), bursts: typing.len(), removed, ok: true }
+}
+
+pub fn clear_sfx_for_clip(project: sf_core.Project, clip_id: str) -> SfxGenerateResult {
+    let next = project.clone()
+    let removed = strip_generated_sfx(mut next, clip_id)
+    SfxGenerateResult { project: next, clicks: 0, bursts: 0, removed, ok: true }
+}

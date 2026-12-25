@@ -8,7 +8,7 @@
     <title>ScreenFast: The native editor for software demos</title>
     <meta
       name="description"
-      content="ScreenFast is the native, local-first editor for software demos. Record screen, webcam, mic and system audio in one take — auto-zoom, captions and export, all on your machine. macOS, Windows and Linux."
+      content="ScreenFast is the 2 MB native, local-first video editor for software demos written in Blood. Record screen, webcam, mic and system audio — auto-zoom, captions and 53 fps 1080p60 export, all on your machine."
     />
     <link rel="canonical" href="https://screenfast.gotors.dev/" />
     <link rel="icon" type="image/svg+xml" href="/icon.svg" />
@@ -18,7 +18,7 @@
     <meta property="og:title" content="ScreenFast: The native editor for software demos" />
     <meta
       property="og:description"
-      content="Record screen, webcam, mic and system audio in one take. Auto-zoom, captions and export — native, local-first, nothing uploaded."
+      content="A 2 MB native editor written in Blood. Record once, auto-zoom, caption and export 1080p60 locally — zero cloud uploads."
     />
     <meta property="og:url" content="https://screenfast.gotors.dev/" />
     <meta property="og:image" content="https://screenfast.gotors.dev/og-cover.png" />
@@ -32,13 +32,9 @@
     <meta name="twitter:title" content="ScreenFast: The native editor for software demos" />
     <meta
       name="twitter:description"
-      content="Record screen, webcam, mic and system audio in one take. Auto-zoom, captions and export — native, local-first, nothing uploaded."
+      content="A 2 MB native editor written in Blood. Auto-zoom, captions and 1080p60 export — local-first, nothing uploaded."
     />
     <meta name="twitter:image" content="https://screenfast.gotors.dev/og-cover.png" />
-    <meta
-      name="twitter:image:alt"
-      content="ScreenFast, the native editor for software demos, shown over a frame from the editor."
-    />
     <script type="application/ld+json">
       {
         "@context": "https://schema.org",
@@ -46,7 +42,7 @@
         "name": "ScreenFast",
         "applicationCategory": "MultimediaApplication",
         "applicationSubCategory": "Video editor",
-        "operatingSystem": "macOS, Windows, Linux",
+        "operatingSystem": "macOS, Linux",
         "url": "https://screenfast.gotors.dev/",
         "downloadUrl": "https://github.com/diegraldev/screenfast/releases/latest",
         "license": "https://opensource.org/license/mit",
@@ -66,6 +62,7 @@
         </a>
         <nav class="head-nav" aria-label="Sections">
           <a href="#features">Features</a>
+          <a href="https://blood-lang.org" target="_blank" rel="noreferrer">Built in Blood ↗</a>
           <a href="https://github.com/diegraldev/screenfast" target="_blank" rel="noreferrer">GitHub ↗</a>
         </nav>
         <a
@@ -83,8 +80,10 @@
           <h1 id="hero-title" class="anim" style="--d: 40ms">ScreenFast</h1>
           <p class="hero-tag anim" style="--d: 120ms">Record once. Ship a polished demo.</p>
           <p class="lede anim" style="--d: 200ms">
-            The native editor for software demos: record screen, webcam, mic and system audio in one
-            take, and it auto-zooms, captions and polishes the cut for you.
+            A <strong>2 MB</strong> native editor for software demos written in
+            <a href="https://blood-lang.org" target="_blank" rel="noreferrer">Blood</a>:
+            record screen, webcam, mic and system audio, auto-zoom on every click, and export
+            hardware-accelerated 1080p60 locally.
           </p>
           <div class="hero-actions anim" style="--d: 280ms">
             <a
@@ -92,21 +91,19 @@
               href="https://github.com/diegraldev/screenfast/releases/latest"
               ><span class="dl-label">Download ScreenFast</span><span aria-hidden="true">↓</span></a
             >
-            <p class="download-note">Free and open source · No account · Nothing uploaded</p>
+            <p class="download-note">2 MB binary · 0.28 ms CPU / 2.86 ms GPU at 1080p60 · 100% local &amp; MIT</p>
             <p class="alt-downloads">
               Also for
               <span class="alt-item"><a class="js-alt-download" data-os="macos" href="https://github.com/diegraldev/screenfast/releases/latest">macOS</a>,</span>
-              <span class="alt-item"><a class="js-alt-download" data-os="windows" href="https://github.com/diegraldev/screenfast/releases/latest">Windows</a> ·</span>
               <span class="alt-item"><a class="js-alt-download" data-os="linux" href="https://github.com/diegraldev/screenfast/releases/latest">Linux</a></span>
               · <a href="https://github.com/diegraldev/screenfast/releases/latest" target="_blank" rel="noreferrer">All releases ↗</a>
             </p>
           </div>
 
-          <!-- The real editor frame is the timeline proof; data-timeline keeps the landing e2e contract. -->
           <figure class="stage anim" style="--d: 340ms" data-timeline>
             <div class="stage-bar" aria-hidden="true">
               <span class="dot"></span><span class="dot"></span><span class="dot"></span>
-              <span class="stage-bar-title">screenfast · launch-demo.sfproj</span>
+              <span class="stage-bar-title">screenfast · launch-demo.ezdit</span>
             </div>
             <img
               src="./assets/editor-native.webp"
@@ -114,7 +111,7 @@
               sizes="(max-width: 1200px) calc(100vw - 40px), 1180px"
               width="1600"
               height="1032"
-              alt="The ScreenFast editor showing a software demo: the preview canvas, zoom markers and captions on the timeline, the screen and microphone tracks, and the clip inspector."
+              alt="The ScreenFast editor showing a software demo: live Vulkan preview canvas, zoom markers and captions on the timeline, multi-track clips, and clip inspector."
               fetchpriority="high"
             />
           </figure>
@@ -131,26 +128,27 @@
               <p class="pillar-n" aria-hidden="true">01</p>
               <h3>Instant recording, smooth auto-zoom</h3>
               <p>
-                Screen, webcam, mic and system audio land in sync in one take. Clicks become
-                spring-smoothed camera moves — 3D, Float, Lens and Spotlight — with your webcam
-                pinned in place while the screen moves beneath it.
+                Screen, webcam, mic and system audio land in sync with pointer and keyboard
+                telemetry. Clicks become spring-smoothed camera moves — 3D, Float, Lens and
+                Spotlight — with your webcam pinned in place.
               </p>
             </article>
             <article class="pillar">
               <p class="pillar-n" aria-hidden="true">02</p>
               <h3>Studio polish in 1 click</h3>
               <p>
-                Curated backgrounds, authentic device frames, MODNet portrait blur behind your
-                webcam, and smart captions written on your own machine. A finished look, without
-                editing for hours.
+                Animated WGSL backgrounds, device frames, portrait blur, redaction blocks,
+                keystroke chips, and local Hex captions with SRT/VTT export — plus a full
+                scriptable JSON CLI built into the same binary.
               </p>
             </article>
             <article class="pillar">
               <p class="pillar-n" aria-hidden="true">03</p>
-              <h3>Local-first &amp; blazing fast</h3>
+              <h3>Built in Blood. Ridiculously fast.</h3>
               <p>
-                Native Rust, GPU compositing and hardware-accelerated export. Zero cloud uploads —
-                your recording, voice and captions never leave your computer. 100% private.
+                Zero external package bloat, 2.0 MB release binary, 391 ns scene builds, zero
+                steady-state allocations, Vulkan GPU compositing, and 53 fps 1080p60 export.
+                Nothing ever leaves your machine.
               </p>
             </article>
           </div>
@@ -165,7 +163,6 @@
             <p class="alt-downloads">
               Also for
               <span class="alt-item"><a class="js-alt-download" data-os="macos" href="https://github.com/diegraldev/screenfast/releases/latest">macOS</a>,</span>
-              <span class="alt-item"><a class="js-alt-download" data-os="windows" href="https://github.com/diegraldev/screenfast/releases/latest">Windows</a> ·</span>
               <span class="alt-item"><a class="js-alt-download" data-os="linux" href="https://github.com/diegraldev/screenfast/releases/latest">Linux</a></span>
             </p>
           </div>
@@ -180,6 +177,7 @@
           <span>ScreenFast</span>
         </a>
         <nav class="foot-nav" aria-label="Project">
+          <a href="https://blood-lang.org" target="_blank" rel="noreferrer">Blood</a>
           <a href="https://github.com/diegraldev/screenfast" target="_blank" rel="noreferrer">GitHub</a>
           <a href="https://github.com/diegraldev/screenfast/releases/latest" target="_blank" rel="noreferrer">Releases</a>
           <a href="https://github.com/diegraldev/screenfast/blob/main/LICENSE" target="_blank" rel="noreferrer">License</a>
@@ -189,92 +187,56 @@
     </footer>
 
     <script>
-      // Header hairline once the page scrolls.
       const head = document.getElementById('siteHead');
       const onScroll = () => head.classList.toggle('is-scrolled', window.scrollY > 8);
       addEventListener('scroll', onScroll, { passive: true });
       onScroll();
 
-      // --- OS-detected direct downloads -------------------------------------
-      // The primary CTA (and every "Also for …" link) starts out pointing at
-      // the Releases page. On load we fetch the latest release and, by asset
-      // filename pattern only — never a hardcoded version — repoint each
-      // button at the matching installer's browser_download_url, so a click
-      // downloads the file immediately. If the fetch fails or rate-limits,
-      // the Releases-page fallback hrefs stay in place.
-      const RELEASES_URL = 'https://github.com/diegraldev/screenfast/releases/latest';
       const RELEASES_API = 'https://api.github.com/repos/diegraldev/screenfast/releases/latest';
-      const OS_LABEL = { macos: 'macOS', windows: 'Windows', linux: 'Linux' };
-
-      // Preferred installer per OS, in order. Extra patterns (.zip, .rpm) are
-      // last-resort fallbacks after the preferred ones.
+      const OS_LABEL = { macos: 'macOS', linux: 'Linux' };
       const ASSET_PATTERNS = {
-        macos: [/\.dmg$/i, /\.app\.tar\.gz$/i, /\.zip$/i],
-        windows: [/-setup\.exe$/i, /\.msi$/i],
-        linux: [/\.appimage$/i, /\.deb$/i, /\.rpm$/i],
+        macos: [/macos.*\.tar\.gz$/i, /\.dmg$/i, /\.zip$/i],
+        linux: [/linux.*\.tar\.gz$/i, /\.appimage$/i, /\.deb$/i],
       };
 
       function detectOS() {
         const platform = (navigator.userAgentData?.platform || navigator.platform || '').toLowerCase();
         const ua = navigator.userAgent.toLowerCase();
-        if (platform.includes('mac')) return 'macos';
-        if (platform.includes('win')) return 'windows';
-        if (platform.includes('linux')) return 'linux';
-        // userAgentData / navigator.platform told us nothing: fall back to UA,
-        // but keep phones/tablets generic so they get the plain fallback.
-        if (/android|iphone|ipad|ipod|mobile/.test(ua)) return 'unknown';
-        if (ua.includes('macintosh') || ua.includes('mac os x')) return 'macos';
-        if (ua.includes('windows')) return 'windows';
-        if (ua.includes('linux') || ua.includes('x11')) return 'linux';
+        if (platform.includes('mac') || ua.includes('macintosh')) return 'macos';
+        if (platform.includes('linux') || ua.includes('linux')) return 'linux';
         return 'unknown';
       }
 
       const detectedOS = detectOS();
-
-      // Label every primary download button for the detected OS, and hide the
-      // detected OS from the "Also for …" rows (it's the primary already).
       for (const btn of document.querySelectorAll('.js-primary-download')) {
         const label = btn.querySelector('.dl-label');
         if (label && detectedOS !== 'unknown') label.textContent = 'Download for ' + OS_LABEL[detectedOS];
       }
       if (detectedOS !== 'unknown') {
-        // Hide the detected OS's whole item (link + its separator) from the
-        // "Also for …" rows — it is already the primary download.
         for (const link of document.querySelectorAll('.js-alt-download')) {
           if (link.dataset.os === detectedOS) link.closest('.alt-item').hidden = true;
         }
       }
 
-      function pickAssetURL(assets, os) {
-        for (const pattern of ASSET_PATTERNS[os]) {
-          const hit = assets.find((a) => pattern.test(a.name || '') && a.browser_download_url);
-          if (hit) return hit.browser_download_url;
-        }
-        return null;
-      }
-
       fetch(RELEASES_API, { headers: { Accept: 'application/vnd.github+json' } })
-        .then((res) => {
-          if (!res.ok) throw new Error('release fetch ' + res.status);
-          return res.json();
-        })
+        .then((res) => (res.ok ? res.json() : Promise.reject(res.status)))
         .then((release) => {
           const assets = Array.isArray(release.assets) ? release.assets : [];
-          const urls = {};
-          for (const os of Object.keys(ASSET_PATTERNS)) urls[os] = pickAssetURL(assets, os);
-
-          for (const btn of document.querySelectorAll('.js-primary-download')) {
-            if (detectedOS !== 'unknown' && urls[detectedOS]) btn.href = urls[detectedOS];
-          }
-          for (const link of document.querySelectorAll('.js-alt-download')) {
-            const url = urls[link.dataset.os];
-            if (url) link.href = url;
+          for (const os of Object.keys(ASSET_PATTERNS)) {
+            const hit = ASSET_PATTERNS[os].reduce(
+              (found, pat) => found || assets.find((a) => pat.test(a.name || '') && a.browser_download_url),
+              null
+            );
+            if (!hit) continue;
+            if (os === detectedOS) {
+              for (const btn of document.querySelectorAll('.js-primary-download')) btn.href = hit.browser_download_url;
+            }
+            for (const link of document.querySelectorAll(`.js-alt-download[data-os="${os}"]`)) {
+              link.href = hit.browser_download_url;
+            }
           }
         })
-        .catch(() => {
-          // Offline, rate-limited, or no matching asset: keep the
-          // Releases-page fallback hrefs already in the markup.
-        });
+        .catch(() => {});
     </script>
   </body>
 </html>

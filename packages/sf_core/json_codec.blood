@@ -1,0 +1,1115 @@
+namespace sf_core
+
+// -- Writer helpers ---------------------------------------------------------------------------
+
+priv fn write_extra(mut w: std.json.Writer, extra: Map<str, std.json.Value>) {
+    let keys = extra.keys_view()
+    for k in keys {
+        if extra.get_view(k) is .Some(val) {
+            w.key(k)
+            let encoded = val.encode()
+            try {
+                w.raw(encoded)?
+            } catch {
+                std.json.Bad { .. } => w.null()
+            }
+        }
+    }
+}
+
+priv fn write_opt_f64(mut w: std.json.Writer, key: str, v: Option<f64>) {
+    if v is .Some(n) { w.field_f64(key, n) }
+}
+
+priv fn write_opt_u32(mut w: std.json.Writer, key: str, v: Option<u32>) {
+    if v is .Some(n) { w.field_u64(key, n.to_u64()) }
+}
+
+priv fn write_opt_bool(mut w: std.json.Writer, key: str, v: Option<bool>) {
+    if v is .Some(b) { w.field_bool(key, b) }
+}
+
+priv fn write_opt_str(mut w: std.json.Writer, key: str, v: Option<str>) {
+    if v is .Some(s) { w.field_str(key, s) }
+}
+
+priv fn write_keyframe(mut w: std.json.Writer, kf: Keyframe) {
+    w.begin_object()
+    w.field_f64("time", kf.time)
+    w.field_f64("value", kf.value)
+    if kf.easing is .Some(e) {
+        w.field_str("easing", e.as_str())
+    }
+    w.end_object()
+}
+
+priv fn write_keyframe_list(mut w: std.json.Writer, key: str, list: Vec<Keyframe>) {
+    w.key(key)
+    w.begin_array()
+    for kf in list {
+        write_keyframe(mut w, kf)
+    }
+    w.end_array()
+}
+
+priv fn write_transform(mut w: std.json.Writer, t: Transform) {
+    w.begin_object()
+    w.field_f64("x", t.x)
+    w.field_f64("y", t.y)
+    w.field_f64("width", t.width)
+    w.field_f64("height", t.height)
+    w.field_f64("scale", t.scale)
+    w.field_f64("rotation", t.rotation)
+    w.field_f64("opacity", t.opacity)
+    w.field_f64("radius", t.radius)
+    w.end_object()
+}
+
+priv fn write_crop(mut w: std.json.Writer, c: CropRect) {
+    w.begin_object()
+    w.field_f64("x", c.x)
+    w.field_f64("y", c.y)
+    w.field_f64("width", c.width)
+    w.field_f64("height", c.height)
+    w.end_object()
+}
+
+priv fn write_shadow(mut w: std.json.Writer, s: Shadow) {
+    w.begin_object()
+    write_opt_f64(mut w, "opacity", s.opacity)
+    write_opt_f64(mut w, "blur", s.blur)
+    write_opt_f64(mut w, "offsetY", s.offset_y)
+    w.end_object()
+}
+
+priv fn write_clip_effects(mut w: std.json.Writer, e: ClipEffects) {
+    w.begin_object()
+    w.field_bool("cursor", e.cursor)
+    if e.cursor_style is .Some(cs) { w.field_str("cursorStyle", cs.as_str()) }
+    write_opt_f64(mut w, "cursorSize", e.cursor_size)
+    write_opt_f64(mut w, "cursorIdleHide", e.cursor_idle_hide)
+    w.field_f64("motionBlur", e.motion_blur)
+    write_opt_bool(mut w, "matte", e.matte)
+    write_opt_f64(mut w, "matteSoftness", e.matte_softness)
+    write_opt_bool(mut w, "backgroundBlur", e.background_blur)
+    write_opt_f64(mut w, "backgroundBlurStrength", e.background_blur_strength)
+    w.end_object()
+}
+
+priv fn write_mask(mut w: std.json.Writer, m: MaskStyle) {
+    w.begin_object()
+    w.field_str("shape", m.shape.as_str())
+    write_opt_f64(mut w, "radius", m.radius)
+    write_opt_f64(mut w, "feather", m.feather)
+    write_opt_f64(mut w, "borderWidth", m.border_width)
+    write_opt_str(mut w, "borderColor", m.border_color)
+    if m.keyframes is .Some(kfs) {
+        w.key("keyframes")
+        w.begin_array()
+        for kf in kfs {
+            w.begin_object()
+            w.field_f64("time", kf.time)
+            w.field_str("shape", kf.shape.as_str())
+            write_opt_f64(mut w, "duration", kf.duration)
+            if kf.easing is .Some(e) { w.field_str("easing", e.as_str()) }
+            w.end_object()
+        }
+        w.end_array()
+    }
+    w.end_object()
+}
+
+priv fn write_device_frame(mut w: std.json.Writer, f: DeviceFrame) {
+    w.begin_object()
+    w.field_str("type", f.kind.as_str())
+    write_opt_str(mut w, "color", f.color)
+    w.end_object()
+}
+
+priv fn write_clip_keyframes(mut w: std.json.Writer, k: ClipKeyframes) {
+    w.begin_object()
+    if k.scale is .Some(s) { write_keyframe_list(mut w, "scale", s) }
+    if k.x is .Some(x) { write_keyframe_list(mut w, "x", x) }
+    if k.y is .Some(y) { write_keyframe_list(mut w, "y", y) }
+    w.end_object()
+}
+
+priv fn write_clip(mut w: std.json.Writer, c: Clip) {
+    w.begin_object()
+    w.field_str("id", c.id)
+    w.field_str("name", c.name)
+    w.field_str("kind", c.kind.as_str())
+    w.field_f64("start", c.start)
+    w.field_f64("duration", c.duration)
+    w.field_f64("sourceIn", c.source_in)
+    write_opt_str(mut w, "mediaId", c.media_id)
+    w.key("transform")
+    write_transform(mut w, c.transform)
+    w.key("keyframes")
+    write_clip_keyframes(mut w, c.keyframes)
+    w.field_f64("volume", c.volume)
+    w.field_f64("fadeIn", c.fade_in)
+    w.field_f64("fadeOut", c.fade_out)
+    w.field_f64("videoFadeIn", c.video_fade_in)
+    w.field_f64("videoFadeOut", c.video_fade_out)
+    write_opt_f64(mut w, "crossfade", c.crossfade)
+    w.field_bool("muted", c.muted)
+    w.key("effects")
+    write_clip_effects(mut w, c.effects)
+    if c.shadow is .Some(s) {
+        w.key("shadow")
+        write_shadow(mut w, s)
+    }
+    if c.crop is .Some(cr) {
+        w.key("crop")
+        write_crop(mut w, cr)
+    }
+    if c.mask is .Some(m) {
+        w.key("mask")
+        write_mask(mut w, m)
+    }
+    if c.frame is .Some(fr) {
+        w.key("frame")
+        write_device_frame(mut w, fr)
+    }
+    write_extra(mut w, c.extra)
+    w.end_object()
+}
+
+priv fn write_track(mut w: std.json.Writer, t: Track) {
+    w.begin_object()
+    w.field_str("id", t.id)
+    w.field_str("kind", t.kind.as_str())
+    w.field_str("name", t.name)
+    w.field_bool("muted", t.muted)
+    w.field_bool("locked", t.locked)
+    w.key("clips")
+    w.begin_array()
+    for c in t.clips {
+        write_clip(mut w, c)
+    }
+    w.end_array()
+    write_extra(mut w, t.extra)
+    w.end_object()
+}
+
+priv fn write_background(mut w: std.json.Writer, b: Background) {
+    w.begin_object()
+    w.field_str("type", b.kind.as_str())
+    w.field_str("from", b.from)
+    w.field_str("to", b.to)
+    w.field_f64("angle", b.angle)
+    write_opt_str(mut w, "url", b.url)
+    w.field_f64("blur", b.blur)
+    if b.gradient is .Some(g) { w.field_str("gradient", g.as_str()) }
+    if b.preset is .Some(p) { w.field_str("preset", p.as_str()) }
+    write_opt_str(mut w, "assetId", b.asset_id)
+    write_opt_f64(mut w, "duration", b.duration)
+    write_opt_f64(mut w, "padding", b.padding)
+    write_extra(mut w, b.extra)
+    w.end_object()
+}
+
+priv fn write_caption_style(mut w: std.json.Writer, s: CaptionStyle) {
+    w.begin_object()
+    w.field_str("font", s.font.as_str())
+    w.field_f64("size", s.size)
+    w.field_str("position", s.position.as_str())
+    w.field_bool("highlightWord", s.highlight_word)
+    write_opt_str(mut w, "textColor", s.text_color)
+    write_opt_str(mut w, "outlineColor", s.outline_color)
+    write_opt_f64(mut w, "outlineWidth", s.outline_width)
+    write_opt_str(mut w, "backgroundColor", s.background_color)
+    write_opt_f64(mut w, "backgroundOpacity", s.background_opacity)
+    write_opt_f64(mut w, "backgroundRadius", s.background_radius)
+    write_opt_str(mut w, "highlightColor", s.highlight_color)
+    write_opt_u32(mut w, "fontWeight", s.font_weight)
+    write_opt_f64(mut w, "margin", s.margin)
+    w.end_object()
+}
+
+priv fn write_caption(mut w: std.json.Writer, c: Caption) {
+    w.begin_object()
+    w.field_str("id", c.id)
+    w.field_f64("start", c.start)
+    w.field_f64("end", c.end)
+    w.field_str("text", c.text)
+    w.key("words")
+    w.begin_array()
+    for word in c.words {
+        w.begin_object()
+        w.field_str("text", word.text)
+        w.field_f64("start", word.start)
+        w.field_f64("end", word.end)
+        w.end_object()
+    }
+    w.end_array()
+    if c.style is .Some(st) {
+        w.key("style")
+        write_caption_style(mut w, st)
+    }
+    write_extra(mut w, c.extra)
+    w.end_object()
+}
+
+priv fn write_zoom(mut w: std.json.Writer, z: ZoomSegment) {
+    w.begin_object()
+    w.field_str("id", z.id)
+    w.field_f64("start", z.start)
+    w.field_f64("end", z.end)
+    w.field_f64("scale", z.scale)
+    w.key("focus")
+    w.begin_object()
+    w.field_str("mode", z.focus.mode.as_str())
+    w.field_f64("x", z.focus.x)
+    w.field_f64("y", z.focus.y)
+    w.end_object()
+    if z.spotlight is .Some(sp) {
+        w.key("spotlight")
+        w.begin_object()
+        w.field_bool("enabled", sp.enabled)
+        w.field_f64("dim", sp.dim)
+        w.field_f64("radius", sp.radius)
+        w.field_f64("feather", sp.feather)
+        w.end_object()
+    }
+    if z.ease is .Some(e) { w.field_str("ease", e.as_str()) }
+    if z.effect is .Some(ef) { w.field_str("effect", ef.as_str()) }
+    write_opt_f64(mut w, "rampIn", z.ramp_in)
+    write_opt_f64(mut w, "rampOut", z.ramp_out)
+    write_opt_u32(mut w, "clicks", z.clicks)
+    write_opt_f64(mut w, "focusWidth", z.focus_width)
+    write_opt_f64(mut w, "focusHeight", z.focus_height)
+    write_extra(mut w, z.extra)
+    w.end_object()
+}
+
+priv fn write_blur(mut w: std.json.Writer, b: BlurBlock) {
+    w.begin_object()
+    w.field_str("id", b.id)
+    w.field_f64("start", b.start)
+    w.field_f64("duration", b.duration)
+    w.field_f64("x", b.x)
+    w.field_f64("y", b.y)
+    w.field_f64("width", b.width)
+    w.field_f64("height", b.height)
+    w.field_f64("rotation", b.rotation)
+    w.field_f64("strength", b.strength)
+    w.field_f64("feather", b.feather)
+    write_opt_f64(mut w, "radius", b.radius)
+    w.field_str("follow", b.follow.as_str())
+    write_opt_f64(mut w, "fade", b.fade)
+    write_extra(mut w, b.extra)
+    w.end_object()
+}
+
+priv fn write_camera_focus(mut w: std.json.Writer, cf: CameraFocusSegment) {
+    w.begin_object()
+    w.field_str("id", cf.id)
+    w.field_f64("start", cf.start)
+    w.field_f64("end", cf.end)
+    w.field_f64("transitionIn", cf.transition_in)
+    w.field_f64("transitionOut", cf.transition_out)
+    write_extra(mut w, cf.extra)
+    w.end_object()
+}
+
+priv fn write_keystroke(mut w: std.json.Writer, k: KeystrokeChip) {
+    w.begin_object()
+    w.field_str("id", k.id)
+    w.field_f64("start", k.start)
+    w.field_f64("end", k.end)
+    w.field_str("text", k.text)
+    w.field_str("kind", k.kind.as_str())
+    w.key("keys")
+    w.begin_array()
+    for s in k.keys { w.str(s) }
+    w.end_array()
+    w.key("modifiers")
+    w.begin_object()
+    w.field_bool("ctrl", k.modifiers.ctrl)
+    w.field_bool("shift", k.modifiers.shift)
+    w.field_bool("alt", k.modifiers.alt)
+    w.field_bool("meta", k.modifiers.meta)
+    w.end_object()
+    w.field_u64("keyCount", k.key_count.to_u64())
+    write_extra(mut w, k.extra)
+    w.end_object()
+}
+
+priv fn write_keystroke_style(mut w: std.json.Writer, s: KeystrokeOverlayStyle) {
+    w.begin_object()
+    w.field_bool("enabled", s.enabled)
+    w.field_str("position", s.position.as_str())
+    w.field_f64("size", s.size)
+    w.field_f64("opacity", s.opacity)
+    write_opt_f64(mut w, "margin", s.margin)
+    w.end_object()
+}
+
+priv fn write_asset_metadata(mut w: std.json.Writer, m: AssetMetadata) {
+    w.begin_object()
+    w.field_str("kind", m.kind.as_str())
+    w.field_f64("duration", m.duration)
+    w.field_u64("width", m.width.to_u64())
+    w.field_u64("height", m.height.to_u64())
+    write_opt_f64(mut w, "fps", m.fps)
+    write_opt_str(mut w, "videoCodec", m.video_codec)
+    write_opt_str(mut w, "audioCodec", m.audio_codec)
+    w.field_bool("hasVideo", m.has_video)
+    w.field_bool("hasAudio", m.has_audio)
+    w.field_u64("rotation", m.rotation.to_u64())
+    write_opt_u32(mut w, "sampleRate", m.sample_rate)
+    write_opt_u32(mut w, "channels", m.channels)
+    write_opt_f64(mut w, "bitrate", m.bitrate)
+    w.field_u64("fileSize", m.file_size)
+    w.field_str("mimeType", m.mime_type)
+    w.end_object()
+}
+
+priv fn write_asset(mut w: std.json.Writer, a: ProjectAsset) {
+    w.begin_object()
+    w.field_str("id", a.id)
+    w.field_str("name", a.name)
+    write_opt_str(mut w, "relPath", a.rel_path)
+    write_opt_str(mut w, "absPath", a.abs_path)
+    w.field_str("fingerprint", a.fingerprint)
+    w.key("metadata")
+    write_asset_metadata(mut w, a.metadata)
+    write_extra(mut w, a.extra)
+    w.end_object()
+}
+
+/// Encodes a `Project` directly into compact camelCase JSON using `std.json.Writer`.
+pub fn encode_project_json(p: Project) -> str {
+    let w = std.json.Writer.with_capacity(2048)
+    w.begin_object()
+    w.field_u64("version", p.version.to_u64())
+    w.field_str("id", p.id)
+    w.field_str("name", p.name)
+    w.field_str("createdAt", p.created_at)
+    w.field_str("updatedAt", p.updated_at)
+    w.key("canvas")
+    w.begin_object()
+    w.field_u64("width", p.canvas.width.to_u64())
+    w.field_u64("height", p.canvas.height.to_u64())
+    w.field_f64("fps", p.canvas.fps)
+    w.end_object()
+    w.key("background")
+    write_background(mut w, p.background)
+    w.key("tracks")
+    w.begin_array()
+    for t in p.tracks {
+        write_track(mut w, t)
+    }
+    w.end_array()
+    w.key("captions")
+    w.begin_array()
+    for c in p.captions {
+        write_caption(mut w, c)
+    }
+    w.end_array()
+    if p.zooms is .Some(zs) {
+        w.key("zooms")
+        w.begin_array()
+        for z in zs { write_zoom(mut w, z) }
+        w.end_array()
+    }
+    if p.blurs is .Some(bs) {
+        w.key("blurs")
+        w.begin_array()
+        for b in bs { write_blur(mut w, b) }
+        w.end_array()
+    }
+    if !p.camera_focus.is_empty() {
+        w.key("cameraFocus")
+        w.begin_array()
+        for cf in p.camera_focus { write_camera_focus(mut w, cf) }
+        w.end_array()
+    }
+    if p.keystrokes is .Some(ks) {
+        w.key("keystrokes")
+        w.begin_array()
+        for k in ks { write_keystroke(mut w, k) }
+        w.end_array()
+    }
+    if p.keystroke_style is .Some(ks_st) {
+        w.key("keystrokeStyle")
+        write_keystroke_style(mut w, ks_st)
+    }
+    if p.assets is .Some(assets) {
+        w.key("assets")
+        w.begin_array()
+        for a in assets { write_asset(mut w, a) }
+        w.end_array()
+    }
+    write_extra(mut w, p.extra)
+    w.end_object()
+    w.finish()
+}
+
+/// Encodes a `Project` as a `std.json.Value`.
+pub fn encode_project_value(p: Project) -> std.json.Value {
+    std.json.Value.parse(encode_project_json(p)) ?? std.json.Value.Null
+}
+
+// -- Value decode helpers ---------------------------------------------------------------------
+
+priv fn jbad(field: str, expected: str) -> std.json.Bad {
+    std.json.Bad { at: 0, field: .Some(field.clone()), expected: expected.clone(), found: std.json.Token.End }
+}
+
+priv fn val_str_or(v: std.json.Value, key: str, fb: str) -> str {
+    match v.get_view(key) {
+        .Some(f) => f.as_str() ?? fb,
+        .None => fb,
+    }
+}
+
+priv fn val_opt_str(v: std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) {
+        .Some(f) => if f.is_null() { .None } else { f.as_str() },
+        .None => .None,
+    }
+}
+
+priv fn val_f64_or(v: std.json.Value, key: str, fb: f64) -> f64 {
+    match v.get_view(key) {
+        .Some(f) => f.as_f64() ?? fb,
+        .None => fb,
+    }
+}
+
+priv fn val_opt_f64(v: std.json.Value, key: str) -> Option<f64> {
+    match v.get_view(key) {
+        .Some(f) => if f.is_null() { .None } else { f.as_f64() },
+        .None => .None,
+    }
+}
+
+priv fn val_u32_or(v: std.json.Value, key: str, fb: u32) -> u32 {
+    match v.get_view(key) {
+        .Some(f) => match f.as_u64() { .Some(n) => n.to_u32(), .None => fb },
+        .None => fb,
+    }
+}
+
+priv fn val_opt_u32(v: std.json.Value, key: str) -> Option<u32> {
+    match v.get_view(key) {
+        .Some(f) => if f.is_null() { .None } else { match f.as_u64() { .Some(n) => .Some(n.to_u32()), .None => .None } },
+        .None => .None,
+    }
+}
+
+priv fn val_u64_or(v: std.json.Value, key: str, fb: u64) -> u64 {
+    match v.get_view(key) {
+        .Some(f) => f.as_u64() ?? fb,
+        .None => fb,
+    }
+}
+
+priv fn val_bool_or(v: std.json.Value, key: str, fb: bool) -> bool {
+    match v.get_view(key) {
+        .Some(f) => f.as_bool() ?? fb,
+        .None => fb,
+    }
+}
+
+priv fn val_opt_bool(v: std.json.Value, key: str) -> Option<bool> {
+    match v.get_view(key) {
+        .Some(f) => if f.is_null() { .None } else { f.as_bool() },
+        .None => .None,
+    }
+}
+
+priv fn collect_extra(v: std.json.Value, known: [str]) -> Map<str, std.json.Value> {
+    let extra: Map<str, std.json.Value> = Map.new()
+    if v is .Object { keys, values } {
+        let ks = std.buf.view_of(keys)
+        let vs = std.buf.view_of(values)
+        for i in 0..ks.len() {
+            let k = ks[i]
+            let is_known = false
+            for kn in known {
+                if k == kn {
+                    is_known = true
+                }
+            }
+            if !is_known {
+                extra.insert(k.clone(), vs[i].clone())
+            }
+        }
+    }
+    extra
+}
+
+priv fn decode_keyframe_list(v: std.json.Value) -> Vec<Keyframe> {
+    let out: Vec<Keyframe> = []
+    for i in 0..v.len() {
+        if v.at_view(i) is .Some(item) {
+            let iv = item.clone()
+            let easing: Option<Easing> = match val_opt_str(iv, "easing") {
+                .Some(s) => Easing.from_str(s),
+                .None => .None,
+            }
+            out.push(Keyframe {
+                time: val_f64_or(iv, "time", 0.0),
+                value: val_f64_or(iv, "value", 0.0),
+                easing,
+            })
+        }
+    }
+    out
+}
+
+priv fn decode_transform(v: std.json.Value) -> Transform {
+    Transform {
+        x: val_f64_or(v, "x", 0.0),
+        y: val_f64_or(v, "y", 0.0),
+        width: val_f64_or(v, "width", 0.0),
+        height: val_f64_or(v, "height", 0.0),
+        scale: val_f64_or(v, "scale", 1.0),
+        rotation: val_f64_or(v, "rotation", 0.0),
+        opacity: val_f64_or(v, "opacity", 1.0),
+        radius: val_f64_or(v, "radius", 0.0),
+    }
+}
+
+priv fn decode_clip_effects(v: std.json.Value) -> ClipEffects {
+    let cursor_style: Option<CursorStyle> = match val_opt_str(v, "cursorStyle") {
+        .Some(s) => CursorStyle.from_str(s),
+        .None => .None,
+    }
+    ClipEffects {
+        cursor: val_bool_or(v, "cursor", false),
+        cursor_style,
+        cursor_size: val_opt_f64(v, "cursorSize"),
+        cursor_idle_hide: val_opt_f64(v, "cursorIdleHide"),
+        motion_blur: val_f64_or(v, "motionBlur", 0.0),
+        matte: val_opt_bool(v, "matte"),
+        matte_softness: val_opt_f64(v, "matteSoftness"),
+        background_blur: val_opt_bool(v, "backgroundBlur"),
+        background_blur_strength: val_opt_f64(v, "backgroundBlurStrength"),
+    }
+}
+
+priv fn decode_mask(v: std.json.Value) -> MaskStyle {
+    let shape = match val_opt_str(v, "shape") {
+        .Some(s) => MaskShape.from_str(s) ?? MaskShape.Rounded,
+        .None => MaskShape.Rounded,
+    }
+    let keyframes: Option<Vec<MaskKeyframe>> = match v.get_view("keyframes") {
+        .Some(arr) if !arr.is_null() => {
+            let list: Vec<MaskKeyframe> = []
+            for i in 0..arr.len() {
+                if arr.at_view(i) is .Some(item) {
+                    let iv = item.clone()
+                    let sh = match val_opt_str(iv, "shape") {
+                        .Some(s) => MaskShape.from_str(s) ?? MaskShape.Rounded,
+                        .None => MaskShape.Rounded,
+                    }
+                    let ea: Option<Easing> = match val_opt_str(iv, "easing") {
+                        .Some(s) => Easing.from_str(s),
+                        .None => .None,
+                    }
+                    list.push(MaskKeyframe {
+                        time: val_f64_or(iv, "time", 0.0),
+                        shape: sh,
+                        duration: val_opt_f64(iv, "duration"),
+                        easing: ea,
+                    })
+                }
+            }
+            .Some(list)
+        }
+        _ => .None,
+    }
+    MaskStyle {
+        shape,
+        radius: val_opt_f64(v, "radius"),
+        feather: val_opt_f64(v, "feather"),
+        border_width: val_opt_f64(v, "borderWidth"),
+        border_color: val_opt_str(v, "borderColor"),
+        keyframes,
+    }
+}
+
+priv fn decode_clip_keyframes(v: std.json.Value) -> ClipKeyframes {
+    let scale: Option<Vec<Keyframe>> = match v.get_view("scale") {
+        .Some(a) if a.is_array() => .Some(decode_keyframe_list(a.clone())),
+        _ => .None,
+    }
+    let x: Option<Vec<Keyframe>> = match v.get_view("x") {
+        .Some(a) if a.is_array() => .Some(decode_keyframe_list(a.clone())),
+        _ => .None,
+    }
+    let y: Option<Vec<Keyframe>> = match v.get_view("y") {
+        .Some(a) if a.is_array() => .Some(decode_keyframe_list(a.clone())),
+        _ => .None,
+    }
+    ClipKeyframes { scale, x, y }
+}
+
+priv fn decode_clip(v: std.json.Value) -> Clip fails { std.json.Bad } {
+    if !v.is_object() { fail jbad("clip", "object") }
+    let kind_s = val_str_or(v, "kind", "screen")
+    let kind = ClipKind.from_str(kind_s) ?? fail jbad("clip.kind", "ClipKind")
+    let transform = match v.get_view("transform") {
+        .Some(t) if t.is_object() => decode_transform(t.clone()),
+        _ => Transform.default(),
+    }
+    let keyframes = match v.get_view("keyframes") {
+        .Some(k) if k.is_object() => decode_clip_keyframes(k.clone()),
+        _ => ClipKeyframes.default(),
+    }
+    let effects = match v.get_view("effects") {
+        .Some(e) if e.is_object() => decode_clip_effects(e.clone()),
+        _ => ClipEffects.default(),
+    }
+    let shadow: Option<Shadow> = match v.get_view("shadow") {
+        .Some(s) if s.is_object() => {
+            let sv = s.clone()
+            .Some(Shadow {
+                opacity: val_opt_f64(sv, "opacity"),
+                blur: val_opt_f64(sv, "blur"),
+                offset_y: val_opt_f64(sv, "offsetY"),
+            })
+        }
+        _ => .None,
+    }
+    let crop: Option<CropRect> = match v.get_view("crop") {
+        .Some(c) if c.is_object() => {
+            let cv = c.clone()
+            .Some(CropRect {
+                x: val_f64_or(cv, "x", 0.0),
+                y: val_f64_or(cv, "y", 0.0),
+                width: val_f64_or(cv, "width", 0.0),
+                height: val_f64_or(cv, "height", 0.0),
+            })
+        }
+        _ => .None,
+    }
+    let mask: Option<MaskStyle> = match v.get_view("mask") {
+        .Some(m) if m.is_object() => .Some(decode_mask(m.clone())),
+        _ => .None,
+    }
+    let frame: Option<DeviceFrame> = match v.get_view("frame") {
+        .Some(f) if f.is_object() => {
+            let fv = f.clone()
+            let fk = DeviceFrameKind.from_str(val_str_or(fv, "type", "")) ?? fail jbad("clip.frame.type", "DeviceFrameKind")
+            .Some(DeviceFrame { kind: fk, color: val_opt_str(fv, "color") })
+        }
+        _ => .None,
+    }
+    let known = [
+        "id", "name", "kind", "start", "duration", "sourceIn", "mediaId",
+        "transform", "keyframes", "volume", "fadeIn", "fadeOut",
+        "videoFadeIn", "videoFadeOut", "crossfade", "muted", "effects",
+        "shadow", "crop", "mask", "frame",
+    ]
+    Clip {
+        id: val_str_or(v, "id", ""),
+        name: val_str_or(v, "name", ""),
+        kind,
+        start: val_f64_or(v, "start", 0.0),
+        duration: val_f64_or(v, "duration", 0.0),
+        source_in: val_f64_or(v, "sourceIn", 0.0),
+        media_id: val_opt_str(v, "mediaId"),
+        transform,
+        keyframes,
+        volume: val_f64_or(v, "volume", 1.0),
+        fade_in: val_f64_or(v, "fadeIn", 0.0),
+        fade_out: val_f64_or(v, "fadeOut", 0.0),
+        video_fade_in: val_f64_or(v, "videoFadeIn", 0.0),
+        video_fade_out: val_f64_or(v, "videoFadeOut", 0.0),
+        crossfade: val_opt_f64(v, "crossfade"),
+        muted: val_bool_or(v, "muted", false),
+        effects,
+        shadow,
+        crop,
+        mask,
+        frame,
+        extra: collect_extra(v, known),
+    }
+}
+
+priv fn decode_track(v: std.json.Value) -> Track fails { std.json.Bad } {
+    if !v.is_object() { fail jbad("track", "object") }
+    let kind = TrackKind.from_str(val_str_or(v, "kind", "video")) ?? fail jbad("track.kind", "TrackKind")
+    let clips: Vec<Clip> = []
+    if v.get_view("clips") is .Some(arr) {
+        for i in 0..arr.len() {
+            if arr.at_view(i) is .Some(item) {
+                clips.push(decode_clip(item.clone())?)
+            }
+        }
+    }
+    let known = ["id", "kind", "name", "muted", "locked", "clips"]
+    Track {
+        id: val_str_or(v, "id", ""),
+        kind,
+        name: val_str_or(v, "name", ""),
+        muted: val_bool_or(v, "muted", false),
+        locked: val_bool_or(v, "locked", false),
+        clips,
+        extra: collect_extra(v, known),
+    }
+}
+
+priv fn decode_background(v: std.json.Value) -> Background {
+    let kind = BackgroundType.from_str(val_str_or(v, "type", "gradient")) ?? BackgroundType.Gradient
+    let gradient: Option<GradientMode> = match val_opt_str(v, "gradient") {
+        .Some(s) => GradientMode.from_str(s),
+        .None => .None,
+    }
+    let preset: Option<GradientPreset> = match val_opt_str(v, "preset") {
+        .Some(s) => GradientPreset.from_str(s),
+        .None => .None,
+    }
+    let known = ["type", "from", "to", "angle", "url", "blur", "gradient", "preset", "assetId", "duration", "padding"]
+    Background {
+        kind,
+        from: val_str_or(v, "from", "#151513"),
+        to: val_str_or(v, "to", "#10100f"),
+        angle: val_f64_or(v, "angle", 135.0),
+        url: val_opt_str(v, "url"),
+        blur: val_f64_or(v, "blur", 0.0),
+        gradient,
+        preset,
+        asset_id: val_opt_str(v, "assetId"),
+        duration: val_opt_f64(v, "duration"),
+        padding: val_opt_f64(v, "padding"),
+        extra: collect_extra(v, known),
+    }
+}
+
+priv fn decode_caption_style(v: std.json.Value) -> CaptionStyle {
+    let font = match val_opt_str(v, "font") { .Some(s) => CaptionFont.from_str(s) ?? CaptionFont.Sans, .None => CaptionFont.Sans }
+    let pos = match val_opt_str(v, "position") { .Some(s) => CaptionPosition.from_str(s) ?? CaptionPosition.Bottom, .None => CaptionPosition.Bottom }
+    CaptionStyle {
+        font,
+        size: val_f64_or(v, "size", 48.0),
+        position: pos,
+        highlight_word: val_bool_or(v, "highlightWord", true),
+        text_color: val_opt_str(v, "textColor"),
+        outline_color: val_opt_str(v, "outlineColor"),
+        outline_width: val_opt_f64(v, "outlineWidth"),
+        background_color: val_opt_str(v, "backgroundColor"),
+        background_opacity: val_opt_f64(v, "backgroundOpacity"),
+        background_radius: val_opt_f64(v, "backgroundRadius"),
+        highlight_color: val_opt_str(v, "highlightColor"),
+        font_weight: val_opt_u32(v, "fontWeight"),
+        margin: val_opt_f64(v, "margin"),
+    }
+}
+
+priv fn decode_caption(v: std.json.Value) -> Caption {
+    let words: Vec<CaptionWord> = []
+    if v.get_view("words") is .Some(arr) {
+        for i in 0..arr.len() {
+            if arr.at_view(i) is .Some(w) {
+                let wv = w.clone()
+                words.push(CaptionWord {
+                    text: val_str_or(wv, "text", ""),
+                    start: val_f64_or(wv, "start", 0.0),
+                    end: val_f64_or(wv, "end", 0.0),
+                })
+            }
+        }
+    }
+    let style: Option<CaptionStyle> = match v.get_view("style") {
+        .Some(s) if s.is_object() => .Some(decode_caption_style(s.clone())),
+        _ => .None,
+    }
+    let known = ["id", "start", "end", "text", "words", "style"]
+    Caption {
+        id: val_str_or(v, "id", ""),
+        start: val_f64_or(v, "start", 0.0),
+        end: val_f64_or(v, "end", 0.0),
+        text: val_str_or(v, "text", ""),
+        words,
+        style,
+        extra: collect_extra(v, known),
+    }
+}
+
+priv fn decode_zoom(v: std.json.Value) -> ZoomSegment {
+    let focus = match v.get_view("focus") {
+        .Some(f) if f.is_object() => {
+            let fv = f.clone()
+            let mode = match val_opt_str(fv, "mode") {
+                .Some(s) => ZoomFocusMode.from_str(s) ?? ZoomFocusMode.Auto,
+                .None => ZoomFocusMode.Auto,
+            }
+            ZoomFocus { mode, x: val_f64_or(fv, "x", 0.5), y: val_f64_or(fv, "y", 0.5) }
+        }
+        _ => ZoomFocus.default(),
+    }
+    let spotlight: Option<ZoomSpotlight> = match v.get_view("spotlight") {
+        .Some(s) if s.is_object() => {
+            let sv = s.clone()
+            .Some(ZoomSpotlight {
+                enabled: val_bool_or(sv, "enabled", false),
+                dim: val_f64_or(sv, "dim", 0.5),
+                radius: val_f64_or(sv, "radius", 0.0),
+                feather: val_f64_or(sv, "feather", 0.3),
+            })
+        }
+        _ => .None,
+    }
+    let ease: Option<ZoomEase> = match val_opt_str(v, "ease") { .Some(s) => ZoomEase.from_str(s), .None => .None }
+    let effect: Option<ZoomEffect> = match val_opt_str(v, "effect") { .Some(s) => ZoomEffect.from_str(s), .None => .None }
+    let known = ["id", "start", "end", "scale", "focus", "spotlight", "ease", "effect", "rampIn", "rampOut", "clicks", "focusWidth", "focusHeight"]
+    ZoomSegment {
+        id: val_str_or(v, "id", ""),
+        start: val_f64_or(v, "start", 0.0),
+        end: val_f64_or(v, "end", 0.0),
+        scale: val_f64_or(v, "scale", 1.0),
+        focus,
+        spotlight,
+        ease,
+        effect,
+        ramp_in: val_opt_f64(v, "rampIn"),
+        ramp_out: val_opt_f64(v, "rampOut"),
+        clicks: val_opt_u32(v, "clicks"),
+        focus_width: val_opt_f64(v, "focusWidth"),
+        focus_height: val_opt_f64(v, "focusHeight"),
+        extra: collect_extra(v, known),
+    }
+}
+
+priv fn decode_blur(v: std.json.Value) -> BlurBlock {
+    let follow = match val_opt_str(v, "follow") {
+        .Some(s) => BlurFollowMode.from_str(s) ?? BlurFollowMode.Fixed,
+        .None => BlurFollowMode.Fixed,
+    }
+    let known = ["id", "start", "duration", "x", "y", "width", "height", "rotation", "strength", "feather", "radius", "follow", "fade"]
+    BlurBlock {
+        id: val_str_or(v, "id", ""),
+        start: val_f64_or(v, "start", 0.0),
+        duration: val_f64_or(v, "duration", 0.0),
+        x: val_f64_or(v, "x", 0.0),
+        y: val_f64_or(v, "y", 0.0),
+        width: val_f64_or(v, "width", 0.0),
+        height: val_f64_or(v, "height", 0.0),
+        rotation: val_f64_or(v, "rotation", 0.0),
+        strength: val_f64_or(v, "strength", 0.0),
+        feather: val_f64_or(v, "feather", 0.0),
+        radius: val_opt_f64(v, "radius"),
+        follow,
+        fade: val_opt_f64(v, "fade"),
+        extra: collect_extra(v, known),
+    }
+}
+
+priv fn decode_camera_focus(v: std.json.Value) -> CameraFocusSegment {
+    let known = ["id", "start", "end", "transitionIn", "transitionOut"]
+    CameraFocusSegment {
+        id: val_str_or(v, "id", ""),
+        start: val_f64_or(v, "start", 0.0),
+        end: val_f64_or(v, "end", 0.0),
+        transition_in: val_f64_or(v, "transitionIn", DEFAULT_CAMERA_FOCUS_TRANSITION),
+        transition_out: val_f64_or(v, "transitionOut", DEFAULT_CAMERA_FOCUS_TRANSITION),
+        extra: collect_extra(v, known),
+    }
+}
+
+priv fn decode_keystroke(v: std.json.Value) -> KeystrokeChip {
+    let kind = match val_opt_str(v, "kind") {
+        .Some(s) => KeystrokeKind.from_str(s) ?? KeystrokeKind.Key,
+        .None => KeystrokeKind.Key,
+    }
+    let keys: Vec<str> = []
+    if v.get_view("keys") is .Some(arr) {
+        for i in 0..arr.len() {
+            if arr.at_view(i) is .Some(item) {
+                if item.as_str() is .Some(s) { keys.push(s) }
+            }
+        }
+    }
+    let modifiers = match v.get_view("modifiers") {
+        .Some(m) if m.is_object() => decode_key_modifiers_value(m.clone()),
+        _ => KeyModifiers.default(),
+    }
+    let known = ["id", "start", "end", "text", "kind", "keys", "modifiers", "keyCount"]
+    KeystrokeChip {
+        id: val_str_or(v, "id", ""),
+        start: val_f64_or(v, "start", 0.0),
+        end: val_f64_or(v, "end", 0.0),
+        text: val_str_or(v, "text", ""),
+        kind,
+        keys,
+        modifiers,
+        key_count: val_u32_or(v, "keyCount", 0),
+        extra: collect_extra(v, known),
+    }
+}
+
+priv fn decode_keystroke_style(v: std.json.Value) -> KeystrokeOverlayStyle {
+    let pos = match val_opt_str(v, "position") {
+        .Some(s) => KeystrokePosition.from_str(s) ?? KeystrokePosition.BottomLeft,
+        .None => KeystrokePosition.BottomLeft,
+    }
+    KeystrokeOverlayStyle {
+        enabled: val_bool_or(v, "enabled", false),
+        position: pos,
+        size: val_f64_or(v, "size", 30.0),
+        opacity: val_f64_or(v, "opacity", 0.92),
+        margin: val_opt_f64(v, "margin"),
+    }
+}
+
+priv fn decode_asset(v: std.json.Value) -> ProjectAsset {
+    let metadata = match v.get_view("metadata") {
+        .Some(m) if m.is_object() => {
+            let mv = m.clone()
+            let kind = match val_opt_str(mv, "kind") {
+                .Some(s) => MediaKind.from_str(s) ?? MediaKind.Video,
+                .None => MediaKind.Video,
+            }
+            AssetMetadata {
+                kind,
+                duration: val_f64_or(mv, "duration", 0.0),
+                width: val_u32_or(mv, "width", 0),
+                height: val_u32_or(mv, "height", 0),
+                fps: val_opt_f64(mv, "fps"),
+                video_codec: val_opt_str(mv, "videoCodec"),
+                audio_codec: val_opt_str(mv, "audioCodec"),
+                has_video: val_bool_or(mv, "hasVideo", false),
+                has_audio: val_bool_or(mv, "hasAudio", false),
+                rotation: val_u32_or(mv, "rotation", 0),
+                sample_rate: val_opt_u32(mv, "sampleRate"),
+                channels: val_opt_u32(mv, "channels"),
+                bitrate: val_opt_f64(mv, "bitrate"),
+                file_size: val_u64_or(mv, "fileSize", 0),
+                mime_type: val_str_or(mv, "mimeType", ""),
+            }
+        }
+        _ => AssetMetadata.default(),
+    }
+    let known = ["id", "name", "relPath", "absPath", "fingerprint", "metadata"]
+    ProjectAsset {
+        id: val_str_or(v, "id", ""),
+        name: val_str_or(v, "name", ""),
+        rel_path: val_opt_str(v, "relPath"),
+        abs_path: val_opt_str(v, "absPath"),
+        fingerprint: val_str_or(v, "fingerprint", ""),
+        metadata,
+        extra: collect_extra(v, known),
+    }
+}
+
+/// Decodes a `std.json.Value` into a `Project`, applying camelCase defaults and preserving `extra`.
+pub fn decode_project_value(v: std.json.Value) -> Project fails { std.json.Bad } {
+    if !v.is_object() { fail jbad("project", "object") }
+    let canvas = match v.get_view("canvas") {
+        .Some(c) if c.is_object() => {
+            let cv = c.clone()
+            Canvas {
+                width: val_u32_or(cv, "width", 1920),
+                height: val_u32_or(cv, "height", 1080),
+                fps: val_f64_or(cv, "fps", 60.0),
+            }
+        }
+        _ => Canvas.default(),
+    }
+    let background = match v.get_view("background") {
+        .Some(b) if b.is_object() => decode_background(b.clone()),
+        _ => Background.default(),
+    }
+    let tracks: Vec<Track> = []
+    if v.get_view("tracks") is .Some(arr) {
+        for i in 0..arr.len() {
+            if arr.at_view(i) is .Some(item) {
+                tracks.push(decode_track(item.clone())?)
+            }
+        }
+    }
+    let captions: Vec<Caption> = []
+    if v.get_view("captions") is .Some(arr) {
+        for i in 0..arr.len() {
+            if arr.at_view(i) is .Some(item) {
+                captions.push(decode_caption(item.clone()))
+            }
+        }
+    }
+    let zooms: Option<Vec<ZoomSegment>> = match v.get_view("zooms") {
+        .Some(arr) if arr.is_array() => {
+            let list: Vec<ZoomSegment> = []
+            for i in 0..arr.len() {
+                if arr.at_view(i) is .Some(item) { list.push(decode_zoom(item.clone())) }
+            }
+            .Some(list)
+        }
+        _ => .None,
+    }
+    let blurs: Option<Vec<BlurBlock>> = match v.get_view("blurs") {
+        .Some(arr) if arr.is_array() => {
+            let list: Vec<BlurBlock> = []
+            for i in 0..arr.len() {
+                if arr.at_view(i) is .Some(item) { list.push(decode_blur(item.clone())) }
+            }
+            .Some(list)
+        }
+        _ => .None,
+    }
+    let camera_focus: Vec<CameraFocusSegment> = []
+    if v.get_view("cameraFocus") is .Some(arr) {
+        for i in 0..arr.len() {
+            if arr.at_view(i) is .Some(item) { camera_focus.push(decode_camera_focus(item.clone())) }
+        }
+    }
+    let keystrokes: Option<Vec<KeystrokeChip>> = match v.get_view("keystrokes") {
+        .Some(arr) if arr.is_array() => {
+            let list: Vec<KeystrokeChip> = []
+            for i in 0..arr.len() {
+                if arr.at_view(i) is .Some(item) { list.push(decode_keystroke(item.clone())) }
+            }
+            .Some(list)
+        }
+        _ => .None,
+    }
+    let keystroke_style: Option<KeystrokeOverlayStyle> = match v.get_view("keystrokeStyle") {
+        .Some(ks) if ks.is_object() => .Some(decode_keystroke_style(ks.clone())),
+        _ => .None,
+    }
+    let assets: Option<Vec<ProjectAsset>> = match v.get_view("assets") {
+        .Some(arr) if arr.is_array() => {
+            let list: Vec<ProjectAsset> = []
+            for i in 0..arr.len() {
+                if arr.at_view(i) is .Some(item) { list.push(decode_asset(item.clone())) }
+            }
+            .Some(list)
+        }
+        _ => .None,
+    }
+    let known = [
+        "version", "id", "name", "createdAt", "updatedAt", "canvas", "background",
+        "tracks", "captions", "zooms", "blurs", "cameraFocus", "keystrokes",
+        "keystrokeStyle", "assets",
+    ]
+    Project {
+        version: val_u32_or(v, "version", 1),
+        id: val_str_or(v, "id", ""),
+        name: val_str_or(v, "name", ""),
+        created_at: val_str_or(v, "createdAt", ""),
+        updated_at: val_str_or(v, "updatedAt", ""),
+        canvas,
+        background,
+        tracks,
+        captions,
+        zooms,
+        blurs,
+        camera_focus,
+        keystrokes,
+        keystroke_style,
+        assets,
+        extra: collect_extra(v, known),
+    }
+}
+
+/// Decodes a JSON string into a `Project`.
+pub fn decode_project_json(text: str) -> Project fails { std.json.Bad } {
+    let v = std.json.Value.parse(text)?
+    decode_project_value(v)?
+}

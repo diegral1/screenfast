@@ -1,0 +1,301 @@
+namespace sf_storage
+
+/// Maximum number of recent projects retained in the library index.
+pub const MAX_ENTRIES: u64 = 100
+
+priv fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if r != 0 && ((r < 0) != (b < 0)) {
+        q - 1
+    } else {
+        q
+    }
+}
+
+priv fn rem_euclid_i64(a: i64, b: i64) -> i64 {
+    let r = a % b
+    if r < 0 { r + b } else { r }
+}
+
+priv fn push_padded(mut out: std.bytes.Bytes, value: u64, width: u64) {
+    let zero: u8 = '0'
+    let digits = std.text.show(value)
+    if digits.len() < width {
+        for _ in 0..(width - digits.len()) {
+            out.push_byte(zero)
+        }
+    }
+    out.push_str(digits)
+}
+
+/// Formats Unix epoch seconds as UTC ISO-8601 (`YYYY-MM-DDTHH:MM:SSZ`).
+pub fn format_epoch_seconds(seconds: i64) -> str {
+    let days = floor_div(seconds, 86400)
+    let rem = rem_euclid_i64(seconds, 86400).to_u64()
+    let hour = rem / 3600
+    let minute = (rem % 3600) / 60
+    let second = rem % 60
+    // Civil-from-days, after Howard Hinnant's public-domain algorithm.
+    let z = days + 719468
+    let era = floor_div(z, 146097)
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = if month <= 2 { yoe + era * 400 + 1 } else { yoe + era * 400 }
+
+    let out = std.bytes.Bytes.with_capacity(20)
+    if year < 0 {
+        out.push_byte('-')
+        push_padded(mut out, (-year).to_u64(), 4)
+    } else {
+        push_padded(mut out, year.to_u64(), 4)
+    }
+    out.push_byte('-')
+    push_padded(mut out, month.to_u64(), 2)
+    out.push_byte('-')
+    push_padded(mut out, day.to_u64(), 2)
+    out.push_byte('T')
+    push_padded(mut out, hour, 2)
+    out.push_byte(':')
+    push_padded(mut out, minute, 2)
+    out.push_byte(':')
+    push_padded(mut out, second, 2)
+    out.push_byte('Z')
+    out.to_str() ?? "1970-01-01T00:00:00Z"
+}
+
+/// Current UTC time as an ISO-8601 timestamp (`YYYY-MM-DDTHH:MM:SSZ`).
+pub fn now_iso8601() -> str needs { std.sys.Clock } {
+    let wall = std.sys.Clock.wall()
+    let seconds = floor_div(wall.ns, 1000000000)
+    format_epoch_seconds(seconds)
+}
+
+priv fn invalid_library(message: str) -> StorageError {
+    StorageError.InvalidLibrary { message: message.clone() }
+}
+
+priv fn encode_library_index(index: LibraryIndex) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.key("entries")
+    w.begin_array()
+    for e in index.entries {
+        w.begin_object()
+        w.field_str("id", e.id)
+        w.field_str("name", e.name)
+        w.field_str("path", e.path)
+        w.field_str("updatedAt", e.updated_at)
+        if e.thumbnail is .Some(t) {
+            w.field_str("thumbnail", t)
+        }
+        w.end_object()
+    }
+    w.end_array()
+    if index.last_opened is .Some(lo) {
+        w.field_str("lastOpened", lo)
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn req_str(v: std.json.Value, key: str) -> str fails { StorageError } {
+    match v.get_view(key) {
+        .Some(f) => match f.as_str() {
+            .Some(s) => s,
+            .None => fail invalid_library("field '$key' must be a string"),
+        }
+        .None => fail invalid_library("missing required field '$key'"),
+    }
+}
+
+priv fn decode_library_index(text: str) -> LibraryIndex fails { StorageError } {
+    let root = try {
+        std.json.Value.parse(text)?
+    } catch {
+        _ => fail invalid_library("it is not valid JSON"),
+    }
+    if !root.is_object() {
+        fail invalid_library("expected a JSON object")
+    }
+    let entries: Vec<LibraryEntry> = []
+    match root.get_view("entries") {
+        .Some(arr) if arr.is_array() => {
+            for i in 0..arr.len() {
+                if arr.at_view(i) is .Some(item) {
+                    let iv = item.clone()
+                    if !iv.is_object() {
+                        fail invalid_library("entry must be a JSON object")
+                    }
+                    let thumbnail: Option<str> = match iv.get_view("thumbnail") {
+                        .Some(t) if !t.is_null() => match t.as_str() {
+                            .Some(s) => .Some(s),
+                            .None => fail invalid_library("field 'thumbnail' must be a string"),
+                        }
+                        _ => .None,
+                    }
+                    entries.push(LibraryEntry {
+                        id: req_str(iv, "id")?,
+                        name: req_str(iv, "name")?,
+                        path: req_str(iv, "path")?,
+                        updated_at: req_str(iv, "updatedAt")?,
+                        thumbnail,
+                    })
+                }
+            }
+        }
+        .Some(_) => fail invalid_library("field 'entries' must be an array"),
+        .None => (),
+    }
+    let last_opened: Option<str> = match root.get_view("lastOpened") {
+        .Some(lo) if !lo.is_null() => match lo.as_str() {
+            .Some(s) => .Some(s),
+            .None => fail invalid_library("field 'lastOpened' must be a string"),
+        }
+        _ => .None,
+    }
+    LibraryIndex { entries, last_opened }
+}
+
+priv fn cmp_entries_desc(a: LibraryEntry, b: LibraryEntry) -> Ordering {
+    if b.updated_at < a.updated_at {
+        Ordering.Less
+    } else if b.updated_at > a.updated_at {
+        Ordering.Greater
+    } else {
+        Ordering.Equal
+    }
+}
+
+/// The library index together with the file it is stored in.
+@derive(Eq, Show)
+pub struct LibraryStore {
+    pub file_path: str,
+    pub data: LibraryIndex,
+}
+
+/// Loads `<app_data>/library.json`, or starts an empty index on first launch.
+pub fn LibraryStore.open(app_data: str) -> LibraryStore needs { std.sys.Fs } fails { StorageError } {
+    ensure_dir(app_data)?
+    let _ = recover_stale_temps(app_data)?
+    LibraryStore.open_at(library_path(app_data))?
+}
+
+/// Opens a library index at an explicit file path.
+pub fn LibraryStore.open_at(path: str) -> LibraryStore needs { std.sys.Fs } fails { StorageError } {
+    let parent = std.path.parent_in(std.path.host_flavor(), path) ?? ""
+    if !parent.is_empty() {
+        ensure_dir(parent)?
+    }
+    let data = try {
+        let stat = std.sys.Fs.stat(path)?
+        if stat.kind == std.sys.FileKind.File {
+            let text = read_text(path)?
+            decode_library_index(text)?
+        } else {
+            fail invalid_library("$path is not a file")
+        }
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => LibraryIndex.default()
+        std.sys.IoError { kind, .. } => fail StorageError.io(path, std.sys.IoError { kind, path: path.clone() })
+        err => fail err,
+    }
+    LibraryStore { file_path: path.clone(), data }
+}
+
+/// Index file path.
+pub fn LibraryStore.path(s: LibraryStore) -> str {
+    s.file_path.clone()
+}
+
+/// Returns a copy of the library index.
+pub fn LibraryStore.index(s: LibraryStore) -> LibraryIndex {
+    s.data.clone()
+}
+
+/// Entries sorted newest first by `updated_at`.
+pub fn LibraryStore.newest_first(s: LibraryStore) -> Vec<LibraryEntry> {
+    let entries = s.data.entries.clone()
+    entries.sort_by { (a: LibraryEntry, b: LibraryEntry) -> Ordering => cmp_entries_desc(a, b) }
+    entries
+}
+
+/// Last opened project id.
+pub fn LibraryStore.last_opened(s: LibraryStore) -> Option<str> {
+    s.data.last_opened.clone()
+}
+
+/// Records a save, replacing any existing entry for the same project.
+pub fn LibraryStore.record_saved(
+    mut s: LibraryStore,
+    project: sf_core.Project,
+    root: str,
+    thumbnail: Option<str>,
+) needs { std.sys.Clock } {
+    let updated_at = if project.updated_at.is_empty() {
+        now_iso8601()
+    } else {
+        project.updated_at.clone()
+    }
+    s.upsert(LibraryEntry {
+        id: project.id.clone(),
+        name: project.name.clone(),
+        path: root.clone(),
+        updated_at,
+        thumbnail: thumbnail.clone(),
+    })
+}
+
+/// Inserts or replaces an entry, keeping the index sorted newest first and capped at `MAX_ENTRIES`.
+pub fn LibraryStore.upsert(mut s: LibraryStore, entry: LibraryEntry) {
+    let kept: Vec<LibraryEntry> = []
+    for existing in s.data.entries {
+        if existing.id != entry.id {
+            kept.push(existing.clone())
+        }
+    }
+    kept.push(entry.clone())
+    kept.sort_by { (a: LibraryEntry, b: LibraryEntry) -> Ordering => cmp_entries_desc(a, b) }
+    while kept.len() > MAX_ENTRIES {
+        let _ = kept.pop() ?? break
+    }
+    s.data.entries = kept
+}
+
+/// Removes an entry, clearing `last_opened` when it pointed at that project.
+pub fn LibraryStore.remove(mut s: LibraryStore, id: str) -> bool {
+    let before = s.data.entries.len()
+    let kept: Vec<LibraryEntry> = []
+    for entry in s.data.entries {
+        if entry.id != id {
+            kept.push(entry.clone())
+        }
+    }
+    s.data.entries = kept
+    if s.data.last_opened is .Some(lo) {
+        if lo == id {
+            s.data.last_opened = .None
+        }
+    }
+    s.data.entries.len() != before
+}
+
+/// Marks a project as the most recently opened one.
+pub fn LibraryStore.mark_opened(mut s: LibraryStore, id: str) {
+    s.data.last_opened = .Some(id.clone())
+}
+
+/// Writes the library index atomically as pretty-printed JSON.
+pub fn LibraryStore.save(s: LibraryStore) needs { std.sys.Fs } fails { StorageError } {
+    let compact = encode_library_index(s.data)
+    let pretty = try {
+        std.json.format_pretty(compact)?
+    } catch {
+        std.json.Bad { .. } => compact,
+    }
+    write_atomic_text(s.file_path, pretty)?
+}

@@ -1,0 +1,991 @@
+namespace sf_engine.audio_plan
+
+// -- constants and numeric helpers ------------------------------------------------------------
+
+priv const AUD_EPSILON: f64 = 1e-9
+priv const AUD_ENVELOPE_TOLERANCE: f64 = 0.003
+priv const AUD_ENVELOPE_MAX_DEPTH: u32 = 9
+priv const AUD_MIN_ENVELOPE_STEP: f64 = 0.004
+priv const AUD_GAIN_EPSILON: f64 = 1e-6
+
+priv fn aud_min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+priv fn aud_max_u64(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+priv fn aud_clamp(value: f64, min: f64, max: f64) -> f64 {
+    std.f64.min(std.f64.max(value, min), max)
+}
+
+priv fn aud_finite(value: f64, fallback: f64) -> f64 {
+    if value.is_finite() { value } else { fallback }
+}
+
+priv fn aud_cmp_f64(left: f64, right: f64) -> std.Ordering {
+    if left < right { std.Ordering.Less } else if left > right { std.Ordering.Greater } else { std.Ordering.Equal }
+}
+
+priv fn aud_cmp_str(left: str, right: str) -> std.Ordering {
+    let n = if left.len() < right.len() { left.len() } else { right.len() }
+    for i in 0..n {
+        let a = left.byte(i)
+        let b = right.byte(i)
+        if a < b { return std.Ordering.Less }
+        if a > b { return std.Ordering.Greater }
+    }
+    if left.len() < right.len() {
+        std.Ordering.Less
+    } else if left.len() > right.len() {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+}
+
+// -- envelope ---------------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct AudioRange {
+    pub start: f64 = 0.0
+    pub end: f64 = 0.0
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum PlacementKind {
+    Audio,
+    Video,
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct AudioPlacement {
+    pub clip_id: str = ""
+    pub clip_name: str = ""
+    pub track_id: str = ""
+    pub asset_id: str = ""
+    pub kind: PlacementKind = PlacementKind.Audio
+    pub start: f64 = 0.0
+    pub end: f64 = 0.0
+    pub source_in: f64 = 0.0
+    pub volume: f64 = 1.0
+    pub fade_in: f64 = 0.0
+    pub fade_out: f64 = 0.0
+    pub crossfade_in: f64 = 0.0
+    pub crossfade_out: f64 = 0.0
+    pub muted: bool = false
+}
+
+pub fn audio_crossfade_seconds(previous: sf_core.Clip, next: sf_core.Clip) -> f64 {
+    let overlap = previous.start + previous.duration - next.start
+    let declared = next.crossfade ?? 0.0
+    if !(declared > AUD_EPSILON) || !(overlap > AUD_EPSILON) {
+        return 0.0
+    }
+    std.f64.min(
+        std.f64.min(std.f64.min(declared, overlap), previous.duration),
+        next.duration,
+    )
+}
+
+priv fn aud_placement_ramp(value: f64, duration: f64) -> f64 {
+    std.f64.max(std.f64.min(std.f64.max(value, 0.0), duration), 0.0)
+}
+
+priv fn aud_placement_for(
+    clip: sf_core.Clip,
+    track: sf_core.Track,
+    crossfade_in: f64,
+    crossfade_out: f64,
+) -> Option<AudioPlacement> {
+    let asset_id = match clip.media_id {
+        .Some(id) => id.clone(),
+        .None => return .None,
+    }
+    let audible_kind = clip.kind == sf_core.ClipKind.Audio || track.kind == sf_core.TrackKind.Video
+    if clip.muted ||
+        clip.volume <= 0.0 ||
+        clip.duration <= 0.0 ||
+        clip.kind == sf_core.ClipKind.Image ||
+        !audible_kind {
+        return .None
+    }
+    .Some(AudioPlacement {
+        clip_id: clip.id.clone(),
+        clip_name: clip.name.clone(),
+        track_id: track.id.clone(),
+        asset_id,
+        kind: if track.kind == sf_core.TrackKind.Audio { PlacementKind.Audio } else { PlacementKind.Video },
+        start: clip.start,
+        end: clip.start + clip.duration,
+        source_in: clip.source_in,
+        volume: std.f64.max(clip.volume, 0.0),
+        fade_in: aud_placement_ramp(clip.fade_in, clip.duration),
+        fade_out: aud_placement_ramp(clip.fade_out, clip.duration),
+        crossfade_in: aud_placement_ramp(crossfade_in, clip.duration),
+        crossfade_out: aud_placement_ramp(crossfade_out, clip.duration),
+        muted: clip.muted,
+    })
+}
+
+pub fn collect_audio_placements(project: sf_core.Project, range: Option<AudioRange>) -> Vec<AudioPlacement> {
+    let placements: Vec<AudioPlacement> = []
+    for track in project.tracks {
+        if track.muted {
+            continue
+        }
+        let crossfade_in: f64 = 0.0
+        for index in 0..track.clips.len() {
+            let clip = track.clips[index].clone()
+            let next: Option<sf_core.Clip> = if index + 1 < track.clips.len() {
+                .Some(track.clips[index + 1].clone())
+            } else {
+                .None
+            }
+            let crossfade_out = match next {
+                .Some(n) => audio_crossfade_seconds(clip, n),
+                .None => 0.0,
+            }
+            let placement = aud_placement_for(clip, track, crossfade_in, crossfade_out)
+            crossfade_in = crossfade_out
+            match placement {
+                .None => {}
+                .Some(p) => {
+                    let inside = match range {
+                        .None => true,
+                        .Some(r) => p.end > r.start && p.start < r.end,
+                    }
+                    if inside {
+                        placements.push(p)
+                    }
+                }
+            }
+        }
+    }
+    placements.sort_by { left, right => aud_cmp_f64(left.start, right.start) }
+    placements
+}
+
+priv fn aud_clamp01(value: f64) -> f64 {
+    std.f64.clamp(value, 0.0, 1.0)
+}
+
+priv fn aud_fade(gain: f64, span: f64, ratio: f64) -> f64 {
+    if span > 0.0 {
+        gain * aud_clamp01(ratio / span)
+    } else {
+        gain
+    }
+}
+
+priv fn aud_cross(gain: f64, span: f64, x: f64, use_sin: bool) -> f64 {
+    if span > 0.0 && x < span {
+        let angle = std.f64.HALF_PI * aud_clamp01(x / span)
+        let shaped = if use_sin { std.f64.sin(angle) } else { std.f64.cos(angle) }
+        gain * shaped
+    } else {
+        gain
+    }
+}
+
+pub fn clip_gain_at(placement: AudioPlacement, t: f64) -> f64 {
+    if !(t >= placement.start && t < placement.end) || placement.muted || placement.volume <= 0.0 {
+        return 0.0
+    }
+    let elapsed = t - placement.start
+    let remaining = placement.end - t
+    let gain = aud_fade(placement.volume, placement.fade_in, elapsed)
+    gain = aud_fade(gain, placement.fade_out, remaining)
+    gain = aud_cross(gain, placement.crossfade_in, elapsed, true)
+    aud_cross(gain, placement.crossfade_out, placement.crossfade_out - remaining, false)
+}
+
+pub fn placement_source_range(
+    placement: AudioPlacement,
+    timeline_start: f64,
+    timeline_end: f64,
+) -> Option<(f64, f64)> {
+    let from = std.f64.max(placement.start, timeline_start)
+    let to = std.f64.min(placement.end, timeline_end)
+    if !(to > from) {
+        return .None
+    }
+    let start = std.f64.max(placement.source_in + (from - placement.start), 0.0)
+    let end = placement.source_in + (to - placement.start)
+    if !(end > start) {
+        return .None
+    }
+    .Some((start, end))
+}
+
+pub fn normalize_audio_range(project: sf_core.Project, range: Option<AudioRange>) -> AudioRange {
+    let duration: f64 = 1.0
+    for track in project.tracks {
+        for clip in track.clips {
+            duration = std.f64.max(duration, clip.start + clip.duration)
+        }
+    }
+    let raw_start: f64 = match range { .Some(r) => r.start, .None => 0.0 }
+    let raw_end: f64 = match range { .Some(r) => r.end, .None => duration }
+    let start = aud_clamp(aud_finite(raw_start, 0.0), 0.0, duration)
+    let end = aud_clamp(aud_finite(raw_end, duration), 0.0, duration)
+    if end > start {
+        AudioRange { start, end }
+    } else {
+        AudioRange { start: 0.0, end: duration }
+    }
+}
+
+// -- schedule ---------------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct GainPoint {
+    pub time: f64 = 0.0
+    pub gain: f64 = 0.0
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct PlannedAudioClip {
+    pub clip_id: str = ""
+    pub clip_name: str = ""
+    pub track_id: str = ""
+    pub asset_id: str = ""
+    pub start: f64 = 0.0
+    pub end: f64 = 0.0
+    pub duration: f64 = 0.0
+    pub source_start: f64 = 0.0
+    pub source_end: f64 = 0.0
+    pub source_duration: f64 = 0.0
+    pub gain: f64 = 0.0
+    pub envelope: Vec<GainPoint> = []
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct AudioPlan {
+    pub from: f64 = 0.0
+    pub to: f64 = 0.0
+    pub clips: Vec<PlannedAudioClip> = []
+}
+
+pub fn track_volume(track: Option<sf_core.Track>) -> f64 {
+    match track {
+        .Some(t) => match t.extra.get_view("volume") {
+            .Some(v) => match v.as_f64() {
+                .Some(number) => aud_clamp(number, 0.0, 2.0),
+                .None => 1.0,
+            },
+            .None => 1.0,
+        },
+        .None => 1.0,
+    }
+}
+
+pub fn track_soloed(track: sf_core.Track) -> bool {
+    match track.extra.get_view("solo") {
+        .Some(v) => v.as_bool() == .Some(true),
+        .None => false,
+    }
+}
+
+priv fn aud_contributes(track: sf_core.Track, clip: sf_core.Clip) -> bool {
+    clip.media_id.is_some() &&
+        clip.kind != sf_core.ClipKind.Image &&
+        (clip.kind == sf_core.ClipKind.Audio || track.kind == sf_core.TrackKind.Video)
+}
+
+priv fn aud_env_sample(placement: AudioPlacement, volume: f64, time: f64) -> f64 {
+    let sampled = if time >= placement.end {
+        placement.end - AUD_GAIN_EPSILON
+    } else {
+        time
+    }
+    let gain = clip_gain_at(placement, std.f64.max(sampled, placement.start)) * volume
+    if gain < 1e-6 { 0.0 } else { gain }
+}
+
+priv fn aud_emit_range(
+    from: f64,
+    to: f64,
+    placement: AudioPlacement,
+    volume: f64,
+    mut absolute: Vec<(f64, f64)>,
+    mut pending: Vec<(f64, f64, u32)>,
+) {
+    pending.push((from, to, 0))
+    while pending.len() > 0 {
+        let idx = pending.len() - 1
+        let item = pending[idx]
+        pending.truncate(idx)
+        let seg_from = item.0
+        let seg_to = item.1
+        let depth = item.2
+        let right = aud_env_sample(placement, volume, seg_to)
+        let previous_gain = if absolute.len() > 0 { absolute[absolute.len() - 1].1 } else { 0.0 }
+        let middle_time = (seg_from + seg_to) / 2.0
+        let chord = (previous_gain + right) / 2.0
+        if depth < AUD_ENVELOPE_MAX_DEPTH &&
+            seg_to - seg_from > AUD_MIN_ENVELOPE_STEP &&
+            (aud_env_sample(placement, volume, middle_time) - chord).abs() > AUD_ENVELOPE_TOLERANCE {
+            pending.push((middle_time, seg_to, depth + 1))
+            pending.push((seg_from, middle_time, depth + 1))
+        } else {
+            absolute.push((seg_to, right))
+        }
+    }
+}
+
+pub fn build_clip_envelope(
+    placement: AudioPlacement,
+    volume: f64,
+    start: f64,
+    end: f64,
+) -> Vec<GainPoint> {
+    if !(end > start) {
+        return []
+    }
+    let absolute: Vec<(f64, f64)> = [(start, aud_env_sample(placement, volume, start))]
+    let pending: Vec<(f64, f64, u32)> = []
+    let boundaries: Vec<f64> = [start, end]
+    let candidates: [f64; 6] = [
+        placement.start,
+        placement.end,
+        placement.start + placement.fade_in,
+        placement.end - placement.fade_out,
+        placement.start + placement.crossfade_in,
+        placement.end - placement.crossfade_out,
+    ]
+    for time in candidates {
+        if time.is_finite() && time > start + AUD_GAIN_EPSILON && time < end - AUD_GAIN_EPSILON {
+            boundaries.push(time)
+        }
+    }
+    boundaries.sort_by { left, right => aud_cmp_f64(left, right) }
+    let unique: Vec<f64> = []
+    for time in boundaries {
+        if unique.len() == 0 || unique[unique.len() - 1] != time {
+            unique.push(time)
+        }
+    }
+    for time in unique {
+        let previous: (f64, f64) = if absolute.len() > 0 {
+            absolute[absolute.len() - 1]
+        } else {
+            (start, 0.0)
+        }
+        if time > previous.0 + AUD_GAIN_EPSILON {
+            aud_emit_range(previous.0, time, placement, volume, mut absolute, mut pending)
+        }
+    }
+    if absolute.len() > 0 {
+        let last = absolute[absolute.len() - 1]
+        if last.0 < end - AUD_GAIN_EPSILON {
+            aud_emit_range(last.0, end, placement, volume, mut absolute, mut pending)
+        }
+    }
+    let out: Vec<GainPoint> = []
+    for item in absolute {
+        out.push(GainPoint { time: item.0 - start, gain: item.1 })
+    }
+    out
+}
+
+pub fn sample_gain_envelope(points: [GainPoint], time: f64) -> f64 {
+    if points.len() == 0 {
+        return 0.0
+    }
+    let first = points[0]
+    if time <= first.time {
+        return first.gain
+    }
+    let last = points[points.len() - 1]
+    if time >= last.time {
+        return last.gain
+    }
+    let right_index: u64 = 0
+    for i in 0..points.len() {
+        if points[i].time >= time {
+            right_index = i
+            break
+        }
+    }
+    let right = points[right_index]
+    let left = points[right_index - 1]
+    let span = right.time - left.time
+    if span <= 0.0 {
+        return right.gain
+    }
+    left.gain + (right.gain - left.gain) * ((time - left.time) / span)
+}
+
+priv fn aud_plan_placement(
+    project: sf_core.Project,
+    soloed: bool,
+    placement: AudioPlacement,
+    from: f64,
+    to: f64,
+) -> Option<PlannedAudioClip> {
+    let track_found: Option<sf_core.Track> = .None
+    for track in project.tracks {
+        if track.id == placement.track_id {
+            track_found = .Some(track.clone())
+            break
+        }
+    }
+    let track = match track_found {
+        .Some(t) => t,
+        .None => return .None,
+    }
+    if soloed && !track_soloed(track) {
+        return .None
+    }
+    let start = std.f64.max(placement.start, from)
+    let end = std.f64.min(placement.end, to)
+    if !(end > start) {
+        return .None
+    }
+    let source_range = match placement_source_range(placement, start, end) {
+        .Some(r) => r,
+        .None => return .None,
+    }
+    let volume = track_volume(.Some(track))
+    .Some(PlannedAudioClip {
+        clip_id: placement.clip_id.clone(),
+        clip_name: placement.clip_name.clone(),
+        track_id: placement.track_id.clone(),
+        asset_id: placement.asset_id.clone(),
+        start,
+        end,
+        duration: end - start,
+        source_start: source_range.0,
+        source_end: source_range.1,
+        source_duration: std.f64.max(source_range.1 - source_range.0, 0.0),
+        gain: placement.volume * volume,
+        envelope: build_clip_envelope(placement, volume, start, end),
+    })
+}
+
+pub fn plan_audio_window(project: sf_core.Project, from: f64, horizon: f64) -> AudioPlan {
+    let start = std.f64.max(aud_finite(from, 0.0), 0.0)
+    let span = std.f64.max(aud_finite(horizon, 0.0), 0.0)
+    let end = start + span
+    if !(span > 0.0) {
+        return AudioPlan { from: start, to: start, clips: [] }
+    }
+    let placements = collect_audio_placements(project, .Some(AudioRange { start, end }))
+    let soloed = false
+    for track in project.tracks {
+        if track_soloed(track) {
+            soloed = true
+        }
+    }
+    let clips: Vec<PlannedAudioClip> = []
+    for placement in placements {
+        match aud_plan_placement(project, soloed, placement, start, end) {
+            .Some(c) => clips.push(c),
+            .None => {}
+        }
+    }
+    clips.sort_by { left, right =>
+        let by_start = aud_cmp_f64(left.start, right.start)
+        if by_start == std.Ordering.Equal {
+            let by_track = aud_cmp_str(left.track_id, right.track_id)
+            if by_track == std.Ordering.Equal {
+                aud_cmp_str(left.clip_id, right.clip_id)
+            } else {
+                by_track
+            }
+        } else {
+            by_start
+        }
+    }
+    AudioPlan { from: start, to: end, clips }
+}
+
+pub fn plan_audio_segment(
+    project: sf_core.Project,
+    clip_id: str,
+    from: f64,
+    to: f64,
+) -> Option<PlannedAudioClip> {
+    if !(to > from) {
+        return .None
+    }
+    let placements = collect_audio_placements(project, .Some(AudioRange { start: from, end: to }))
+    let selected: Option<AudioPlacement> = .None
+    for placement in placements {
+        if selected.is_none() && placement.clip_id == clip_id {
+            selected = .Some(placement.clone())
+        }
+    }
+    let placement = match selected {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    let soloed = false
+    for track in project.tracks {
+        if track_soloed(track) {
+            soloed = true
+        }
+    }
+    aud_plan_placement(project, soloed, placement, from, to)
+}
+
+// -- change keys ------------------------------------------------------------------------------
+
+priv fn aud_js(value: str) -> str {
+    std.json.encode(value)
+}
+
+priv fn aud_jn(value: f64) -> str {
+    let is_int = value.is_finite() &&
+        value.fract() == 0.0 &&
+        value >= -9223372036854775808.0 &&
+        value <= 9223372036854775808.0
+    if is_int {
+        std.text.show(value.to_i64())
+    } else {
+        std.text.show(value)
+    }
+}
+
+priv fn aud_jb(value: bool) -> str {
+    if value { "true" } else { "false" }
+}
+
+priv fn aud_jarr(parts: Vec<str>) -> str {
+    "[${std.text.join(parts, ",")}]"
+}
+
+pub fn audio_structure_key(project: sf_core.Project) -> str {
+    let rows: Vec<str> = []
+    for track in project.tracks {
+        for clip in track.clips {
+            if aud_contributes(track, clip) {
+                let media = match clip.media_id {
+                    .Some(id) => id.clone(),
+                    .None => "",
+                }
+                let parts: Vec<str> = [
+                    aud_js(track.id),
+                    aud_js(track.kind.as_str()),
+                    aud_js(clip.id),
+                    aud_js(clip.kind.as_str()),
+                    aud_jn(clip.start),
+                    aud_jn(clip.duration),
+                    aud_jn(clip.source_in),
+                    aud_js(media),
+                ]
+                rows.push(aud_jarr(parts))
+            }
+        }
+    }
+    aud_jarr(rows)
+}
+
+pub fn audio_audibility_key(project: sf_core.Project) -> str {
+    let track_rows: Vec<str> = []
+    for track in project.tracks {
+        let volume = match track.extra.get_view("volume") {
+            .Some(v) => match v.as_f64() {
+                .Some(n) => aud_clamp(n, 0.0, 2.0),
+                .None => 1.0,
+            },
+            .None => 1.0,
+        }
+        let parts: Vec<str> = [
+            aud_js(track.id),
+            aud_jb(track.muted),
+            aud_jb(track_soloed(track)),
+            aud_jb(volume <= 0.0),
+        ]
+        track_rows.push(aud_jarr(parts))
+    }
+    let clip_rows: Vec<str> = []
+    for track in project.tracks {
+        for clip in track.clips {
+            if aud_contributes(track, clip) {
+                let parts: Vec<str> = [
+                    aud_js(clip.id),
+                    aud_jb(clip.muted),
+                    aud_jb(clip.volume <= 0.0),
+                ]
+                clip_rows.push(aud_jarr(parts))
+            }
+        }
+    }
+    "[${aud_jarr(track_rows)},${aud_jarr(clip_rows)}]"
+}
+
+pub fn audio_gain_key(project: sf_core.Project) -> str {
+    let track_rows: Vec<str> = []
+    for track in project.tracks {
+        let volume = match track.extra.get_view("volume") {
+            .Some(v) => match v.as_f64() {
+                .Some(n) => aud_clamp(n, 0.0, 2.0),
+                .None => 1.0,
+            },
+            .None => 1.0,
+        }
+        let parts: Vec<str> = [
+            aud_js(track.id),
+            aud_jn(volume),
+        ]
+        track_rows.push(aud_jarr(parts))
+    }
+    let clip_rows: Vec<str> = []
+    for track in project.tracks {
+        for clip in track.clips {
+            if aud_contributes(track, clip) {
+                let parts: Vec<str> = [
+                    aud_js(clip.id),
+                    aud_jn(clip.volume),
+                    aud_jn(clip.fade_in),
+                    aud_jn(clip.fade_out),
+                    aud_jn(clip.crossfade ?? 0.0),
+                ]
+                clip_rows.push(aud_jarr(parts))
+            }
+        }
+    }
+    "[${aud_jarr(track_rows)},${aud_jarr(clip_rows)}]"
+}
+
+// -- mix --------------------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct AudioWindow {
+    pub index: u32 = 0
+    pub start_frame: u64 = 0
+    pub end_frame: u64 = 0
+    pub frames: u64 = 0
+    pub timestamp: f64 = 0.0
+    pub duration: f64 = 0.0
+}
+
+pub fn plan_audio_windows(total_frames: f64, sample_rate: f64, chunk_frames: f64) -> Vec<AudioWindow> {
+    let frames: u64 = if total_frames.is_finite() {
+        std.f64.max(total_frames, 0.0).floor().to_u64()
+    } else {
+        0
+    }
+    let size: u64 = if chunk_frames.is_finite() && chunk_frames > 0.0 {
+        aud_max_u64(chunk_frames.floor().to_u64(), 1)
+    } else {
+        1
+    }
+    let rate: f64 = if sample_rate.is_finite() && sample_rate > 0.0 {
+        sample_rate
+    } else {
+        48000.0
+    }
+    let out: Vec<AudioWindow> = []
+    let start_frame: u64 = 0
+    let index: u32 = 0
+    while start_frame < frames {
+        let end_frame = aud_min_u64(frames, start_frame + size)
+        out.push(AudioWindow {
+            index,
+            start_frame,
+            end_frame,
+            frames: end_frame - start_frame,
+            timestamp: start_frame.to_f64() / rate,
+            duration: (end_frame - start_frame).to_f64() / rate,
+        })
+        start_frame = end_frame
+        index += 1
+    }
+    out
+}
+
+pub struct PcmWindow {
+    pub channels: Vec<Vec<f32>> = []
+    pub sample_rate: f64 = 0.0
+    pub start: f64 = 0.0
+}
+
+pub struct DecodedAudio {
+    pub sample_rate: f64 = 0.0
+    pub channels: Vec<Vec<f32>> = []
+}
+
+pub struct MixWindowOptions {
+    pub out_start_frame: f64 = 0.0
+    pub sample_rate: f64 = 0.0
+    pub timeline_start: f64 = 0.0
+    pub placement: AudioPlacement = AudioPlacement {},
+    pub source: PcmWindow = PcmWindow {},
+    pub master_gain: Option<f64> = .None,
+}
+
+pub fn mix_audio_window(mut out: Vec<Vec<f32>>, options: MixWindowOptions) {
+    let out_frames = if out.len() > 0 { out[0].len() } else { return }
+    let source_frames = if options.source.channels.len() > 0 { options.source.channels[0].len() } else { 0 }
+    let master_gain = options.master_gain ?? 1.0
+    if out_frames == 0 ||
+        source_frames == 0 ||
+        !(options.source.sample_rate > 0.0) ||
+        !(options.sample_rate > 0.0) ||
+        !(master_gain > 0.0) {
+        return
+    }
+    let dest_start = std.f64.max(options.out_start_frame, 0.0).floor()
+    let lo_raw = ((options.placement.start - options.timeline_start) * options.sample_rate - dest_start).floor().to_i64() - 1
+    let hi_raw = ((options.placement.end - options.timeline_start) * options.sample_rate - dest_start).ceil().to_i64() + 1
+    let max_i = out_frames.to_i64()
+    let lo = if lo_raw < 0 { 0 } else if lo_raw > max_i { max_i } else { lo_raw }.to_u64()
+    let hi = if hi_raw < 0 { 0 } else if hi_raw > max_i { max_i } else { hi_raw }.to_u64()
+    if lo >= hi {
+        return
+    }
+    let inv_rate = 1.0 / options.sample_rate
+    let dest_channels = out.len()
+    let source_channels = options.source.channels.len()
+    let uniform = true
+    for ch in options.source.channels {
+        if ch.len() != source_frames {
+            uniform = false
+        }
+    }
+    let frame = lo
+    while frame < hi {
+        let t = options.timeline_start + (dest_start + frame.to_f64()) * inv_rate
+        if !(t < options.placement.start || t >= options.placement.end) {
+            let gain = clip_gain_at(options.placement, t) * master_gain
+            if gain > 0.0 {
+                let position = (options.placement.source_in + (t - options.placement.start) - options.source.start) * options.source.sample_rate
+                if position >= 0.0 && !position.is_nan() && position < source_frames.to_f64() {
+                    let index0 = position.floor().to_u64()
+                    let index1 = aud_min_u64(index0 + 1, source_frames - 1)
+                    let fraction = (position - index0.to_f64()).to_f32()
+                    let gain32 = gain.to_f32()
+                    if uniform && dest_channels == 2 && source_channels >= 2 {
+                        for slot in 0..2 {
+                            let a = options.source.channels[slot][index0]
+                            let b = if index1 != index0 { options.source.channels[slot][index1] } else { a }
+                            out[slot][frame] += (a + (b - a) * fraction) * gain32
+                        }
+                    } else {
+                        for channel in 0..dest_channels {
+                            let src_idx = aud_min_u64(channel, source_channels - 1)
+                            if index0 < options.source.channels[src_idx].len() {
+                                let a = options.source.channels[src_idx][index0]
+                                let b = if index1 != index0 && index1 < options.source.channels[src_idx].len() {
+                                    options.source.channels[src_idx][index1]
+                                } else {
+                                    a
+                                }
+                                if frame < out[channel].len() {
+                                    out[channel][frame] += (a + (b - a) * fraction) * gain32
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        frame += 1
+    }
+}
+
+pub fn audio_frame_count(duration: f64, sample_rate: f64) -> u64 {
+    if !(duration > 0.0) || !(sample_rate > 0.0) {
+        return 0
+    }
+    let raw = (duration * sample_rate - 1e-9).ceil()
+    if raw < 1.0 { 1 } else { raw.to_u64() }
+}
+
+pub fn source_window_frames(start: f64, end: f64, sample_rate: f64) -> u64 {
+    if !(end > start) || !(sample_rate > 0.0) {
+        return 0
+    }
+    let first = (start * sample_rate).floor()
+    let last = (end * sample_rate).ceil()
+    if !first.is_finite() || !last.is_finite() {
+        return 0
+    }
+    std.f64.max(last - first, 0.0).to_u64()
+}
+
+pub fn normalize_chunk_frames(frames: f64, sample_rate: f64) -> u64 {
+    let fallback = (sample_rate * 0.5).round()
+    if !frames.is_finite() || frames <= 0.0 {
+        if !fallback.is_finite() {
+            return 128
+        }
+        return aud_max_u64(fallback.to_u64(), 128)
+    }
+    aud_max_u64(frames.floor().to_u64(), 128)
+}
+
+// -- chunks -----------------------------------------------------------------------------------
+
+pub struct MixdownSettings {
+    pub range: Option<AudioRange> = .None
+    pub sample_rate: Option<f64> = .None
+    pub channels: Option<u32> = .None
+    pub chunk_seconds: Option<f64> = .None
+    pub decode_seconds: Option<f64> = .None
+    pub master_volume: Option<f64> = .None
+}
+
+pub fn MixdownSettings.default() -> MixdownSettings {
+    MixdownSettings {
+        range: .None,
+        sample_rate: .None,
+        channels: .None,
+        chunk_seconds: .None,
+        decode_seconds: .None,
+        master_volume: .None,
+    }
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct AudioChunk {
+    pub index: u32 = 0
+    pub start_frame: u64 = 0
+    pub end_frame: u64 = 0
+    pub frames: u64 = 0
+    pub timestamp: f64 = 0.0
+    pub duration: f64 = 0.0
+    pub sample_rate: u32 = 0
+    pub channels: Vec<Vec<f32>> = []
+}
+
+@derive(Eq, Show)
+pub struct MixdownReport {
+    pub chunks: u32 = 0
+    pub warnings: Vec<str> = []
+}
+
+pub fn MixdownReport.default() -> MixdownReport {
+    MixdownReport { chunks: 0, warnings: [] }
+}
+
+priv fn aud_describe_audio_error(clip_name: str, error: str) -> str {
+    let detail = if error.is_empty() { "" } else { " ${error}" }
+    std.text.replace("Could not mix audio from \"${clip_name}\".${detail}", "..", ".")
+}
+
+pub fn render_mixdown_chunks(
+    project: sf_core.Project,
+    settings: MixdownSettings,
+    load: (str, f64, f64) -> Result<Option<DecodedAudio>, str>,
+    emit: (AudioChunk) -> (),
+) -> MixdownReport {
+    let range = normalize_audio_range(project, settings.range)
+    let sample_rate = aud_clamp(settings.sample_rate ?? 48000.0, 8000.0, 192000.0).round()
+    let channel_count = aud_clamp((settings.channels ?? 2).to_f64(), 1.0, 8.0).round().to_u32()
+    let total_frames = audio_frame_count(range.end - range.start, sample_rate)
+    let report = MixdownReport.default()
+    let placements = collect_audio_placements(project, .Some(range))
+    if total_frames == 0 || placements.len() == 0 {
+        return report
+    }
+    let chunk_arg = (settings.chunk_seconds ?? 0.5) * sample_rate
+    let chunk_frames = aud_min_u64(total_frames, normalize_chunk_frames(chunk_arg, sample_rate))
+    let decode_arg = (settings.decode_seconds ?? 8.0) * sample_rate
+    let decode_frames = aud_max_u64(chunk_frames, normalize_chunk_frames(decode_arg, sample_rate))
+    let master_gain = settings.master_volume ?? 1.0
+    let warnings_seen: Set<str> = Set.new()
+    let output_index: u32 = 0
+    let window_start: u64 = 0
+    while window_start < total_frames {
+        let window_end = if window_start + decode_frames < total_frames { window_start + decode_frames } else { total_frames }
+        let timeline_start = range.start + window_start.to_f64() / sample_rate
+        let timeline_end = range.start + window_end.to_f64() / sample_rate
+        let sources: Vec<Option<(DecodedAudio, f64)>> = []
+        for _ in 0..placements.len() {
+            sources.push(.None)
+        }
+        for index in 0..placements.len() {
+            let placement = placements[index]
+            if placement.end <= timeline_start || placement.start >= timeline_end {
+                continue
+            }
+            let span = match placement_source_range(placement, timeline_start, timeline_end) {
+                .Some(v) => v,
+                .None => continue,
+            }
+            let loaded = load(placement.asset_id.clone(), span.0, span.1)
+            match loaded {
+                .Ok(.Some(decoded)) => {
+                    let has_samples = decoded.sample_rate > 0.0 &&
+                        decoded.channels.len() > 0 &&
+                        decoded.channels[0].len() > 0
+                    if has_samples {
+                        let anchor = (span.0 * decoded.sample_rate).floor() / decoded.sample_rate
+                        sources[index] = .Some((decoded, anchor))
+                    }
+                }
+                .Ok(.None) => {}
+                .Err(error) => {
+                    let message = aud_describe_audio_error(placement.clip_name, error)
+                    if !warnings_seen.contains(message) {
+                        warnings_seen.insert(message.clone())
+                        report.warnings.push(message)
+                    }
+                }
+            }
+        }
+        let chunk_start: u64 = window_start
+        while chunk_start < window_end {
+            let frames = aud_min_u64(chunk_frames, total_frames - chunk_start)
+            if frames == 0 {
+                break
+            }
+            let out: Vec<Vec<f32>> = []
+            for _ in 0..channel_count {
+                let row: Vec<f32> = []
+                for _ in 0..frames {
+                    row.push(0.0)
+                }
+                out.push(row)
+            }
+            for index in 0..placements.len() {
+                match sources[index].clone() {
+                    .Some((decoded, source_start)) => {
+                        let placement = placements[index]
+                        let pcm = PcmWindow {
+                            channels: decoded.channels,
+                            sample_rate: decoded.sample_rate,
+                            start: source_start,
+                        }
+                        mix_audio_window(mut out, MixWindowOptions {
+                            out_start_frame: chunk_start.to_f64(),
+                            sample_rate,
+                            timeline_start: range.start,
+                            placement: placement.clone(),
+                            source: pcm,
+                            master_gain: .Some(master_gain),
+                        })
+                    }
+                    .None => {}
+                }
+            }
+            emit(AudioChunk {
+                index: output_index,
+                start_frame: chunk_start,
+                end_frame: chunk_start + frames,
+                frames,
+                timestamp: chunk_start.to_f64() / sample_rate,
+                duration: frames.to_f64() / sample_rate,
+                sample_rate: sample_rate.to_u32(),
+                channels: out,
+            })
+            output_index += 1
+            report.chunks = output_index
+            chunk_start += chunk_frames
+        }
+        window_start += decode_frames
+    }
+    report
+}

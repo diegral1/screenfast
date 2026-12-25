@@ -1,0 +1,448 @@
+namespace sf_core
+
+/// Where a telemetry track came from.
+@derive(Copy, Eq, Show)
+pub enum TelemetrySource {
+    Companion,
+    Tab,
+    Vision,
+}
+
+pub fn TelemetrySource.as_str(s: TelemetrySource) -> str {
+    match s {
+        .Companion => "companion",
+        .Tab => "tab",
+        .Vision => "vision",
+    }
+}
+
+pub fn TelemetrySource.from_str(s: str) -> TelemetrySource fails { std.json.Bad } {
+    match s {
+        "companion" => .Companion,
+        "tab" => .Tab,
+        "vision" => .Vision,
+        _ => fail std.json.Bad { at: 0, field: .Some("source"), expected: "TelemetrySource", found: std.json.Token.End },
+    }
+}
+
+/// Mouse button involved in a press or release event.
+@derive(Copy, Eq, Show)
+pub enum MouseButton {
+    Left,
+    Right,
+    Middle,
+}
+
+pub fn MouseButton.as_str(b: MouseButton) -> str {
+    match b {
+        .Left => "left",
+        .Right => "right",
+        .Middle => "middle",
+    }
+}
+
+pub fn MouseButton.from_str(s: str) -> MouseButton fails { std.json.Bad } {
+    match s {
+        "left" => .Left,
+        "right" => .Right,
+        "middle" => .Middle,
+        _ => fail std.json.Bad { at: 0, field: .Some("button"), expected: "MouseButton", found: std.json.Token.End },
+    }
+}
+
+/// Modifier state captured with a key event.
+@derive(Copy, Eq, Show)
+pub struct KeyModifiers {
+    pub ctrl: bool = false,
+    pub shift: bool = false,
+    pub alt: bool = false,
+    pub meta: bool = false,
+}
+
+pub fn KeyModifiers.default() -> KeyModifiers {
+    KeyModifiers { ctrl: false, shift: false, alt: false, meta: false }
+}
+
+pub fn KeyModifiers.is_empty(m: KeyModifiers) -> bool {
+    !m.ctrl && !m.shift && !m.alt && !m.meta
+}
+
+/// Operating-system family that decides how modifier keys are spelled.
+@derive(Copy, Eq, Show)
+pub enum KeyLabelOs {
+    MacOs,
+    Linux,
+    Windows,
+}
+
+pub fn KeyLabelOs.ctrl(os: KeyLabelOs) -> str {
+    match os {
+        .MacOs => "⌃",
+        .Linux => "Ctrl",
+        .Windows => "Ctrl",
+    }
+}
+
+pub fn KeyLabelOs.shift(os: KeyLabelOs) -> str {
+    match os {
+        .MacOs => "⇧",
+        .Linux => "Shift",
+        .Windows => "Shift",
+    }
+}
+
+pub fn KeyLabelOs.alt(os: KeyLabelOs) -> str {
+    match os {
+        .MacOs => "⌥",
+        .Linux => "Alt",
+        .Windows => "Alt",
+    }
+}
+
+pub fn KeyLabelOs.meta(os: KeyLabelOs) -> str {
+    match os {
+        .MacOs => "⌘",
+        .Linux => "Super",
+        .Windows => "Win",
+    }
+}
+
+/// Semantic cursor shape reported by the operating system.
+@derive(Copy, Eq, Show)
+pub enum CursorShape {
+    Arrow,
+    Pointer,
+    Text,
+    Grab,
+    Grabbing,
+    Crosshair,
+    Other,
+}
+
+pub fn CursorShape.as_str(s: CursorShape) -> str {
+    match s {
+        .Arrow => "arrow",
+        .Pointer => "pointer",
+        .Text => "text",
+        .Grab => "grab",
+        .Grabbing => "grabbing",
+        .Crosshair => "crosshair",
+        .Other => "other",
+    }
+}
+
+pub fn CursorShape.from_str(s: str) -> CursorShape fails { std.json.Bad } {
+    match s {
+        "arrow" => .Arrow,
+        "pointer" => .Pointer,
+        "text" => .Text,
+        "grab" => .Grab,
+        "grabbing" => .Grabbing,
+        "crosshair" => .Crosshair,
+        "other" => .Other,
+        _ => fail std.json.Bad { at: 0, field: .Some("shape"), expected: "CursorShape", found: std.json.Token.End },
+    }
+}
+
+/// One input event, tagged with camelCase `kind`.
+@derive(Eq, Show)
+pub enum TelemetryEvent {
+    Move { t: f64, x: f64, y: f64 },
+    Down { t: f64, x: f64, y: f64, button: MouseButton },
+    Up { t: f64, x: f64, y: f64, button: MouseButton },
+    Wheel { t: f64, x: f64, y: f64, dx: f64, dy: f64 },
+    Key { t: f64, key: str, code: str, modifiers: KeyModifiers, down: bool },
+    Cursor { t: f64, shape: CursorShape },
+}
+
+pub fn TelemetryEvent.time(e: TelemetryEvent) -> f64 {
+    match e {
+        .Move { t, .. } => t,
+        .Down { t, .. } => t,
+        .Up { t, .. } => t,
+        .Wheel { t, .. } => t,
+        .Key { t, .. } => t,
+        .Cursor { t, .. } => t,
+    }
+}
+
+/// A screen-space rectangle sampled over time, used to mask the recorder HUD.
+@derive(Copy, Eq, Show)
+pub struct TelemetryRect {
+    pub t: f64,
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+/// A complete recording telemetry track.
+@derive(Eq, Show)
+pub struct TelemetryTrack {
+    pub version: u32 = 1,
+    pub source: TelemetrySource,
+    pub width: u32,
+    pub height: u32,
+    pub events: Vec<TelemetryEvent>,
+    pub hud_rects: Option<Vec<TelemetryRect>>,
+}
+
+pub fn TelemetryTrack.new(source: TelemetrySource, width: u32, height: u32) -> TelemetryTrack {
+    TelemetryTrack {
+        version: 1,
+        source,
+        width,
+        height,
+        events: [],
+        hud_rects: .None,
+    }
+}
+
+pub fn TelemetryTrack.is_empty(t: TelemetryTrack) -> bool {
+    t.events.is_empty()
+}
+
+// -- camelCase JSON codec for telemetry -------------------------------------------------------
+
+priv fn write_key_modifiers(mut w: std.json.Writer, m: KeyModifiers) {
+    w.begin_object()
+    w.field_bool("ctrl", m.ctrl)
+    w.field_bool("shift", m.shift)
+    w.field_bool("alt", m.alt)
+    w.field_bool("meta", m.meta)
+    w.end_object()
+}
+
+priv fn write_telemetry_event(mut w: std.json.Writer, e: TelemetryEvent) {
+    w.begin_object()
+    match e {
+        .Move { t, x, y } => {
+            w.field_str("kind", "move")
+            w.field_f64("t", t)
+            w.field_f64("x", x)
+            w.field_f64("y", y)
+        }
+        .Down { t, x, y, button } => {
+            w.field_str("kind", "down")
+            w.field_f64("t", t)
+            w.field_f64("x", x)
+            w.field_f64("y", y)
+            w.field_str("button", button.as_str())
+        }
+        .Up { t, x, y, button } => {
+            w.field_str("kind", "up")
+            w.field_f64("t", t)
+            w.field_f64("x", x)
+            w.field_f64("y", y)
+            w.field_str("button", button.as_str())
+        }
+        .Wheel { t, x, y, dx, dy } => {
+            w.field_str("kind", "wheel")
+            w.field_f64("t", t)
+            w.field_f64("x", x)
+            w.field_f64("y", y)
+            w.field_f64("dx", dx)
+            w.field_f64("dy", dy)
+        }
+        .Key { t, key, code, modifiers, down } => {
+            w.field_str("kind", "key")
+            w.field_f64("t", t)
+            w.field_str("key", key)
+            w.field_str("code", code)
+            w.key("modifiers")
+            write_key_modifiers(mut w, modifiers)
+            w.field_bool("down", down)
+        }
+        .Cursor { t, shape } => {
+            w.field_str("kind", "cursor")
+            w.field_f64("t", t)
+            w.field_str("shape", shape.as_str())
+        }
+    }
+    w.end_object()
+}
+
+pub fn encode_telemetry_event(e: TelemetryEvent) -> str {
+    let w = std.json.Writer.with_capacity(96)
+    write_telemetry_event(mut w, e)
+    w.finish()
+}
+
+pub fn encode_telemetry_track(track: TelemetryTrack) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_u64("version", track.version.to_u64())
+    w.field_str("source", track.source.as_str())
+    w.field_u64("width", track.width.to_u64())
+    w.field_u64("height", track.height.to_u64())
+    w.key("events")
+    w.begin_array()
+    for ev in track.events {
+        write_telemetry_event(mut w, ev)
+    }
+    w.end_array()
+    if track.hud_rects is .Some(rects) {
+        w.key("hudRects")
+        w.begin_array()
+        for r in rects {
+            w.begin_object()
+            w.field_f64("t", r.t)
+            w.field_f64("x", r.x)
+            w.field_f64("y", r.y)
+            w.field_f64("w", r.w)
+            w.field_f64("h", r.h)
+            w.end_object()
+        }
+        w.end_array()
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn bad_json(expected: str, field: str) -> std.json.Bad {
+    std.json.Bad { at: 0, field: .Some(field.clone()), expected: expected.clone(), found: std.json.Token.End }
+}
+
+pub fn decode_key_modifiers_value(v: std.json.Value) -> KeyModifiers {
+    let ctrl = match v.get_view("ctrl") { .Some(f) => f.as_bool() ?? false, .None => false }
+    let shift = match v.get_view("shift") { .Some(f) => f.as_bool() ?? false, .None => false }
+    let alt = match v.get_view("alt") { .Some(f) => f.as_bool() ?? false, .None => false }
+    let meta = match v.get_view("meta") { .Some(f) => f.as_bool() ?? false, .None => false }
+    KeyModifiers { ctrl, shift, alt, meta }
+}
+
+priv fn req_f64(v: std.json.Value, key: str) -> f64 fails { std.json.Bad } {
+    match v.get_view(key) {
+        .Some(f) => match f.as_f64() {
+            .Some(n) => n,
+            .None => fail bad_json("number", key),
+        }
+        .None => fail bad_json("number", key),
+    }
+}
+
+priv fn req_str(v: std.json.Value, key: str) -> str fails { std.json.Bad } {
+    match v.get_view(key) {
+        .Some(f) => match f.as_str() {
+            .Some(s) => s,
+            .None => fail bad_json("string", key),
+        }
+        .None => fail bad_json("string", key),
+    }
+}
+
+priv fn req_bool(v: std.json.Value, key: str) -> bool fails { std.json.Bad } {
+    match v.get_view(key) {
+        .Some(f) => match f.as_bool() {
+            .Some(b) => b,
+            .None => fail bad_json("bool", key),
+        }
+        .None => fail bad_json("bool", key),
+    }
+}
+
+pub fn decode_telemetry_event_value(v: std.json.Value) -> TelemetryEvent fails { std.json.Bad } {
+    if !v.is_object() {
+        fail bad_json("object", "event")
+    }
+    let kind = req_str(v, "kind")?
+    let t = req_f64(v, "t")?
+    match kind {
+        "move" => TelemetryEvent.Move { t, x: req_f64(v, "x")?, y: req_f64(v, "y")? },
+        "down" => {
+            let b = MouseButton.from_str(req_str(v, "button")?)?
+            TelemetryEvent.Down { t, x: req_f64(v, "x")?, y: req_f64(v, "y")?, button: b }
+        }
+        "up" => {
+            let b = MouseButton.from_str(req_str(v, "button")?)?
+            TelemetryEvent.Up { t, x: req_f64(v, "x")?, y: req_f64(v, "y")?, button: b }
+        }
+        "wheel" => TelemetryEvent.Wheel {
+            t,
+            x: req_f64(v, "x")?,
+            y: req_f64(v, "y")?,
+            dx: req_f64(v, "dx")?,
+            dy: req_f64(v, "dy")?,
+        },
+        "key" => {
+            let key = req_str(v, "key")?
+            let code = req_str(v, "code")?
+            let modifiers = match v.get_view("modifiers") {
+                .Some(m) => decode_key_modifiers_value(m.clone()),
+                .None => KeyModifiers.default(),
+            }
+            let down = req_bool(v, "down")?
+            TelemetryEvent.Key { t, key, code, modifiers, down }
+        }
+        "cursor" => {
+            let shape = CursorShape.from_str(req_str(v, "shape")?)?
+            TelemetryEvent.Cursor { t, shape }
+        }
+        _ => fail bad_json("TelemetryEvent.kind", "kind"),
+    }
+}
+
+pub fn decode_telemetry_event(text: str) -> TelemetryEvent fails { std.json.Bad } {
+    let v = std.json.Value.parse(text)?
+    decode_telemetry_event_value(v)?
+}
+
+pub fn decode_telemetry_track_value(v: std.json.Value) -> TelemetryTrack fails { std.json.Bad } {
+    if !v.is_object() {
+        fail bad_json("object", "track")
+    }
+    let version = match v.get_view("version") {
+        .Some(f) => (f.as_u64() ?? 1).to_u32(),
+        .None => 1,
+    }
+    let source = TelemetrySource.from_str(req_str(v, "source")?)?
+    let width = match v.get_view("width") {
+        .Some(f) => match f.as_u64() { .Some(n) => n.to_u32(), .None => fail bad_json("u32", "width") },
+        .None => fail bad_json("u32", "width"),
+    }
+    let height = match v.get_view("height") {
+        .Some(f) => match f.as_u64() { .Some(n) => n.to_u32(), .None => fail bad_json("u32", "height") },
+        .None => fail bad_json("u32", "height"),
+    }
+    let events: Vec<TelemetryEvent> = []
+    if v.get_view("events") is .Some(ev_arr) {
+        for i in 0..ev_arr.len() {
+            match ev_arr.at_view(i) {
+                .Some(item) => events.push(decode_telemetry_event_value(item.clone())?),
+                .None => (),
+            }
+        }
+    }
+    let hud_rects: Option<Vec<TelemetryRect>> = match v.get_view("hudRects") {
+        .Some(arr) => {
+            if arr.is_null() {
+                .None
+            } else {
+                let rects: Vec<TelemetryRect> = []
+                for i in 0..arr.len() {
+                    match arr.at_view(i) {
+                        .Some(r) => {
+                            let rv = r.clone()
+                            rects.push(TelemetryRect {
+                                t: req_f64(rv, "t")?,
+                                x: req_f64(rv, "x")?,
+                                y: req_f64(rv, "y")?,
+                                w: req_f64(rv, "w")?,
+                                h: req_f64(rv, "h")?,
+                            })
+                        }
+                        .None => (),
+                    }
+                }
+                .Some(rects)
+            }
+        }
+        .None => .None,
+    }
+    TelemetryTrack { version, source, width, height, events, hud_rects }
+}
+
+pub fn decode_telemetry_track(text: str) -> TelemetryTrack fails { std.json.Bad } {
+    let v = std.json.Value.parse(text)?
+    decode_telemetry_track_value(v)?
+}

@@ -1,0 +1,178 @@
+namespace sf_storage
+
+/// Marker embedded in temporary sibling files created during atomic writes.
+pub const TEMP_MARKER: str = ".ezdit-tmp-"
+
+/// Builds a unique sibling temporary path for `path` using `Fs.temp_seed` and `Clock.now`.
+pub fn temp_path(path: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let leaf = std.path.file_name_in(std.path.host_flavor(), path) ?? "file"
+    let (pid, nonce) = std.sys.Fs.temp_seed(leaf)
+    let now_ns = std.sys.Clock.now()
+    let temp_name = "$leaf$TEMP_MARKER$pid-$now_ns-$nonce"
+    let parent = std.path.parent_in(std.path.host_flavor(), path) ?? ""
+    if !parent.is_empty() {
+        std.path.join(parent, temp_name)
+    } else {
+        temp_name
+    }
+}
+
+/// Ensures `path` and all missing parent directories exist.
+pub fn ensure_dir(path: str) needs { std.sys.Fs } fails { StorageError } {
+    try {
+        std.sys.Fs.make_dir_all(path)?
+    } catch {
+        err => fail StorageError.io(path, err),
+    }
+}
+
+/// True when `path` exists and is a regular file (follows symlinks).
+pub fn is_regular_file(path: str) -> bool needs { std.sys.Fs } fails { StorageError } {
+    let stat = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return false
+        std.sys.IoError { kind: .NotDir, .. } => return false
+        err => fail StorageError.io(path, err),
+    }
+    match stat.kind {
+        .File => true,
+        .Symlink => {
+            let resolved = try {
+                std.sys.Fs.resolve(path)?
+            } catch {
+                std.sys.IoError { kind: .NotFound, .. } => return false
+                std.sys.IoError { kind: .NotDir, .. } => return false
+                err => fail StorageError.io(path, err),
+            }
+            let target = try {
+                std.sys.Fs.stat(resolved)?
+            } catch {
+                std.sys.IoError { kind: .NotFound, .. } => return false
+                std.sys.IoError { kind: .NotDir, .. } => return false
+                err => fail StorageError.io(resolved, err),
+            }
+            target.kind == std.sys.FileKind.File
+        }
+        _ => false,
+    }
+}
+
+/// True when `path` exists and is a directory (follows symlinks).
+pub fn is_dir(path: str) -> bool needs { std.sys.Fs } fails { StorageError } {
+    let stat = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return false
+        std.sys.IoError { kind: .NotDir, .. } => return false
+        err => fail StorageError.io(path, err),
+    }
+    match stat.kind {
+        .Dir => true,
+        .Symlink => {
+            let resolved = try {
+                std.sys.Fs.resolve(path)?
+            } catch {
+                std.sys.IoError { kind: .NotFound, .. } => return false
+                std.sys.IoError { kind: .NotDir, .. } => return false
+                err => fail StorageError.io(path, err),
+            }
+            let target = try {
+                std.sys.Fs.stat(resolved)?
+            } catch {
+                std.sys.IoError { kind: .NotFound, .. } => return false
+                std.sys.IoError { kind: .NotDir, .. } => return false
+                err => fail StorageError.io(resolved, err),
+            }
+            target.kind == std.sys.FileKind.Dir
+        }
+        _ => false,
+    }
+}
+
+/// Atomically writes `bytes` to `path` via temp sibling + ordered sync + rename + dir sync.
+pub fn write_atomic(path: str, bytes: [u8]) needs { std.sys.Fs } fails { StorageError } {
+    let parent = std.path.parent_in(std.path.host_flavor(), path) ?? ""
+    if !parent.is_empty() {
+        ensure_dir(parent)?
+    }
+    try {
+        std.sys.Fs.write_durable(path, bytes, std.os.SyncMode.Ordered)?
+    } catch {
+        err => fail StorageError.io(path, err),
+    }
+}
+
+/// Convenience wrapper for `write_atomic` taking an owned `Vec<u8>`.
+pub fn write_atomic_bytes(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { StorageError } {
+    write_atomic(path, bytes.view_of())?
+}
+
+/// Atomically writes UTF-8 text to `path`.
+pub fn write_atomic_text(path: str, text: str) needs { std.sys.Fs } fails { StorageError } {
+    let bytes = std.bytes.of_str(text)
+    write_atomic(path, bytes.view_of())?
+}
+
+/// Atomically copies `source` to `destination` (creating parent dirs) and returns bytes copied.
+pub fn copy_atomic(source: str, destination: str) -> u64 needs { std.sys.Fs } fails { StorageError } {
+    let parent = std.path.parent_in(std.path.host_flavor(), destination) ?? ""
+    if !parent.is_empty() {
+        ensure_dir(parent)?
+    }
+    try {
+        std.sys.Fs.copy_file(source, destination)?
+    } catch {
+        err => fail StorageError.io(destination, err),
+    }
+}
+
+priv fn remove_temp_if_exists(target: str) -> bool needs { std.sys.Fs } fails { StorageError } {
+    try {
+        std.sys.Fs.remove(target)?
+        true
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => false
+        err => fail StorageError.io(target, err),
+    }
+}
+
+/// Removes stale atomic-write temporary files in `directory` and returns how many were removed.
+pub fn recover_stale_temps(directory: str) -> u64 needs { std.sys.Fs } fails { StorageError } {
+    let entries = try {
+        std.sys.Fs.list(directory)?
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return 0
+        err => fail StorageError.io(directory, err),
+    }
+    let removed: u64 = 0
+    for entry in entries {
+        if !entry.name.contains(TEMP_MARKER) {
+            continue
+        }
+        let target = std.path.join(directory, entry.name)
+        if remove_temp_if_exists(target)? {
+            removed += 1
+        }
+    }
+    removed
+}
+
+/// Reads all bytes from `path`.
+pub fn read_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { StorageError } {
+    try {
+        std.sys.Fs.read(path)?
+    } catch {
+        err => fail StorageError.io(path, err),
+    }
+}
+
+/// Reads UTF-8 text from `path`.
+pub fn read_text(path: str) -> str needs { std.sys.Fs } fails { StorageError } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail StorageError.io(path, std.sys.IoError { kind, path: path.clone() })
+        std.Malformed { .. } => fail StorageError.Io { path: path.clone(), message: "the file is not valid UTF-8" }
+    }
+}

@@ -1,0 +1,447 @@
+namespace sf_engine.scene
+
+/// Overlay sizes are authored against the 1080p reference width.
+pub const KEYSTROKE_REFERENCE_WIDTH: f64 = 1920.0
+
+/// Monospace stack used by the keystroke chips.
+pub const KEYSTROKE_FONT_STACK: str = r#""Geist Mono", ui-monospace, "SF Mono", SFMono-Regular, Menlo, monospace"#
+
+/// Default chip opacity when the overlay style does not set one.
+pub const DEFAULT_KEYSTROKE_OPACITY: f64 = 0.92
+
+/// Resolved keystroke overlay style for a concrete canvas width.
+@derive(Copy, Eq, Show)
+pub struct ResolvedKeystrokeStyle {
+    pub position: sf_core.KeystrokePosition = sf_core.KeystrokePosition.BottomLeft,
+    pub size: f64 = 30.0,
+    pub opacity: f64 = 0.92,
+    pub margin: f64 = 32.0,
+}
+
+/// Kebab-case position name matching the TypeScript/Rust golden fixtures.
+pub fn keystroke_position_str(position: sf_core.KeystrokePosition) -> str {
+    match position {
+        .BottomLeft => "bottom-left",
+        .BottomCenter => "bottom-center",
+        .BottomRight => "bottom-right",
+        .TopLeft => "top-left",
+        .TopRight => "top-right",
+        .TopCenter => "top-center",
+        .MiddleLeft => "middle-left",
+        .MiddleCenter => "middle-center",
+        .MiddleRight => "middle-right",
+    }
+}
+
+/// Graphite & Bone chip palette.
+@derive(Eq, Show)
+pub struct KeystrokeTheme {
+    pub text: str,
+    pub muted: str,
+    pub plate: str,
+    pub plate_stroke: str,
+}
+
+/// Default keystroke chip theme.
+pub fn default_keystroke_theme() -> KeystrokeTheme {
+    KeystrokeTheme {
+        text: "#f2efe9",
+        muted: "#ada79d",
+        plate: "rgba(8, 8, 7, 0.74)",
+        plate_stroke: "rgba(233, 228, 216, 0.14)",
+    }
+}
+
+/// Resolves the authored overlay style for a concrete canvas width.
+pub fn resolve_keystroke_style(
+    style: Option<sf_core.KeystrokeOverlayStyle>,
+    reference_width: f64,
+) -> ResolvedKeystrokeStyle {
+    let sc = std.f64.max(reference_width, 0.01) / KEYSTROKE_REFERENCE_WIDTH
+    let size = match style { .Some(s) => s.size, .None => 30.0 }
+    let opacity = match style { .Some(s) => s.opacity, .None => DEFAULT_KEYSTROKE_OPACITY }
+    let margin = match style { .Some(s) => s.margin_value(), .None => sf_core.DEFAULT_KEYSTROKE_MARGIN }
+    let pos = match style { .Some(s) => s.position, .None => sf_core.KeystrokePosition.BottomLeft }
+    ResolvedKeystrokeStyle {
+        position: pos,
+        size: std.f64.max(clamp(size, 10.0, 120.0) * sc, 6.0),
+        opacity: clamp(opacity, 0.0, 1.0),
+        margin: margin * sc,
+    }
+}
+
+/// Canvas font shorthand for a resolved overlay style.
+pub fn keystroke_font(style: ResolvedKeystrokeStyle) -> str {
+    let sz = format_px(style.size)
+    "500 ${sz}px $KEYSTROKE_FONT_STACK"
+}
+
+priv fn is_modifier_glyph(c: u32) -> bool {
+    // ⌘ 0x2318, ⌃ 0x2303, ⌥ 0x2325, ⇧ 0x21E7, ⌫ 0x232B, ⏎ 0x23CE
+    c == 0x2318 || c == 0x2303 || c == 0x2325 || c == 0x21E7 || c == 0x232B || c == 0x23CE
+}
+
+priv fn is_format_modifier_glyph(c: u32) -> bool {
+    // ⌘ ⌃ ⌥ ⇧
+    c == 0x2318 || c == 0x2303 || c == 0x2325 || c == 0x21E7
+}
+
+/// Spaces out modifier glyphs so a shortcut reads as separate keys: `⌘K` becomes `⌘ K`.
+pub fn display_keystroke_text(text: str) -> str {
+    if text.is_empty() {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(text.len() + 4)
+    let has_prev = false
+    let prev_c: u32 = 0
+    let last_was_space = false
+    let space_c: u32 = 0x20
+    let pos: u64 = 0
+    while pos < text.len() {
+        let dec = std.text.decode_char(text, pos)
+        pos = pos + dec.len
+        let c: u32 = dec.c
+        if has_prev && !last_was_space && c != space_c && (is_modifier_glyph(prev_c) || is_modifier_glyph(c)) {
+            out.push_byte(0x20)
+        }
+        let _ = out.push_scalar(c)
+        prev_c = c
+        has_prev = true
+        last_was_space = c == space_c
+    }
+    out.to_str() ?? text.clone()
+}
+
+priv fn to_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let cA: u8 = 'A'
+    let cZ: u8 = 'Z'
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= cA && b <= cZ {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn modifier_label(token: str, os: sf_core.KeyLabelOs) -> Option<str> {
+    let lower = to_ascii_lower(token.trim())
+    match lower {
+        "ctrl" => .Some(os.ctrl()),
+        "control" => .Some(os.ctrl()),
+        "⌃" => .Some(os.ctrl()),
+        "shift" => .Some(os.shift()),
+        "⇧" => .Some(os.shift()),
+        "alt" => .Some(os.alt()),
+        "option" => .Some(os.alt()),
+        "opt" => .Some(os.alt()),
+        "⌥" => .Some(os.alt()),
+        "meta" => .Some(os.meta()),
+        "super" => .Some(os.meta()),
+        "win" => .Some(os.meta()),
+        "windows" => .Some(os.meta()),
+        "cmd" => .Some(os.meta()),
+        "command" => .Some(os.meta()),
+        "⌘" => .Some(os.meta()),
+        _ => .None,
+    }
+}
+
+priv fn is_ws_byte(b: u8) -> bool {
+    let sp: u8 = ' '
+    let tb: u8 = '\t'
+    let cr: u8 = '\r'
+    let nl: u8 = '\n'
+    b == sp || b == tb || b == cr || b == nl
+}
+
+priv fn split_ks_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        while i < n && is_ws_byte(s.byte(i)) {
+            i += 1
+        }
+        let start = i
+        while i < n && !is_ws_byte(s.byte(i)) {
+            i += 1
+        }
+        if i > start {
+            out.push(s[start..i].clone())
+        }
+    }
+    out
+}
+
+/// Rewrites a keystroke label for one OS: `Meta+Alt+Tab` becomes `⌘ ⌥ Tab` on macOS.
+pub fn format_keystroke_text(text: str, os: sf_core.KeyLabelOs) -> str {
+    if text.is_empty() {
+        return ""
+    }
+    let chunks: Vec<str> = if text.contains("+") {
+        text.split("+")
+    } else {
+        [text.clone()]
+    }
+    let tokens: Vec<str> = []
+    for chunk in chunks {
+        let words = split_ks_ws(chunk)
+        for word in words {
+            let buf = std.bytes.Bytes.with_capacity(word.len())
+            let pos: u64 = 0
+            while pos < word.len() {
+                let dec = std.text.decode_char(word, pos)
+                pos = pos + dec.len
+                let c: u32 = dec.c
+                if is_format_modifier_glyph(c) {
+                    if buf.len() > 0 {
+                        tokens.push(buf.to_str() ?? "")
+                        buf.clear()
+                    }
+                    let single = std.bytes.Bytes.with_capacity(4)
+                    let _ = single.push_scalar(c)
+                    tokens.push(single.to_str() ?? "")
+                } else {
+                    let _ = buf.push_scalar(c)
+                }
+            }
+            if buf.len() > 0 {
+                tokens.push(buf.to_str() ?? "")
+            }
+        }
+    }
+    let mapped: Vec<str> = []
+    for tok in tokens {
+        match modifier_label(tok, os) {
+            .Some(lbl) => mapped.push(lbl),
+            .None => mapped.push(tok.clone()),
+        }
+    }
+    let sep = if os == sf_core.KeyLabelOs.MacOs { " " } else { "+" }
+    std.text.join(mapped, sep)
+}
+
+/// Chips visible at `time` (`start <= t < end`).
+pub fn active_keystrokes(blocks: [sf_core.KeystrokeChip], time: f64) -> Vec<sf_core.KeystrokeChip> {
+    let out: Vec<sf_core.KeystrokeChip> = []
+    for b in blocks {
+        if time >= b.start && time < b.end {
+            out.push(b.clone())
+        }
+    }
+    out
+}
+
+priv fn edge_alpha(start: f64, end: f64, time: f64, fade: f64) -> f64 {
+    let span = std.f64.max(end - start, 0.001)
+    let edge = clamp(fade, 0.001, span / 2.0)
+    if time < start + edge {
+        clamp((time - start) / edge, 0.0, 1.0)
+    } else if time > end - edge {
+        clamp((end - time) / edge, 0.0, 1.0)
+    } else {
+        1.0
+    }
+}
+
+/// Smallest edge fade of the active chips; `1` when nothing is visible.
+pub fn keystrokes_opacity_at(blocks: [sf_core.KeystrokeChip], time: f64, fade: f64) -> f64 {
+    let opacity = 1.0
+    for b in blocks {
+        if time >= b.start && time < b.end {
+            opacity = std.f64.min(opacity, edge_alpha(b.start, b.end, time, fade))
+        }
+    }
+    opacity
+}
+
+/// One laid-out chip (stores id + formatted text so no lifetime coupling is needed).
+@derive(Eq, Show)
+pub struct KeystrokeChipLayout {
+    pub id: str = "",
+    pub text: str = "",
+    pub x: f64 = 0.0,
+    pub y: f64 = 0.0,
+    pub width: f64 = 0.0,
+    pub height: f64 = 0.0,
+    pub font_size: f64 = 0.0,
+    pub padding_x: f64 = 0.0,
+    pub padding_y: f64 = 0.0,
+    pub radius: f64 = 0.0,
+}
+
+/// Options for `layout_keystroke_chips` (measure callback passed separately).
+@derive(Copy, Eq, Show)
+pub struct KeystrokeLayoutOptions {
+    pub canvas_width: f64 = 1920.0,
+    pub canvas_height: f64 = 1080.0,
+    pub scale: f64 = 1.0,
+    pub max_chips: u64 = 3,
+    pub margin_x: f64 = 0.06,
+    pub margin_y: f64 = 0.08,
+    pub max_width_ratio: f64 = 0.46,
+}
+
+pub fn KeystrokeLayoutOptions.default(canvas_width: f64, canvas_height: f64) -> KeystrokeLayoutOptions {
+    KeystrokeLayoutOptions {
+        canvas_width,
+        canvas_height,
+        scale: 1.0,
+        max_chips: 3,
+        margin_x: 0.06,
+        margin_y: 0.08,
+        max_width_ratio: 0.46,
+    }
+}
+
+priv fn chip_geom(size: f64) -> (f64, f64, f64, f64) {
+    let px = size * 0.62
+    let py = size * 0.3
+    let h = size + py * 2.0
+    let r = std.f64.min(size * 0.34, h / 2.0)
+    (px, py, h, r)
+}
+
+priv fn truncate_chip_text(text: str, max_width: f64, measure: str -> f64) -> str {
+    if measure(text) <= max_width {
+        return text.clone()
+    }
+    let ell = "…"
+    let ellipsis_width = measure(ell)
+    let char_ends: Vec<u64> = []
+    let pos: u64 = 0
+    while pos < text.len() {
+        let dec = std.text.decode_char(text, pos)
+        pos = pos + dec.len
+        char_ends.push(pos)
+    }
+    let low: u64 = 0
+    let high: u64 = char_ends.len()
+    while low < high {
+        let diff = high - low
+        let middle = low + (diff + 1) / 2
+        let end_byte = char_ends[middle - 1]
+        let candidate = text[0..end_byte].clone()
+        if measure(candidate) + ellipsis_width <= max_width {
+            low = middle
+        } else {
+            high = middle - 1
+        }
+    }
+    let prefix = if low == 0 {
+        ""
+    } else {
+        text[0..char_ends[low - 1]].trim_end()
+    }
+    "$prefix$ell"
+}
+
+/// Lays out the visible chips (bottom anchors stack upward newest-first, top anchors downward).
+pub fn layout_keystroke_chips(
+    blocks: [sf_core.KeystrokeChip],
+    style: ResolvedKeystrokeStyle,
+    options: KeystrokeLayoutOptions,
+    measure_text: str -> f64,
+) -> Vec<KeystrokeChipLayout> {
+    if blocks.is_empty() {
+        return []
+    }
+    let cw = std.f64.max(options.canvas_width, 1.0)
+    let ch = std.f64.max(options.canvas_height, 1.0)
+    let sc = if options.scale > 0.0 { options.scale } else { 1.0 }
+    let font_size = std.f64.max(style.size * sc, 6.0)
+    let (padding_x, padding_y, height, radius) = chip_geom(font_size)
+    let gap = font_size * 0.34
+    let margin_x = clamp(options.margin_x, 0.0, 0.45) * cw
+    let margin_y = clamp(options.margin_y, 0.0, 0.45) * ch
+    let max_chip_width = std.f64.max(font_size * 4.0, clamp(options.max_width_ratio, 0.1, 1.0) * cw)
+
+    // Collect indices sorted by start ascending (stable insertion sort)
+    let order: Vec<u64> = []
+    for i in 0..blocks.len() {
+        order.push(i)
+    }
+    for i in 1..order.len() {
+        let key = order[i]
+        let j = i
+        while j > 0 {
+            let prev = order[j - 1]
+            if blocks[prev].start > blocks[key].start {
+                order[j] = prev
+                j -= 1
+            } else {
+                break
+            }
+        }
+        order[j] = key
+    }
+    let cap = std.num.max(options.max_chips, 1)
+    let start_idx = if order.len() > cap { order.len() - cap } else { 0 }
+    let count = order.len() - start_idx
+
+    let (align_x, align_y) = style.position.anchor()
+    let stack_total = count.to_f64() * height + (if count > 1 { (count - 1).to_f64() * gap } else { 0.0 })
+    let middle_start = std.f64.max((ch - stack_total) / 2.0, 0.0)
+    let edge_x = clamp(style.margin, 0.0, cw)
+    let edge_y = clamp(style.margin, 0.0, ch)
+
+    let chips: Vec<KeystrokeChipLayout> = Vec.with_capacity<KeystrokeChipLayout>(count)
+    for k in 0..count {
+        let idx = order[order.len() - 1 - k]
+        let block = blocks[idx]
+        if block.placement() is .Some(p) {
+            let scaled_size = std.f64.max(font_size * p.scale, 6.0)
+            let (spx, spy, sh, sr) = chip_geom(scaled_size)
+            let smw = std.f64.max(scaled_size * 4.0, clamp(options.max_width_ratio, 0.1, 1.0) * cw)
+            let text = truncate_chip_text(display_keystroke_text(block.text), smw - spx * 2.0, measure_text)
+            let width = std.f64.min(smw, measure_text(text) + spx * 2.0)
+            let min_x = std.f64.min(margin_x, std.f64.max(cw - width, 0.0))
+            let max_x = std.f64.max(cw - margin_x - width, min_x)
+            let min_y = std.f64.min(margin_y, std.f64.max(ch - sh, 0.0))
+            let max_y = std.f64.max(ch - margin_y - sh, min_y)
+            let x = clamp(p.x * cw - width / 2.0, min_x, max_x)
+            let y = clamp(p.y * ch - sh / 2.0, min_y, max_y)
+            chips.push(KeystrokeChipLayout {
+                id: block.id.clone(),
+                text,
+                x,
+                y,
+                width,
+                height: sh,
+                font_size: scaled_size,
+                padding_x: spx,
+                padding_y: spy,
+                radius: sr,
+            })
+        } else {
+            let text = truncate_chip_text(display_keystroke_text(block.text), max_chip_width - padding_x * 2.0, measure_text)
+            let width = std.f64.min(max_chip_width, measure_text(text) + padding_x * 2.0)
+            let x = anchored_x(cw, width, align_x, edge_x)
+            let offset = k.to_f64() * (height + gap)
+            let y = if align_y < 0.25 {
+                edge_y + offset
+            } else if std.f64.abs(align_y - 0.5) < 0.01 {
+                middle_start + offset
+            } else {
+                std.f64.max(ch - edge_y - height - offset, 0.0)
+            }
+            chips.push(KeystrokeChipLayout {
+                id: block.id.clone(),
+                text,
+                x,
+                y,
+                width,
+                height,
+                font_size,
+                padding_x,
+                padding_y,
+                radius,
+            })
+        }
+    }
+    chips
+}

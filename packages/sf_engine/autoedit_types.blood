@@ -1,0 +1,602 @@
+namespace sf_engine.autoedit
+
+// -- constants --------------------------------------------------------------------------------
+
+pub const ZOOM_EDGE_OVERSCAN_DEFAULT: f64 = 0.18
+pub const DEFAULT_CURSOR_IDLE_HIDE_SECS: f64 = 2.0
+pub const MIN_KEYSTROKE_DURATION: f64 = 0.15
+pub const SFX_CLICK_ASSET_ID: str = "sfx-click"
+pub const SFX_TYPING_ASSET_ID: str = "sfx-typing"
+pub const SFX_CLICK_SECONDS: f64 = 0.07
+pub const SFX_TYPING_BED_SECONDS: f64 = 2.6
+pub const SFX_DEFAULT_GAIN: f64 = 0.25
+pub const SFX_TRACK_ID: str = "track-sfx"
+pub const SFX_KEYS_TRACK_ID: str = "track-sfx-keys"
+pub const SFX_TRACK_NAME: str = "SFX"
+pub const SFX_KEYS_TRACK_NAME: str = "SFX · keys"
+
+// -- numeric helpers --------------------------------------------------------------------------
+
+pub fn min_f64(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+pub fn max_f64(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+pub fn clamp(value: f64, lo: f64, hi: f64) -> f64 {
+    if value < lo {
+        lo
+    } else if value > hi {
+        hi
+    } else {
+        value
+    }
+}
+
+pub fn clamp01(value: f64) -> f64 {
+    clamp(value, 0.0, 1.0)
+}
+
+pub fn finite_or(value: f64, fallback: f64) -> f64 {
+    if value.is_finite() { value } else { fallback }
+}
+
+pub fn positive_or(value: f64, fallback: f64) -> f64 {
+    if value.is_finite() && value > 0.0 { value } else { fallback }
+}
+
+pub fn lerp(from: f64, to: f64, t: f64) -> f64 {
+    from + (to - from) * t
+}
+
+pub fn smoothstep(t: f64) -> f64 {
+    let x = clamp01(t)
+    x * x * (3.0 - 2.0 * x)
+}
+
+pub fn log_lerp(from: f64, to: f64, t: f64) -> f64 {
+    if from <= 0.0 || to <= 0.0 {
+        return lerp(from, to, t)
+    }
+    lerp(from.ln(), to.ln(), t).exp()
+}
+
+/// IEEE total ordering for sorting `f64` slices (NaN sorts last).
+pub fn f64_cmp(a: f64, b: f64) -> Ordering {
+    if a.is_nan() && b.is_nan() {
+        Ordering.Equal
+    } else if a.is_nan() {
+        Ordering.Greater
+    } else if b.is_nan() {
+        Ordering.Less
+    } else if a < b {
+        Ordering.Less
+    } else if a > b {
+        Ordering.Greater
+    } else {
+        Ordering.Equal
+    }
+}
+
+pub fn button_index(button: sf_core.MouseButton) -> u64 {
+    match button {
+        .Left => 0,
+        .Right => 1,
+        .Middle => 2,
+    }
+}
+
+pub fn is_modifier_key(key: str) -> bool {
+    match key {
+        "Control" | "Shift" | "Alt" | "Meta" | "AltGraph" | "CapsLock" | "Fn" | "FnLock" | "Hyper" | "Super" | "OS" => true,
+        _ => false,
+    }
+}
+
+pub fn str_starts_with(s: str, prefix: str) -> bool {
+    s.starts_with(prefix)
+}
+
+// -- shared value types -----------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct Point {
+    pub x: f64 = 0.0,
+    pub y: f64 = 0.0,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Bounds {
+    pub x: f64 = 0.0,
+    pub y: f64 = 0.0,
+    pub w: f64 = 0.0,
+    pub h: f64 = 0.0,
+}
+
+@derive(Copy, Eq, Show)
+pub struct CameraPose {
+    pub scale: f64 = 1.0,
+    pub cx: f64 = 0.5,
+    pub cy: f64 = 0.5,
+}
+
+pub fn CameraPose.default() -> CameraPose {
+    CameraPose { scale: 1.0, cx: 0.5, cy: 0.5 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct CameraKeyframe {
+    pub t: f64 = 0.0,
+    pub scale: f64 = 1.0,
+    pub cx: f64 = 0.5,
+    pub cy: f64 = 0.5,
+}
+
+@derive(Copy, Eq, Show)
+pub struct CameraSpotlightState {
+    pub intensity: f64 = 0.0,
+    pub radius: f64 = 0.0,
+    pub feather: f64 = 0.0,
+}
+
+pub fn CameraSpotlightState.default() -> CameraSpotlightState {
+    CameraSpotlightState { intensity: 0.0, radius: 0.0, feather: 0.0 }
+}
+
+@derive(Eq, Show)
+pub struct ZoomTilt {
+    pub pitch: f64 = 0.0,
+    pub yaw: f64 = 0.0,
+    pub roll: f64 = 0.0,
+    pub perspective: f64 = 0.0,
+    pub window_offset_x: f64 = 0.0,
+    pub window_offset_y: f64 = 0.0,
+    pub window_lift: f64 = 0.0,
+    pub shadow_offset_x: f64 = 0.0,
+    pub shadow_offset_y: f64 = 0.0,
+    pub shadow_lift: f64 = 0.0,
+    pub bg_offset_x: f64 = 0.0,
+    pub bg_offset_y: f64 = 0.0,
+    pub bg_scale: f64 = 1.0,
+    pub bg_blur_boost: f64 = 0.0,
+    pub lens_distortion: f64 = 0.0,
+    pub lens_vignette: f64 = 0.0,
+}
+
+pub fn ZoomTilt.identity() -> ZoomTilt {
+    ZoomTilt {
+        pitch: 0.0, yaw: 0.0, roll: 0.0, perspective: 0.0,
+        window_offset_x: 0.0, window_offset_y: 0.0, window_lift: 0.0,
+        shadow_offset_x: 0.0, shadow_offset_y: 0.0, shadow_lift: 0.0,
+        bg_offset_x: 0.0, bg_offset_y: 0.0, bg_scale: 1.0, bg_blur_boost: 0.0,
+        lens_distortion: 0.0, lens_vignette: 0.0,
+    }
+}
+
+priv fn scale_tilt(t: ZoomTilt, w: f64) -> ZoomTilt {
+    ZoomTilt {
+        pitch: t.pitch * w,
+        yaw: t.yaw * w,
+        roll: t.roll * w,
+        perspective: t.perspective,
+        window_offset_x: t.window_offset_x * w,
+        window_offset_y: t.window_offset_y * w,
+        window_lift: t.window_lift * w,
+        shadow_offset_x: t.shadow_offset_x * w,
+        shadow_offset_y: t.shadow_offset_y * w,
+        shadow_lift: t.shadow_lift * w,
+        bg_offset_x: t.bg_offset_x * w,
+        bg_offset_y: t.bg_offset_y * w,
+        bg_scale: 1.0 + (t.bg_scale - 1.0) * w,
+        bg_blur_boost: t.bg_blur_boost * w,
+        lens_distortion: t.lens_distortion * w,
+        lens_vignette: t.lens_vignette * w,
+    }
+}
+
+/// Port of `ezdit_model::ZoomEffect::tilt`.
+pub fn zoom_effect_tilt(effect: sf_core.ZoomEffect, weight: f64, focus_x: f64, focus_y: f64, time: f64) -> ZoomTilt {
+    let w = if weight.is_finite() { clamp01(weight) } else { 0.0 }
+    if w <= 0.0 || effect == sf_core.ZoomEffect.Classic {
+        return ZoomTilt.identity()
+    }
+    let ox = if focus_x.is_finite() { clamp((focus_x - 0.5) * 2.0, -1.0, 1.0) } else { 0.0 }
+    let oy = if focus_y.is_finite() { clamp((focus_y - 0.5) * 2.0, -1.0, 1.0) } else { 0.0 }
+    let t = if time.is_finite() { time } else { 0.0 }
+    let full = match effect {
+        .Classic => ZoomTilt.identity(),
+        .Tilt3d => ZoomTilt {
+            pitch: -oy * 0.18 + 0.24, yaw: ox * 0.28, roll: -ox * 0.03, perspective: 2.1,
+            window_offset_x: ox * 0.012, window_offset_y: oy * 0.008 - 0.004, window_lift: 0.7,
+            shadow_offset_x: -ox * 0.03, shadow_offset_y: 0.035, shadow_lift: 0.7,
+            bg_offset_x: -ox * 0.02, bg_offset_y: -oy * 0.015, bg_scale: 1.02, bg_blur_boost: 0.15,
+            lens_distortion: 0.0, lens_vignette: 0.0,
+        },
+        .Dynamic3d => ZoomTilt {
+            pitch: -oy * 0.30 + 0.12, yaw: ox * 0.38, roll: -ox * 0.07, perspective: 1.9,
+            window_offset_x: ox * 0.035, window_offset_y: oy * 0.025 - 0.006, window_lift: 1.0,
+            shadow_offset_x: -ox * 0.045, shadow_offset_y: 0.05, shadow_lift: 1.0,
+            bg_offset_x: -ox * 0.08, bg_offset_y: -oy * 0.06, bg_scale: 1.08, bg_blur_boost: 0.55,
+            lens_distortion: 0.0, lens_vignette: 0.0,
+        },
+        .Dolly => ZoomTilt {
+            pitch: 0.14 - oy * 0.05, yaw: ox * 0.06, roll: ox * 0.05, perspective: 3.2,
+            window_offset_x: ox * 0.006, window_offset_y: -0.018 + oy * 0.008, window_lift: 0.35,
+            shadow_offset_x: -ox * 0.01, shadow_offset_y: 0.02, shadow_lift: 0.35,
+            bg_offset_x: -ox * 0.008, bg_offset_y: 0.012, bg_scale: 1.03, bg_blur_boost: 0.25,
+            lens_distortion: 0.0, lens_vignette: 0.0,
+        },
+        .Float => {
+            let sx = (t * 0.43).sin() * 0.012 + (t * 1.07).sin() * 0.005
+            let sy = (t * 0.51).cos() * 0.010 + (t * 1.31).sin() * 0.004
+            ZoomTilt {
+                pitch: 0.04 - oy * 0.06 + (t * 0.47).cos() * 0.035 + (t * 1.13 + 1.3).cos() * 0.018,
+                yaw: ox * 0.08 + (t * 0.6).sin() * 0.04 + (t * 1.31).sin() * 0.02,
+                roll: (t * 0.53 + 0.7).sin() * 0.045 + (t * 1.7).sin() * 0.015,
+                perspective: 2.8,
+                window_offset_x: sx + ox * 0.006,
+                window_offset_y: sy + oy * 0.005 - 0.004,
+                window_lift: 0.3,
+                shadow_offset_x: -sx * 0.8,
+                shadow_offset_y: 0.015,
+                shadow_lift: 0.3,
+                bg_offset_x: -sx * 0.6 - ox * 0.01,
+                bg_offset_y: -sy * 0.6 - oy * 0.008,
+                bg_scale: 1.02,
+                bg_blur_boost: 0.1,
+                lens_distortion: 0.0,
+                lens_vignette: 0.0,
+            }
+        },
+        .Lens => ZoomTilt {
+            pitch: -oy * 0.08 + 0.03, yaw: ox * 0.10, roll: -ox * 0.02, perspective: 2.6,
+            window_offset_x: ox * 0.008, window_offset_y: oy * 0.006, window_lift: 0.45,
+            shadow_offset_x: -ox * 0.015, shadow_offset_y: 0.022, shadow_lift: 0.45,
+            bg_offset_x: -ox * 0.02, bg_offset_y: -oy * 0.015, bg_scale: 1.015, bg_blur_boost: 0.2,
+            lens_distortion: 0.22, lens_vignette: 0.55,
+        },
+    }
+    scale_tilt(full, w)
+}
+
+@derive(Eq, Show)
+pub struct CameraState {
+    pub scale: f64 = 1.0,
+    pub cx: f64 = 0.5,
+    pub cy: f64 = 0.5,
+    pub velocity: f64 = 0.0,
+    pub spotlight: CameraSpotlightState,
+    pub effect: sf_core.ZoomEffect = sf_core.ZoomEffect.Classic,
+    pub weight: f64 = 0.0,
+    pub tilt_x: f64 = 0.0,
+    pub tilt_y: f64 = 0.0,
+    pub perspective: f64 = 0.0,
+    pub tilt_z: f64 = 0.0,
+    pub window_offset_x: f64 = 0.0,
+    pub window_offset_y: f64 = 0.0,
+    pub window_lift: f64 = 0.0,
+    pub shadow_offset_x: f64 = 0.0,
+    pub shadow_offset_y: f64 = 0.0,
+    pub shadow_lift: f64 = 0.0,
+    pub bg_offset_x: f64 = 0.0,
+    pub bg_offset_y: f64 = 0.0,
+    pub bg_scale: f64 = 1.0,
+    pub bg_blur_boost: f64 = 0.0,
+    pub lens_distortion: f64 = 0.0,
+    pub lens_vignette: f64 = 0.0,
+}
+
+pub fn CameraState.default() -> CameraState {
+    CameraState {
+        scale: 1.0, cx: 0.5, cy: 0.5, velocity: 0.0,
+        spotlight: CameraSpotlightState.default(),
+        effect: sf_core.ZoomEffect.Classic,
+        weight: 0.0,
+        tilt_x: 0.0, tilt_y: 0.0, perspective: 0.0, tilt_z: 0.0,
+        window_offset_x: 0.0, window_offset_y: 0.0, window_lift: 0.0,
+        shadow_offset_x: 0.0, shadow_offset_y: 0.0, shadow_lift: 0.0,
+        bg_offset_x: 0.0, bg_offset_y: 0.0, bg_scale: 1.0, bg_blur_boost: 0.0,
+        lens_distortion: 0.0, lens_vignette: 0.0,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ShapeSample {
+    pub t: f64 = 0.0,
+    pub shape: sf_core.CursorShape = sf_core.CursorShape.Arrow,
+}
+
+@derive(Eq, Show)
+pub struct CursorPath {
+    pub start: f64 = 0.0,
+    pub rate: f64 = 0.0,
+    pub width: u32 = 0,
+    pub height: u32 = 0,
+    pub last_input: f64 = 0.0,
+    pub idle_hide: f64 = 0.0,
+    pub shapes: Vec<ShapeSample>,
+    pub x: Vec<f32>,
+    pub y: Vec<f32>,
+    pub vx: Vec<f32>,
+    pub vy: Vec<f32>,
+    pub visible: Vec<u8>,
+}
+
+pub fn CursorPath.default() -> CursorPath {
+    CursorPath {
+        start: 0.0, rate: 0.0, width: 0, height: 0,
+        last_input: 0.0, idle_hide: 0.0,
+        shapes: [], x: [], y: [], vx: [], vy: [], visible: [],
+    }
+}
+
+pub fn CursorPath.count(p: CursorPath) -> u64 {
+    p.x.len()
+}
+
+pub fn CursorPath.end(p: CursorPath) -> f64 {
+    let n = p.x.len()
+    if n == 0 {
+        return p.start
+    }
+    p.start + (n - 1).to_f64() / p.rate
+}
+
+pub fn CursorPath.shifted(p: CursorPath, offset_s: f64) -> CursorPath {
+    if !offset_s.is_finite() || offset_s == 0.0 {
+        return p.clone()
+    }
+    let shapes: Vec<ShapeSample> = Vec.with_capacity(p.shapes.len())
+    for s in p.shapes {
+        shapes.push(ShapeSample { t: s.t + offset_s, shape: s.shape })
+    }
+    CursorPath {
+        start: p.start + offset_s,
+        rate: p.rate,
+        width: p.width,
+        height: p.height,
+        last_input: p.last_input + offset_s,
+        idle_hide: p.idle_hide,
+        shapes,
+        x: p.x.clone(),
+        y: p.y.clone(),
+        vx: p.vx.clone(),
+        vy: p.vy.clone(),
+        visible: p.visible.clone(),
+    }
+}
+
+@derive(Eq)
+pub struct ZoomPlan {
+    pub default_effect: sf_core.ZoomEffect = sf_core.ZoomEffect.Classic,
+    pub segments: Vec<sf_core.ZoomSegment>,
+    pub keyframes: Vec<CameraKeyframe>,
+    pub duration: f64 = 0.0,
+    pub cursor: CursorPath,
+}
+
+pub fn ZoomPlan.default() -> ZoomPlan {
+    ZoomPlan {
+        default_effect: sf_core.ZoomEffect.Classic,
+        segments: [],
+        keyframes: [],
+        duration: 0.0,
+        cursor: CursorPath.default(),
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct CursorSample {
+    pub x: f64 = 0.0,
+    pub y: f64 = 0.0,
+    pub vx: f64 = 0.0,
+    pub vy: f64 = 0.0,
+    pub speed: f64 = 0.0,
+    pub visible: bool = false,
+    pub shape: sf_core.CursorShape = sf_core.CursorShape.Arrow,
+}
+
+pub fn CursorSample.default() -> CursorSample {
+    CursorSample { x: 0.0, y: 0.0, vx: 0.0, vy: 0.0, speed: 0.0, visible: false, shape: sf_core.CursorShape.Arrow }
+}
+
+@derive(Eq, Show)
+pub struct ClickEffect {
+    pub t: f64 = 0.0,
+    pub x: f64 = 0.0,
+    pub y: f64 = 0.0,
+    pub button: sf_core.MouseButton = sf_core.MouseButton.Left,
+    pub squash: f64 = 1.0,
+    pub squash_duration: f64 = 0.18,
+    pub ring_duration: f64 = 0.35,
+    pub release_t: Option<f64> = .None,
+}
+
+@derive(Copy, Eq, Show)
+pub struct CursorBlur {
+    pub active: bool = false,
+    pub angle: f64 = 0.0,
+    pub length: f64 = 0.0,
+    pub strength: f64 = 0.0,
+    pub taps: u32 = 0,
+}
+
+pub fn CursorBlur.default() -> CursorBlur {
+    CursorBlur { active: false, angle: 0.0, length: 0.0, strength: 0.0, taps: 0 }
+}
+
+@derive(Eq, Show)
+pub struct CursorOverlaySample {
+    pub x: f64 = 0.0,
+    pub y: f64 = 0.0,
+    pub clip_id: Option<str> = .None,
+    pub visible: bool = false,
+    pub opacity: f64 = 0.0,
+    pub style: sf_core.CursorStyle = sf_core.CursorStyle.Precise,
+    pub shape: sf_core.CursorShape = sf_core.CursorShape.Arrow,
+    pub size: f64 = 2.5,
+    pub blur_active: bool = false,
+    pub blur_angle: f64 = 0.0,
+    pub blur_strength: f64 = 0.0,
+    pub blur_length: f64 = 0.0,
+    pub ripple_active: bool = false,
+    pub ripple_x: f64 = 0.0,
+    pub ripple_y: f64 = 0.0,
+    pub ripple_progress: f64 = 0.0,
+    pub ripple_opacity: f64 = 0.0,
+}
+
+pub fn CursorOverlaySample.default() -> CursorOverlaySample {
+    CursorOverlaySample {
+        x: 0.0, y: 0.0, clip_id: .None, visible: false, opacity: 0.0,
+        style: sf_core.CursorStyle.Precise, shape: sf_core.CursorShape.Arrow,
+        size: 2.5,
+        blur_active: false, blur_angle: 0.0, blur_strength: 0.0, blur_length: 0.0,
+        ripple_active: false, ripple_x: 0.0, ripple_y: 0.0, ripple_progress: 0.0, ripple_opacity: 0.0,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct CursorAppearance {
+    pub size: f64 = 2.5,
+    pub hotspot_x: f64 = 0.1,
+    pub hotspot_y: f64 = 0.06,
+}
+
+@derive(Copy, Eq, Show)
+pub struct SpringConfig {
+    pub stiffness: f64 = 0.0,
+    pub damping: f64 = 0.0,
+    pub mass: f64 = 1.0,
+}
+
+@derive(Copy, Eq, Show)
+pub struct SpringState {
+    pub value: f64 = 0.0,
+    pub velocity: f64 = 0.0,
+}
+
+pub fn spring_state(value: f64) -> SpringState {
+    SpringState { value, velocity: 0.0 }
+}
+
+pub fn spring_step(mut state: SpringState, target: f64, dt: f64, config: SpringConfig) {
+    if !dt.is_finite() || dt <= 0.0 || !target.is_finite() {
+        return
+    }
+    let stiffness = max_f64(config.stiffness, 0.0)
+    let damping = max_f64(config.damping, 0.0)
+    let mass = max_f64(config.mass, 1e-4)
+    let steps = clamp((dt * 480.0).ceil(), 1.0, 64.0).to_u64()
+    let h = dt / steps.to_f64()
+    for _ in 0..steps {
+        let acc = (stiffness * (target - state.value) - damping * state.velocity) / mass
+        state.velocity = state.velocity + acc * h
+        state.value = state.value + state.velocity * h
+    }
+}
+
+/// Binary search: returns index of last element with `key(i) <= value`.
+pub fn last_index_at_or_before<T>(items: [T], value: f64, key: |T| -> f64 from { key }) -> Option<u64> {
+    let lo: u64 = 0
+    let hi: u64 = items.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if key(items[mid]) <= value {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo == 0 { .None } else { .Some(lo - 1) }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ClipWindow {
+    pub start: f64 = 0.0,
+    pub end: f64 = 0.0,
+    pub source_in: f64 = 0.0,
+}
+
+pub fn window_of(clip: sf_core.Clip) -> ClipWindow {
+    let start = max_f64(clip.start, 0.0)
+    ClipWindow {
+        start,
+        end: start + max_f64(clip.duration, 0.0),
+        source_in: max_f64(clip.source_in, 0.0),
+    }
+}
+
+pub fn source_to_timeline_win(window: ClipWindow, source_time: f64) -> f64 {
+    window.start - window.source_in + source_time
+}
+
+pub fn find_clip_view(project: sf_core.Project, clip_id: str) -> Option<sf_core.Clip> {
+    project.find_clip(clip_id)
+}
+
+// -- speed & reframe shared types -------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum SpeechSpan {
+    Tuple(f64, f64),
+    Object { start: f64, end: f64 },
+}
+
+pub fn SpeechSpan.range(s: SpeechSpan) -> (f64, f64) {
+    match s {
+        .Tuple(start, end) => (start, end),
+        .Object { start, end } => (start, end),
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct SpeechRange {
+    pub start: f64 = 0.0,
+    pub end: f64 = 0.0,
+}
+
+@derive(Eq, Show)
+pub struct SpeedSegment {
+    pub id: str = "",
+    pub start: f64 = 0.0,
+    pub end: f64 = 0.0,
+    pub speed: f64 = 1.0,
+    pub ramp_in: f64 = 0.0,
+    pub ramp_out: f64 = 0.0,
+}
+
+@derive(Copy, Eq, Show)
+pub struct SegPrefix {
+    pub out_start: f64 = 0.0,
+    pub out_len: f64 = 0.0,
+    pub ramp_in_out: f64 = 0.0,
+    pub flat_out: f64 = 0.0,
+}
+
+@derive(Eq, Show)
+pub struct SpeedMap {
+    pub segments: Vec<SpeedSegment>,
+    pub total_duration: f64 = 0.0,
+    pub output_duration: f64 = 0.0,
+    pub prefix: Vec<SegPrefix>,
+}
+
+pub fn SpeedMap.default() -> SpeedMap {
+    SpeedMap { segments: [], total_duration: 0.0, output_duration: 0.0, prefix: [] }
+}
+
+pub fn SpeedMap.prefix_valid(m: SpeedMap) -> bool {
+    m.prefix.len() == m.segments.len()
+}
+
+@derive(Copy, Eq, Show)
+pub struct ReframeKeyframe {
+    pub t: f64 = 0.0,
+    pub cx: f64 = 0.5,
+    pub cy: f64 = 0.5,
+    pub w: f64 = 1.0,
+    pub h: f64 = 1.0,
+}

@@ -1,0 +1,1490 @@
+namespace sf_engine.scene
+
+// -- Core scene types -------------------------------------------------------------------------
+
+/// Project-space placement of one visible clip after transform and camera.
+@derive(Copy, Eq, Show)
+pub struct ClipPlacement {
+    pub x: f64 = 0.0,
+    pub y: f64 = 0.0,
+    pub width: f64 = 0.0,
+    pub height: f64 = 0.0,
+    pub rotation: f64 = 0.0,
+    pub radius: f64 = 0.0,
+    pub opacity: f64 = 0.0,
+}
+
+pub fn ClipPlacement.default() -> ClipPlacement {
+    ClipPlacement { x: 0.0, y: 0.0, width: 0.0, height: 0.0, rotation: 0.0, radius: 0.0, opacity: 0.0 }
+}
+
+/// One visible layer in the scene.
+@derive(Eq, Show)
+pub struct SceneLayer {
+    pub id: str = "",
+    pub asset_id: str = "",
+    pub source_time: f64 = 0.0,
+    pub x: f64 = 0.0,
+    pub y: f64 = 0.0,
+    pub width: f64 = 1.0,
+    pub height: f64 = 1.0,
+    pub rotation: f64 = 0.0,
+    pub radius: f64 = 0.0,
+    pub opacity: f64 = 1.0,
+    pub crop_x: f64 = 0.0,
+    pub crop_y: f64 = 0.0,
+    pub crop_width: f64 = 1.0,
+    pub crop_height: f64 = 1.0,
+    pub shadow_opacity: f64 = 0.0,
+    pub shadow_blur: f64 = 0.0,
+    pub shadow_offset_y: f64 = 0.0,
+    pub mask_kind: u8 = 0,
+    pub mask_next_kind: u8 = 0,
+    pub mask_morph: f64 = 0.0,
+    pub mask_radius: f64 = 0.0,
+    pub mask_feather: f64 = 1.5,
+    pub border_width: f64 = 0.0,
+    pub border_color: str = "#ffffff",
+    pub frame: u8 = 0,
+    pub frame_pad: f64 = 0.0,
+    pub frame_color: str = "#0b0f14",
+    pub matte: bool = false,
+    pub matte_softness: f64 = 0.35,
+    pub background_blur: bool = false,
+    pub background_blur_strength: f64 = 0.5,
+    pub is_webcam: bool = false,
+    pub cursor_style: sf_core.CursorStyle = sf_core.CursorStyle.Precise,
+    pub cursor_size: f64 = 1.0,
+    pub tilt_x: f64 = 0.0,
+    pub tilt_y: f64 = 0.0,
+    pub perspective: f64 = 0.0,
+    pub tilt_z: f64 = 0.0,
+    pub shadow_offset_x: f64 = 0.0,
+    pub shadow_lift: f64 = 0.0,
+}
+
+pub fn SceneLayer.default() -> SceneLayer {
+    SceneLayer {
+        id: "",
+        asset_id: "",
+        source_time: 0.0,
+        x: 0.0,
+        y: 0.0,
+        width: 1.0,
+        height: 1.0,
+        rotation: 0.0,
+        radius: 0.0,
+        opacity: 1.0,
+        crop_x: 0.0,
+        crop_y: 0.0,
+        crop_width: 1.0,
+        crop_height: 1.0,
+        shadow_opacity: 0.0,
+        shadow_blur: 0.0,
+        shadow_offset_y: 0.0,
+        mask_kind: 0,
+        mask_next_kind: 0,
+        mask_morph: 0.0,
+        mask_radius: 0.0,
+        mask_feather: 1.5,
+        border_width: 0.0,
+        border_color: "#ffffff",
+        frame: 0,
+        frame_pad: 0.0,
+        frame_color: "#0b0f14",
+        matte: false,
+        matte_softness: 0.35,
+        background_blur: false,
+        background_blur_strength: 0.5,
+        is_webcam: false,
+        cursor_style: sf_core.CursorStyle.Precise,
+        cursor_size: 1.0,
+        tilt_x: 0.0,
+        tilt_y: 0.0,
+        perspective: 0.0,
+        tilt_z: 0.0,
+        shadow_offset_x: 0.0,
+        shadow_lift: 0.0,
+    }
+}
+
+/// Background resolved for one frame.
+@derive(Eq, Show)
+pub struct SceneBackground {
+    pub kind: sf_core.BackgroundType = sf_core.BackgroundType.Color,
+    pub from: str = "#000000",
+    pub to: str = "#000000",
+    pub angle: f64 = 0.0,
+    pub preset: i32 = -1,
+    pub radial: bool = false,
+    pub asset_id: Option<str> = .None,
+    pub source_time: f64 = 0.0,
+    pub blur: f64 = 0.0,
+    pub parallax_x: f64 = 0.0,
+    pub parallax_y: f64 = 0.0,
+    pub parallax_scale: f64 = 1.0,
+    pub blur_boost: f64 = 0.0,
+}
+
+pub fn SceneBackground.default() -> SceneBackground {
+    SceneBackground {
+        kind: sf_core.BackgroundType.Color,
+        from: "#000000",
+        to: "#000000",
+        angle: 0.0,
+        preset: -1,
+        radial: false,
+        asset_id: .None,
+        source_time: 0.0,
+        blur: 0.0,
+        parallax_x: 0.0,
+        parallax_y: 0.0,
+        parallax_scale: 1.0,
+        blur_boost: 0.0,
+    }
+}
+
+/// Optical lens treatment for one frame.
+@derive(Copy, Eq, Show)
+pub struct SceneLens {
+    pub distortion: f64 = 0.0,
+    pub vignette: f64 = 0.0,
+    pub center_x: f64 = 0.0,
+    pub center_y: f64 = 0.0,
+}
+
+pub fn SceneLens.default() -> SceneLens {
+    SceneLens { distortion: 0.0, vignette: 0.0, center_x: 0.0, center_y: 0.0 }
+}
+
+pub fn SceneLens.is_inactive(lens: SceneLens) -> bool {
+    lens.distortion == 0.0 && lens.vignette == 0.0
+}
+
+/// Dimmed surround while a zoom is active.
+@derive(Copy, Eq, Show)
+pub struct SceneSpotlight {
+    pub enabled: bool = false,
+    pub center_x: f64 = 0.0,
+    pub center_y: f64 = 0.0,
+    pub radius: f64 = 0.0,
+    pub feather: f64 = 0.0,
+    pub dim: f64 = 0.0,
+}
+
+pub fn SceneSpotlight.default() -> SceneSpotlight {
+    SceneSpotlight {
+        enabled: false,
+        center_x: 0.0,
+        center_y: 0.0,
+        radius: 0.0,
+        feather: 0.0,
+        dim: 0.0,
+    }
+}
+
+/// Everything the compositor needs for one frame.
+@derive(Eq, Show)
+pub struct Scene {
+    pub width: u32 = 0,
+    pub height: u32 = 0,
+    pub time: f64 = 0.0,
+    pub background: SceneBackground,
+    pub layers: Vec<SceneLayer>,
+    pub layer_count: u64 = 0,
+    pub blackout: f64 = 0.0,
+    pub motion_blur: f64 = 0.0,
+    pub cursor_enabled: bool = false,
+    pub camera: Camera,
+    pub spotlight: SceneSpotlight,
+    pub lens: SceneLens,
+}
+
+pub fn Scene.default() -> Scene {
+    Scene {
+        width: 0,
+        height: 0,
+        time: 0.0,
+        background: SceneBackground.default(),
+        layers: Vec.with_capacity<SceneLayer>(8),
+        layer_count: 0,
+        blackout: 0.0,
+        motion_blur: 0.0,
+        cursor_enabled: false,
+        camera: Camera.identity(),
+        spotlight: SceneSpotlight.default(),
+        lens: SceneLens.default(),
+    }
+}
+
+/// Returns the live layers, ignoring pooled slots left over from an earlier frame.
+pub fn Scene.active_layers(s: Scene) -> [SceneLayer] {
+    let n = std.num.min(s.layer_count, s.layers.len())
+    s.layers.view_of()[0..n]
+}
+
+/// One frame of synthetic cursor data.
+@derive(Eq, Show)
+pub struct RenderCursor {
+    pub x: f64 = 0.0,
+    pub y: f64 = 0.0,
+    pub clip_id: Option<str> = .None,
+    pub force: bool = false,
+    pub visible: bool = true,
+    pub opacity: f64 = 1.0,
+    pub style: sf_core.CursorStyle = sf_core.CursorStyle.Precise,
+    pub shape: sf_core.CursorShape = sf_core.CursorShape.Arrow,
+    pub size: f64 = 1.0,
+    pub blur_active: bool = false,
+    pub blur_angle: f64 = 0.0,
+    pub blur_strength: f64 = 0.0,
+    pub blur_length: f64 = 0.0,
+    pub ripple_active: bool = false,
+    pub ripple_x: f64 = 0.0,
+    pub ripple_y: f64 = 0.0,
+    pub ripple_progress: f64 = 0.0,
+    pub ripple_opacity: f64 = 0.0,
+}
+
+/// Minimal spotlight input resolved from a zoom segment.
+@derive(Copy, Eq, Show)
+pub struct ZoomSpotlightSample {
+    pub intensity: f64 = 0.0,
+    pub radius: f64 = 0.0,
+    pub feather: f64 = 0.0,
+}
+
+/// Options for one scene build.
+@derive(Copy, Eq, Show)
+pub struct BuildSceneOptions {
+    pub camera: Option<Camera> = .None,
+    pub use_keyframe_camera: bool = true,
+    pub spotlight: Option<ZoomSpotlightSample> = .None,
+}
+
+pub fn BuildSceneOptions.default() -> BuildSceneOptions {
+    BuildSceneOptions { camera: .None, use_keyframe_camera: true, spotlight: .None }
+}
+
+// -- Layout math types ------------------------------------------------------------------------
+
+/// A normalized texture rectangle.
+@derive(Copy, Eq, Show)
+pub struct UvRect {
+    pub x: f64 = 0.0,
+    pub y: f64 = 0.0,
+    pub width: f64 = 0.0,
+    pub height: f64 = 0.0,
+}
+
+pub fn UvRect.default() -> UvRect {
+    UvRect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }
+}
+
+/// A current/previous mask shape pair plus a morph blend in `0..=1`.
+@derive(Copy, Eq, Show)
+pub struct MaskResolution {
+    pub shape: sf_core.MaskShape = sf_core.MaskShape.Rounded,
+    pub previous: sf_core.MaskShape = sf_core.MaskShape.Rounded,
+    pub morph: f64 = 0.0,
+}
+
+pub fn MaskResolution.default() -> MaskResolution {
+    MaskResolution { shape: sf_core.MaskShape.Rounded, previous: sf_core.MaskShape.Rounded, morph: 0.0 }
+}
+
+/// The rect, corner radius and mask a webcam layer morphs into during camera focus.
+@derive(Copy, Eq, Show)
+pub struct CameraFocusTarget {
+    pub x: f64 = 0.0,
+    pub y: f64 = 0.0,
+    pub width: f64 = 0.0,
+    pub height: f64 = 0.0,
+    pub radius: f64 = 0.0,
+    pub mask_kind: u8 = 0,
+    pub mask_radius: f64 = 0.0,
+    pub shadow_opacity: f64 = 0.0,
+    pub shadow_blur: f64 = 0.0,
+    pub shadow_offset_x: f64 = 0.0,
+    pub shadow_offset_y: f64 = 0.0,
+    pub shadow_lift: f64 = 0.0,
+}
+
+/// A crossfade window between two neighboring clips.
+@derive(Copy, Eq, Show)
+pub struct CrossfadeWindow {
+    pub start: f64 = 0.0,
+    pub end: f64 = 0.0,
+    pub duration: f64 = 0.0,
+}
+
+priv const CAMERA_FOCUS_SCREEN_SCALE: f64 = 0.96
+priv const CAMERA_FOCUS_FALLBACK_RADIUS: f64 = 18.0
+priv const END_HOLD_TOLERANCE: f64 = 1e-4
+
+// -- Layout math functions --------------------------------------------------------------------
+
+/// Writes a cover-fit UV rectangle for `texture` inside `box`, optionally clipped to `crop`.
+pub fn write_cover_uv(
+    mut out: UvRect,
+    texture_width: f64,
+    texture_height: f64,
+    box_width: f64,
+    box_height: f64,
+    crop: Option<sf_core.CropRect>,
+) -> UvRect {
+    if !texture_width.is_finite()
+        || !texture_height.is_finite()
+        || texture_width <= 0.0
+        || texture_height <= 0.0
+        || box_width <= 0.0
+        || box_height <= 0.0
+    {
+        out.x = 0.0
+        out.y = 0.0
+        out.width = 1.0
+        out.height = 1.0
+        return out
+    }
+    let box_aspect = box_width / box_height
+    let texture_aspect = texture_width / texture_height
+    let visible_width = 1.0
+    let visible_height = 1.0
+    if box_aspect > texture_aspect {
+        visible_height = texture_aspect / box_aspect
+    } else if box_aspect < texture_aspect {
+        visible_width = box_aspect / texture_aspect
+    }
+    let x = (1.0 - visible_width) / 2.0
+    let y = (1.0 - visible_height) / 2.0
+    let width = visible_width
+    let height = visible_height
+    if crop is .Some(c) {
+        let cx = clamp(c.x, 0.0, 1.0)
+        let cy = clamp(c.y, 0.0, 1.0)
+        let cw = clamp(c.width, 0.0, 1.0 - cx)
+        let ch = clamp(c.height, 0.0, 1.0 - cy)
+        if cw > EPSILON && ch > EPSILON {
+            x = cx + x * cw
+            y = cy + y * ch
+            width = width * cw
+            height = height * ch
+        }
+    }
+    out.x = x
+    out.y = y
+    out.width = width
+    out.height = height
+    out
+}
+
+/// Allocating convenience wrapper around `write_cover_uv`.
+pub fn fit_cover_uv(
+    texture_width: f64,
+    texture_height: f64,
+    box_width: f64,
+    box_height: f64,
+    crop: Option<sf_core.CropRect>,
+) -> UvRect {
+    let out = UvRect.default()
+    write_cover_uv(mut out, texture_width, texture_height, box_width, box_height, crop)
+}
+
+/// Composition padding: `50` leaves 80% of each axis.
+pub fn padding_scale(padding: Option<f64>) -> f64 {
+    match padding {
+        .Some(p) if p.is_finite() => 1.0 - (clamp(p, 0.0, 100.0) / 100.0) * 0.4,
+        _ => 1.0,
+    }
+}
+
+priv fn background_preset_index(preset: Option<sf_core.GradientPreset>) -> i32 {
+    match preset {
+        .None => -1,
+        .Some(.Aurora) => 0,
+        .Some(.Mesh) => 1,
+        .Some(.Waves) => 2,
+        .Some(.Plasma) => 3,
+        .Some(.Sunset) => 4,
+        .Some(.Silk) => 5,
+    }
+}
+
+/// Numeric shader id for a mask shape.
+pub fn mask_kind_index(shape: sf_core.MaskShape) -> u8 {
+    match shape {
+        .Rounded => 0,
+        .Circle => 1,
+        .Square => 2,
+        .Rectangle => 3,
+        .Full => 4,
+    }
+}
+
+/// Numeric shader id for a device frame, `0` when the clip has none.
+pub fn device_frame_index(kind: Option<sf_core.DeviceFrameKind>) -> u8 {
+    match kind {
+        .None => 0,
+        .Some(.Macos) => 1,
+        .Some(.Browser) => 2,
+        .Some(.Laptop) => 3,
+        .Some(.Phone) => 4,
+    }
+}
+
+/// Dominant frame allocation in project pixels, proportional to the layer size.
+pub fn frame_pad_for(kind: Option<sf_core.DeviceFrameKind>, width: f64, height: f64) -> f64 {
+    let factor = match kind {
+        .None => return 0.0,
+        .Some(.Macos) => 0.028,
+        .Some(.Browser) => 0.034,
+        .Some(.Laptop) => 0.03,
+        .Some(.Phone) => 0.032,
+    }
+    std.f64.max(std.f64.min(width, height) * factor, 6.0)
+}
+
+/// Resolves the static mask shape into a current/previous pair (morph stays `0`).
+pub fn write_mask_resolution(
+    mut out: MaskResolution,
+    style: Option<sf_core.MaskStyle>,
+    _time: f64,
+) -> MaskResolution {
+    let shape = match style {
+        .Some(s) => s.shape,
+        .None => sf_core.MaskShape.Rounded,
+    }
+    out.shape = shape
+    out.previous = shape
+    out.morph = 0.0
+    out
+}
+
+priv fn camera_focus_weight(segment: sf_core.CameraFocusSegment, time: f64) -> f64 {
+    let start = segment.start
+    let end = segment.end
+    if !start.is_finite()
+        || !end.is_finite()
+        || !time.is_finite()
+        || end <= start
+        || time < start
+        || time >= end
+    {
+        return 0.0
+    }
+    let duration = end - start
+    let transition_in = if segment.transition_in.is_finite() { std.f64.max(segment.transition_in, 0.0) } else { 0.0 }
+    let transition_out = if segment.transition_out.is_finite() { std.f64.max(segment.transition_out, 0.0) } else { 0.0 }
+    let total = transition_in + transition_out
+    if total > duration && total > EPSILON {
+        let sc = duration / total
+        transition_in = transition_in * sc
+        transition_out = transition_out * sc
+    }
+    if transition_in > EPSILON && time < start + transition_in {
+        return smoothstep(start, start + transition_in, time)
+    }
+    if transition_out > EPSILON && time >= end - transition_out {
+        return 1.0 - smoothstep(end - transition_out, end, time)
+    }
+    1.0
+}
+
+/// The strongest camera fullscreen envelope across `segments` at `time`.
+pub fn camera_focus_weight_at(segments: [sf_core.CameraFocusSegment], time: f64) -> f64 {
+    let best = 0.0
+    for seg in segments {
+        best = std.f64.max(best, camera_focus_weight(seg, time))
+    }
+    best
+}
+
+/// Applies the camera fullscreen envelope `weight` to one placed layer.
+pub fn apply_camera_focus(
+    mut layer: SceneLayer,
+    is_webcam: bool,
+    weight: f64,
+    canvas_width: f64,
+    canvas_height: f64,
+    target: CameraFocusTarget,
+) {
+    if !weight.is_finite() || weight <= 0.0 {
+        return
+    }
+    let p = clamp(weight, 0.0, 1.0)
+    if is_webcam {
+        layer.x = lerp(layer.x, target.x, p)
+        layer.y = lerp(layer.y, target.y, p)
+        layer.width = lerp(layer.width, target.width, p)
+        layer.height = lerp(layer.height, target.height, p)
+        layer.radius = lerp(layer.radius, target.radius, p)
+        layer.mask_radius = lerp(layer.mask_radius, target.mask_radius, p)
+        layer.mask_next_kind = target.mask_kind
+        layer.mask_morph = p
+        layer.shadow_opacity = clamp(layer.shadow_opacity * (1.0 - p), 0.0, 1.0)
+        layer.shadow_lift = clamp(layer.shadow_lift * (1.0 - p), 0.0, 1.0)
+        layer.border_width = 0.0
+    } else {
+        let sc = lerp(1.0, CAMERA_FOCUS_SCREEN_SCALE, p)
+        let cx = canvas_width / 2.0
+        let cy = canvas_height / 2.0
+        layer.x = cx + (layer.x - cx) * sc
+        layer.y = cy + (layer.y - cy) * sc
+        layer.width = layer.width * sc
+        layer.height = layer.height * sc
+        layer.radius = layer.radius * sc
+        layer.mask_radius = layer.mask_radius * sc
+        layer.opacity = clamp(layer.opacity * (1.0 - p), 0.0, 1.0)
+    }
+}
+
+/// Screen-space spotlight derived from the active zoom segment.
+pub fn write_spotlight(
+    mut target: SceneSpotlight,
+    spotlight: Option<ZoomSpotlightSample>,
+    camera: Camera,
+    canvas_width: f64,
+    canvas_height: f64,
+    focus_x: f64,
+    focus_y: f64,
+) {
+    target.enabled = false
+    target.center_x = canvas_width / 2.0
+    target.center_y = canvas_height / 2.0
+    target.radius = 0.0
+    target.feather = 0.0
+    target.dim = 0.0
+    let .Some(sp) = spotlight else { return }
+    let dim = clamp(sp.intensity, 0.0, 1.0)
+    if dim <= 0.001 {
+        return
+    }
+    let radius = clamp(sp.radius, 0.0, 1.0) * std.f64.min(canvas_width, canvas_height)
+    if radius <= 0.5 {
+        return
+    }
+    target.enabled = true
+    target.center_x = canvas_width / 2.0 + (focus_x - camera.center_x) * camera.scale
+    target.center_y = canvas_height / 2.0 + (focus_y - camera.center_y) * camera.scale
+    target.radius = radius
+    target.feather = std.f64.max(clamp(sp.feather, 0.0, 1.0) * radius, 0.5)
+    target.dim = dim
+}
+
+/// Projects a layer-plane offset through the 3D perspective tilt about the layer center.
+pub fn project_tilt_point(
+    center_x: f64,
+    center_y: f64,
+    dx: f64,
+    dy: f64,
+    pitch: f64,
+    yaw: f64,
+    perspective: f64,
+) -> (f64, f64) {
+    project_tilt_point_with_roll(center_x, center_y, dx, dy, pitch, yaw, 0.0, perspective)
+}
+
+/// `project_tilt_point` plus an in-plane Z-roll applied before yaw/pitch.
+pub fn project_tilt_point_with_roll(
+    center_x: f64,
+    center_y: f64,
+    dx: f64,
+    dy: f64,
+    pitch: f64,
+    yaw: f64,
+    roll: f64,
+    perspective: f64,
+) -> (f64, f64) {
+    let rdx = dx
+    let rdy = dy
+    if roll != 0.0 {
+        let (sin_roll, cos_roll) = std.f64.sin_cos(roll)
+        rdx = dx * cos_roll - dy * sin_roll
+        rdy = dx * sin_roll + dy * cos_roll
+    }
+    if pitch == 0.0 && yaw == 0.0 {
+        return (center_x + rdx, center_y + rdy)
+    }
+    let (sin_yaw, cos_yaw) = std.f64.sin_cos(yaw)
+    let (sin_pitch, cos_pitch) = std.f64.sin_cos(pitch)
+    let x1 = rdx * cos_yaw
+    let z1 = -rdx * sin_yaw
+    let y2 = rdy * cos_pitch - z1 * sin_pitch
+    let z2 = rdy * sin_pitch + z1 * cos_pitch
+    let w = if perspective > EPSILON {
+        std.f64.max(1.0 - z2 / perspective, 0.2)
+    } else {
+        1.0
+    }
+    (center_x + x1 / w, center_y + y2 / w)
+}
+
+/// Resolves the optical lens warp for one frame into `target`.
+pub fn write_lens(
+    mut target: SceneLens,
+    camera: Camera,
+    canvas_width: f64,
+    canvas_height: f64,
+    focus_x: f64,
+    focus_y: f64,
+) {
+    target.distortion = if camera.lens_distortion.is_finite() { clamp(camera.lens_distortion, 0.0, 0.5) } else { 0.0 }
+    target.vignette = if camera.lens_vignette.is_finite() { clamp(camera.lens_vignette, 0.0, 1.0) } else { 0.0 }
+    target.center_x = canvas_width / 2.0 + (focus_x - camera.center_x) * camera.scale
+    target.center_y = canvas_height / 2.0 + (focus_y - camera.center_y) * camera.scale
+}
+
+/// Resolves the crossfade between two neighboring clips.
+pub fn crossfade_window(previous: sf_core.Clip, next: sf_core.Clip) -> Option<CrossfadeWindow> {
+    let overlap = previous.start + previous.duration - next.start
+    let declared = next.crossfade ?? 0.0
+    if declared > EPSILON && overlap > EPSILON {
+        let duration = std.f64.min(std.f64.min(std.f64.min(declared, overlap), previous.duration), next.duration)
+        if duration > EPSILON {
+            let end = previous.start + previous.duration
+            return .Some(CrossfadeWindow { start: end - duration, end, duration })
+        }
+    }
+    if std.f64.abs(overlap) <= 1e-4 {
+        let duration = std.f64.min(
+            std.f64.min(previous.video_fade_out, next.video_fade_in),
+            std.f64.min(previous.duration * 0.5, next.duration * 0.5),
+        )
+        if duration > EPSILON {
+            let cut = next.start
+            return .Some(CrossfadeWindow {
+                start: cut - duration / 2.0,
+                end: cut + duration / 2.0,
+                duration,
+            })
+        }
+    }
+    .None
+}
+
+/// Length of the crossfade between two neighbors, `0` when they hard-cut.
+pub fn crossfade_duration(previous: sf_core.Clip, next: sf_core.Clip) -> f64 {
+    match crossfade_window(previous, next) {
+        .Some(w) => w.duration,
+        .None => 0.0,
+    }
+}
+
+priv fn is_held_at_end(clip: sf_core.Clip, has_next: bool, time: f64) -> bool {
+    clip.duration > 0.0
+        && !has_next
+        && std.f64.abs(time - (clip.start + clip.duration)) <= END_HOLD_TOLERANCE
+}
+
+priv fn held_end_sample_time(clip: sf_core.Clip, has_next: bool, time: f64) -> f64 {
+    if !is_held_at_end(clip, has_next, time) {
+        return time
+    }
+    let end = clip.start + clip.duration
+    if time >= end {
+        std.f64.max(end - END_HOLD_TOLERANCE, clip.start)
+    } else {
+        time
+    }
+}
+
+priv fn clip_fades_at_idx(clips: [sf_core.Clip], index: u64, time: f64) -> (f64, f64) {
+    let clip = clips[index]
+    let start = clip.start
+    let end = clip.start + clip.duration
+    let has_prev = index > 0
+    let has_next = index + 1 < clips.len()
+    let held = is_held_at_end(clip, has_next, time)
+    let alpha = 1.0
+    let visible = (time >= start - EPSILON && time < end) || held
+    let prev_win: Option<CrossfadeWindow> = if has_prev { crossfade_window(clips[index - 1], clip) } else { .None }
+    if prev_win is .Some(w) {
+        if time >= w.start && time < w.end {
+            alpha = alpha * smoothstep(w.start, w.end, time)
+            visible = true
+        } else if time < start {
+            visible = false
+        }
+    }
+    let next_win: Option<CrossfadeWindow> = if has_next { crossfade_window(clip, clips[index + 1]) } else { .None }
+    match next_win {
+        .Some(w) => {
+            if time >= w.start && time < w.end {
+                alpha = alpha * (1.0 - smoothstep(w.start, w.end, time))
+                visible = true
+            } else if time >= end {
+                visible = false
+            }
+        }
+        .None => {
+            if has_next && time >= end {
+                visible = false
+            }
+        }
+    }
+    let final_alpha = if visible { clamp(alpha, 0.0, 1.0) } else { 0.0 }
+    let blackout = if time < start || (time >= end && !held) {
+        0.0
+    } else {
+        let ct = clamp(time, start, end)
+        let bo = 0.0
+        if prev_win is .None && clip.video_fade_in > EPSILON {
+            bo = std.f64.max(bo, 1.0 - smoothstep(start, start + clip.video_fade_in, ct))
+        }
+        if next_win is .None && clip.video_fade_out > EPSILON {
+            bo = std.f64.max(bo, smoothstep(end - clip.video_fade_out, end, ct))
+        }
+        bo
+    }
+    (final_alpha, blackout)
+}
+
+priv fn find_clip_index(clips: [sf_core.Clip], clip_id: str) -> Option<u64> {
+    for i in 0..clips.len() {
+        if clips[i].id == clip_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Opacity of a clip at `time`, including shared crossfade windows and end hold.
+pub fn clip_alpha_at(track: sf_core.Track, clip: sf_core.Clip, time: f64) -> f64 {
+    let clips = track.clips.view_of()
+    match find_clip_index(clips, clip.id) {
+        .Some(i) => clip_fades_at_idx(clips, i, time).0,
+        .None => clip_fades_at_idx([clip.clone()], 0, time).0,
+    }
+}
+
+/// Full-frame fade from/to black contributed by a clip (crossfades excluded).
+pub fn clip_blackout_at(track: sf_core.Track, clip: sf_core.Clip, time: f64) -> f64 {
+    let clips = track.clips.view_of()
+    match find_clip_index(clips, clip.id) {
+        .Some(i) => clip_fades_at_idx(clips, i, time).1,
+        .None => clip_fades_at_idx([clip.clone()], 0, time).1,
+    }
+}
+
+priv fn select_camera_clip_indices(project: sf_core.Project, time: f64) -> Option<(u64, u64)> {
+    let tracks = project.tracks.view_of()
+    for ti in 0..tracks.len() {
+        let track = tracks[ti]
+        if track.kind != sf_core.TrackKind.Video || track.muted {
+            continue
+        }
+        let clips = track.clips.view_of()
+        for ci in 0..clips.len() {
+            let clip = clips[ci]
+            if clip.kind == sf_core.ClipKind.Webcam {
+                continue
+            }
+            if clip.keyframes.scale is .None && clip.keyframes.x is .None && clip.keyframes.y is .None {
+                continue
+            }
+            if clip_fades_at_idx(clips, ci, time).0 > 0.0 {
+                return .Some((ti, ci))
+            }
+        }
+    }
+    .None
+}
+
+/// Top-most active clip whose keyframes drive the screen camera.
+pub fn select_camera_clip(project: sf_core.Project, time: f64) -> Option<sf_core.Clip> {
+    match select_camera_clip_indices(project, time) {
+        .Some((ti, ci)) => .Some(project.tracks[ti].clips[ci].clone()),
+        .None => .None,
+    }
+}
+
+// -- Zero-alloc string reuse helpers ----------------------------------------------------------
+
+priv fn assign_string(mut target: str, source: str) {
+    if target != source {
+        std.text.clear(mut target)
+        std.text.push(mut target, source)
+    }
+}
+
+priv fn assign_option_str(mut target: Option<str>, source: Option<str>) {
+    match source {
+        .Some(src) => {
+            if target is .Some(existing) {
+                if existing != src {
+                    let s = existing.clone()
+                    std.text.clear(mut s)
+                    std.text.push(mut s, src)
+                    target = .Some(s)
+                }
+            } else {
+                target = .Some(src.clone())
+            }
+        }
+        .None => {
+            if target is .Some(_) {
+                target = .None
+            }
+        }
+    }
+}
+
+priv fn write_background(mut target: SceneBackground, background: sf_core.Background, camera: Camera, time: f64) {
+    target.kind = background.kind
+    assign_string(mut target.from, background.from)
+    assign_string(mut target.to, background.to)
+    target.angle = background.angle * std.f64.PI / 180.0
+    target.preset = background_preset_index(background.preset)
+    target.radial = background.gradient == .Some(sf_core.GradientMode.Radial)
+    let is_media = background.kind == sf_core.BackgroundType.Image || background.kind == sf_core.BackgroundType.Video
+    if is_media {
+        if background.asset_id is .Some(_) {
+            assign_option_str(mut target.asset_id, background.asset_id)
+        } else {
+            assign_option_str(mut target.asset_id, background.url)
+        }
+    } else if target.asset_id is .Some(_) {
+        target.asset_id = .None
+    }
+    target.source_time = match (background.kind, background.duration) {
+        (.Video, .Some(dur)) if dur > 0.0 => std.f64.rem_euclid(time, dur),
+        _ => 0.0,
+    }
+    let bx = if camera.bg_offset_x.is_finite() { camera.bg_offset_x } else { 0.0 }
+    let by = if camera.bg_offset_y.is_finite() { camera.bg_offset_y } else { 0.0 }
+    let bb = if camera.bg_blur_boost.is_finite() { camera.bg_blur_boost } else { 0.0 }
+    target.parallax_x = clamp(bx, -0.25, 0.25)
+    target.parallax_y = clamp(by, -0.25, 0.25)
+    target.parallax_scale = if camera.bg_scale.is_finite() && camera.bg_scale > EPSILON {
+        clamp(camera.bg_scale, 0.5, 1.5)
+    } else {
+        1.0
+    }
+    target.blur_boost = clamp(bb, 0.0, 1.0)
+    target.blur = clamp(clamp(background.blur, 0.0, 100.0) + target.blur_boost * 20.0, 0.0, 100.0)
+}
+
+priv fn write_placement(
+    mut out: ClipPlacement,
+    clip: sf_core.Clip,
+    time: f64,
+    use_keyframes: bool,
+    padding: Option<f64>,
+    camera: Camera,
+    canvas_width: f64,
+    canvas_height: f64,
+    apply_camera: bool,
+) -> f64 {
+    let tr = clip.transform
+    let has_scale_kf = use_keyframes && clip.keyframes.scale is .Some(_)
+    let raw_scale = if has_scale_kf {
+        eval_clip_scale_kf(clip, time, tr.scale)
+    } else {
+        tr.scale
+    }
+    let base_scale = if has_scale_kf { std.f64.max(raw_scale, EPSILON) } else { raw_scale }
+    let top_left_x = if use_keyframes && clip.keyframes.x is .Some(_) {
+        eval_clip_x_kf(clip, time, tr.x)
+    } else {
+        tr.x
+    }
+    let top_left_y = if use_keyframes && clip.keyframes.y is .Some(_) {
+        eval_clip_y_kf(clip, time, tr.y)
+    } else {
+        tr.y
+    }
+    let width = std.f64.max(tr.width * base_scale, 1.0)
+    let height = std.f64.max(tr.height * base_scale, 1.0)
+    out.x = top_left_x + tr.width / 2.0 - width / 2.0
+    out.y = top_left_y + tr.height / 2.0 - height / 2.0
+    out.width = width
+    out.height = height
+    out.rotation = tr.rotation * std.f64.PI / 180.0
+    out.opacity = clamp(tr.opacity, 0.0, 1.0)
+    out.radius = std.f64.max(tr.radius * base_scale, 0.0)
+    let pad = padding_scale(padding)
+    if pad != 1.0 {
+        let px = canvas_width / 2.0
+        let py = canvas_height / 2.0
+        out.x = px + (out.x - px) * pad
+        out.y = py + (out.y - py) * pad
+        out.width = out.width * pad
+        out.height = out.height * pad
+        out.radius = out.radius * pad
+    }
+    if !apply_camera {
+        return base_scale * pad
+    }
+    let cs = camera.scale
+    let mapped_x = canvas_width / 2.0 + (out.x + out.width / 2.0 - camera.center_x) * cs
+    let mapped_y = canvas_height / 2.0 + (out.y + out.height / 2.0 - camera.center_y) * cs
+    out.x = mapped_x - out.width * cs / 2.0
+    out.y = mapped_y - out.height * cs / 2.0
+    out.width = out.width * cs
+    out.height = out.height * cs
+    out.radius = out.radius * cs
+    if camera.window_offset_x.is_finite() {
+        out.x = out.x + camera.window_offset_x * canvas_width
+    }
+    if camera.window_offset_y.is_finite() {
+        out.y = out.y + camera.window_offset_y * canvas_height
+    }
+    base_scale * pad * cs
+}
+
+priv fn write_layer(
+    mut layer: SceneLayer,
+    clip: sf_core.Clip,
+    time: f64,
+    use_keyframes: bool,
+    padding: Option<f64>,
+    camera: Camera,
+    canvas_width: f64,
+    canvas_height: f64,
+    mut mask_scratch: MaskResolution,
+    apply_camera: bool,
+) {
+    let placement = ClipPlacement.default()
+    let transform_scale = write_placement(
+        mut placement,
+        clip,
+        time,
+        use_keyframes,
+        padding,
+        camera,
+        canvas_width,
+        canvas_height,
+        apply_camera,
+    )
+    layer.x = placement.x
+    layer.y = placement.y
+    layer.width = placement.width
+    layer.height = placement.height
+    layer.rotation = placement.rotation
+    layer.radius = placement.radius
+    layer.opacity = placement.opacity
+    assign_string(mut layer.id, clip.id)
+    let aid = match clip.media_id {
+        .Some(id) => id,
+        .None => clip.id,
+    }
+    assign_string(mut layer.asset_id, aid)
+    layer.source_time = if clip.kind == sf_core.ClipKind.Image {
+        0.0
+    } else {
+        std.f64.max(sf_core.timeline_to_source(clip, time), 0.0)
+    }
+    match clip.crop {
+        .Some(c) => {
+            layer.crop_x = clamp(c.x, 0.0, 1.0)
+            layer.crop_y = clamp(c.y, 0.0, 1.0)
+            layer.crop_width = clamp(c.width, 0.0, 1.0)
+            layer.crop_height = clamp(c.height, 0.0, 1.0)
+        }
+        .None => {
+            layer.crop_x = 0.0
+            layer.crop_y = 0.0
+            layer.crop_width = 1.0
+            layer.crop_height = 1.0
+        }
+    }
+    let short_side = std.f64.min(layer.width, layer.height)
+    let sh_op = match clip.shadow {
+        .Some(s) => s.opacity ?? 0.35,
+        .None => 0.35,
+    }
+    let sh_blur = match clip.shadow {
+        .Some(s) => s.blur ?? std.f64.min(short_side * 0.06, 80.0),
+        .None => std.f64.min(short_side * 0.06, 80.0),
+    }
+    let sh_oy = match clip.shadow {
+        .Some(s) => s.offset_y ?? (short_side * 0.02),
+        .None => short_side * 0.02,
+    }
+    layer.shadow_opacity = clamp(sh_op, 0.0, 1.0)
+    layer.shadow_blur = std.f64.max(sh_blur, 0.0)
+    layer.shadow_offset_y = sh_oy
+    if apply_camera {
+        let sox = if camera.shadow_offset_x.is_finite() { camera.shadow_offset_x } else { 0.0 }
+        let soy = if camera.shadow_offset_y.is_finite() { camera.shadow_offset_y } else { 0.0 }
+        let sl = if camera.shadow_lift.is_finite() { camera.shadow_lift } else { 0.0 }
+        let wl = if camera.window_lift.is_finite() { camera.window_lift } else { 0.0 }
+        layer.shadow_offset_x = sox * short_side
+        layer.shadow_offset_y = layer.shadow_offset_y + soy * short_side
+        layer.shadow_lift = clamp(std.f64.max(sl, wl * 0.5), 0.0, 1.0)
+    } else {
+        layer.shadow_offset_x = 0.0
+        layer.shadow_lift = 0.0
+    }
+    let shape = match clip.mask {
+        .Some(m) => m.shape,
+        .None => sf_core.MaskShape.Rounded,
+    }
+    mask_scratch.shape = shape
+    mask_scratch.previous = shape
+    mask_scratch.morph = 0.0
+    layer.mask_kind = mask_kind_index(shape)
+    layer.mask_next_kind = mask_kind_index(shape)
+    layer.mask_morph = 0.0
+    let mask_rad_opt: Option<f64> = match clip.mask {
+        .Some(m) => m.radius,
+        .None => .None,
+    }
+    layer.mask_radius = match mask_rad_opt {
+        .Some(r) => r * transform_scale,
+        .None if shape == sf_core.MaskShape.Square => short_side * 0.18,
+        .None => layer.radius,
+    }
+    let mask_feather_raw = match clip.mask {
+        .Some(m) => m.feather ?? 1.5,
+        .None => 1.5,
+    }
+    layer.mask_feather = std.f64.max(mask_feather_raw * transform_scale, 0.75)
+    let is_webcam = clip.kind == sf_core.ClipKind.Webcam
+    let bw_raw = match clip.mask {
+        .Some(m) => m.border_width ?? 0.0,
+        .None => 0.0,
+    }
+    layer.border_width = if is_webcam { 0.0 } else { std.f64.max(bw_raw * transform_scale, 0.0) }
+    match clip.mask {
+        .Some(m) => match m.border_color {
+            .Some(bc) => assign_string(mut layer.border_color, bc),
+            .None => assign_string(mut layer.border_color, "#ffffff"),
+        }
+        .None => assign_string(mut layer.border_color, "#ffffff"),
+    }
+    let frame_kind: Option<sf_core.DeviceFrameKind> = match clip.frame {
+        .Some(fr) => .Some(fr.kind),
+        .None => .None,
+    }
+    layer.frame = device_frame_index(frame_kind)
+    layer.frame_pad = frame_pad_for(frame_kind, layer.width, layer.height)
+    match clip.frame {
+        .Some(fr) => match fr.color {
+            .Some(fc) => assign_string(mut layer.frame_color, fc),
+            .None => assign_string(mut layer.frame_color, "#0b0f14"),
+        }
+        .None => assign_string(mut layer.frame_color, "#0b0f14"),
+    }
+    let blur = is_webcam && clip.effects.background_blur_enabled()
+    layer.matte = blur
+    layer.background_blur = blur
+    layer.is_webcam = is_webcam
+    layer.background_blur_strength = clamp(clip.effects.background_blur_strength_value(), 0.0, 1.0)
+    layer.matte_softness = clamp(clip.effects.matte_softness ?? 0.35, 0.0, 1.0)
+    layer.cursor_style = clip.effects.cursor_style ?? sf_core.CursorStyle.Precise
+    layer.cursor_size = clamp(clip.effects.cursor_size ?? 1.0, 0.2, 4.0)
+    if apply_camera {
+        layer.tilt_x = camera.tilt_x
+        layer.tilt_y = camera.tilt_y
+        layer.tilt_z = camera.tilt_z
+        let long_side = std.f64.max(layer.width, layer.height)
+        layer.perspective = if camera.perspective > EPSILON && long_side > EPSILON {
+            camera.perspective * long_side
+        } else {
+            0.0
+        }
+    } else {
+        layer.tilt_x = 0.0
+        layer.tilt_y = 0.0
+        layer.tilt_z = 0.0
+        layer.perspective = 0.0
+    }
+}
+
+priv fn has_webcam_at(project: sf_core.Project, time: f64) -> bool {
+    let tracks = project.tracks.view_of()
+    for track in tracks {
+        if track.kind != sf_core.TrackKind.Video || track.muted {
+            continue
+        }
+        let clips = track.clips.view_of()
+        for ci in 0..clips.len() {
+            let clip = clips[ci]
+            if clip.kind == sf_core.ClipKind.Webcam && clip.transform.opacity > 0.0 {
+                if clip_fades_at_idx(clips, ci, time).0 > 0.0 {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn resolve_camera_focus_target(
+    project: sf_core.Project,
+    time: f64,
+    source_idx: Option<(u64, u64)>,
+    camera: Camera,
+    mut scratch: SceneLayer,
+    mut mask_scratch: MaskResolution,
+) -> CameraFocusTarget {
+    let cw = std.num.max(project.canvas.width, 1).to_f64()
+    let ch = std.num.max(project.canvas.height, 1).to_f64()
+    let tracks = project.tracks.view_of()
+    for ti in 0..tracks.len() {
+        let track = tracks[ti]
+        if track.kind != sf_core.TrackKind.Video || track.muted {
+            continue
+        }
+        let clips = track.clips.view_of()
+        for ci in 0..clips.len() {
+            let clip = clips[ci]
+            let is_screen_or_vid = clip.kind == sf_core.ClipKind.Screen || clip.kind == sf_core.ClipKind.Video
+            if !is_screen_or_vid || clip.transform.opacity <= 0.0 {
+                continue
+            }
+            if clip_fades_at_idx(clips, ci, time).0 <= 0.0 {
+                continue
+            }
+            let has_next = ci + 1 < clips.len()
+            let layer_time = held_end_sample_time(clip, has_next, time)
+            let use_keyframes = match source_idx {
+                .Some((sti, sci)) => project.tracks[sti].clips[sci].id != clip.id,
+                .None => true,
+            }
+            write_layer(
+                mut scratch,
+                clip,
+                layer_time,
+                use_keyframes,
+                project.background.padding,
+                camera,
+                cw,
+                ch,
+                mut mask_scratch,
+                true,
+            )
+            return CameraFocusTarget {
+                x: scratch.x,
+                y: scratch.y,
+                width: scratch.width,
+                height: scratch.height,
+                radius: scratch.radius,
+                mask_kind: scratch.mask_kind,
+                mask_radius: scratch.mask_radius,
+                shadow_opacity: scratch.shadow_opacity,
+                shadow_blur: scratch.shadow_blur,
+                shadow_offset_x: scratch.shadow_offset_x,
+                shadow_offset_y: scratch.shadow_offset_y,
+                shadow_lift: scratch.shadow_lift,
+            }
+        }
+    }
+    let sc = padding_scale(project.background.padding)
+    let width = cw * sc
+    let height = ch * sc
+    let short_side = std.f64.min(width, height)
+    CameraFocusTarget {
+        x: (cw - width) / 2.0,
+        y: (ch - height) / 2.0,
+        width,
+        height,
+        radius: CAMERA_FOCUS_FALLBACK_RADIUS,
+        mask_kind: mask_kind_index(sf_core.MaskShape.Rounded),
+        mask_radius: CAMERA_FOCUS_FALLBACK_RADIUS,
+        shadow_opacity: 0.35,
+        shadow_blur: std.f64.min(short_side * 0.06, 80.0),
+        shadow_offset_x: 0.0,
+        shadow_offset_y: short_side * 0.02,
+        shadow_lift: 0.0,
+    }
+}
+
+priv fn ensure_layer_slot(mut layers: Vec<SceneLayer>, index: u64) {
+    if index >= layers.len() {
+        layers.push(SceneLayer.default())
+    }
+}
+
+/// Copies the placed rectangle out of a rendered layer, for selection handles and snapping.
+pub fn write_scene_layer_placement(mut out: ClipPlacement, layer: SceneLayer) {
+    out.x = layer.x
+    out.y = layer.y
+    out.width = layer.width
+    out.height = layer.height
+    out.rotation = layer.rotation
+    out.radius = layer.radius
+    out.opacity = layer.opacity
+}
+
+// -- SceneBuilder (pre-allocated pools, zero steady-state heap allocations) -------------------
+
+/// Reusable, allocation-stable scene builder (keep one per preview/export run;
+/// steady-state `build` / `build_into` does not allocate).
+pub struct SceneBuilder {
+    pub scene: Scene,
+    pub mask_scratch: MaskResolution,
+    pub focus_scratch: SceneLayer,
+    pub focus_mask: MaskResolution,
+    pub blur_pool: Vec<BlurSample>,
+    pub caption_pool: Vec<CaptionBlock>,
+    pub keystroke_pool: Vec<KeystrokeChipLayout>,
+}
+
+/// Creates a builder sized for a project canvas with pre-allocated pools.
+pub fn SceneBuilder.new(width: u32, height: u32) -> SceneBuilder {
+    let sc = Scene.default()
+    sc.width = width
+    sc.height = height
+    SceneBuilder {
+        scene: sc,
+        mask_scratch: MaskResolution.default(),
+        focus_scratch: SceneLayer.default(),
+        focus_mask: MaskResolution.default(),
+        blur_pool: Vec.with_capacity<BlurSample>(MAX_BLUR_BLOCKS),
+        caption_pool: Vec.with_capacity<CaptionBlock>(8),
+        keystroke_pool: Vec.with_capacity<KeystrokeChipLayout>(8),
+    }
+}
+
+/// Resizes the canvas and clears the pooled slots without dropping capacity.
+pub fn SceneBuilder.resize(mut sb: SceneBuilder, width: u32, height: u32) {
+    sb.scene.width = width
+    sb.scene.height = height
+    sb.scene.layers.clear()
+    sb.scene.layer_count = 0
+    sb.blur_pool.clear()
+    sb.caption_pool.clear()
+    sb.keystroke_pool.clear()
+}
+
+/// Builds the scene for one timeline time in place with zero steady-state heap allocations.
+pub fn SceneBuilder.build_into(
+    mut sb: SceneBuilder,
+    project: sf_core.Project,
+    time: f64,
+    options: BuildSceneOptions,
+) {
+    let cw_u32 = std.num.max(project.canvas.width, 1)
+    let ch_u32 = std.num.max(project.canvas.height, 1)
+    let cw = cw_u32.to_f64()
+    let ch = ch_u32.to_f64()
+    sb.scene.width = cw_u32
+    sb.scene.height = ch_u32
+    sb.scene.time = time
+    sb.scene.layer_count = 0
+    sb.scene.blackout = 0.0
+    sb.scene.motion_blur = 0.0
+    sb.scene.cursor_enabled = false
+    sb.scene.lens = SceneLens.default()
+    sb.blur_pool.clear()
+    sb.caption_pool.clear()
+    sb.keystroke_pool.clear()
+
+    let source_idx: Option<(u64, u64)> = if options.camera is .None && options.use_keyframe_camera {
+        select_camera_clip_indices(project, time)
+    } else {
+        .None
+    }
+
+    match options.camera {
+        .Some(explicit) => {
+            sb.scene.camera = explicit
+            sb.scene.camera.scale = std.f64.max(explicit.scale, EPSILON)
+        }
+        .None => {
+            if !options.use_keyframe_camera {
+                write_camera(mut sb.scene.camera, .None, time, cw, ch, .None)
+            } else {
+                let frame_seconds = 1.0 / std.f64.max(project.canvas.fps, 1.0)
+                let prev_time: Option<f64> = if time > 0.0 {
+                    .Some(std.f64.max(time - frame_seconds, 0.0))
+                } else {
+                    .None
+                }
+                match source_idx {
+                    .Some((sti, sci)) => {
+                        write_camera_from_clip(
+                            mut sb.scene.camera,
+                            project.tracks[sti].clips[sci],
+                            time,
+                            cw,
+                            ch,
+                            prev_time,
+                        )
+                    }
+                    .None => write_camera(mut sb.scene.camera, .None, time, cw, ch, prev_time),
+                }
+            }
+        }
+    }
+
+    let fx = sb.scene.camera.center_x
+    let fy = sb.scene.camera.center_y
+    write_background(mut sb.scene.background, project.background, sb.scene.camera, time)
+    write_lens(mut sb.scene.lens, sb.scene.camera, cw, ch, fx, fy)
+    write_spotlight(mut sb.scene.spotlight, options.spotlight, sb.scene.camera, cw, ch, fx, fy)
+
+    let focus_weight = camera_focus_weight_at(project.camera_focus.view_of(), time)
+    let focus_target: Option<CameraFocusTarget> = if focus_weight > 0.0 && has_webcam_at(project, time) {
+        .Some(resolve_camera_focus_target(
+            project,
+            time,
+            source_idx,
+            sb.scene.camera,
+            mut sb.focus_scratch,
+            mut sb.focus_mask,
+        ))
+    } else {
+        .None
+    }
+
+    let padding = project.background.padding
+    let count: u64 = 0
+    let tracks = project.tracks.view_of()
+    let track_count = tracks.len()
+    for pass_i in 0..2 {
+        let webcam_pass = pass_i == 1
+        for rev_i in 0..track_count {
+            let ti = track_count - 1 - rev_i
+            let track = tracks[ti]
+            if track.kind != sf_core.TrackKind.Video || track.muted {
+                continue
+            }
+            let clips = track.clips.view_of()
+            for ci in 0..clips.len() {
+                let clip = clips[ci]
+                if clip.kind == sf_core.ClipKind.Audio {
+                    continue
+                }
+                let is_wc = clip.kind == sf_core.ClipKind.Webcam
+                if is_wc != webcam_pass {
+                    continue
+                }
+                let (alpha, blackout) = clip_fades_at_idx(clips, ci, time)
+                if alpha <= 0.0 {
+                    continue
+                }
+                let use_keyframes = match source_idx {
+                    .Some((sti, sci)) => project.tracks[sti].clips[sci].id != clip.id,
+                    .None => true,
+                }
+                ensure_layer_slot(mut sb.scene.layers, count)
+                let has_next = ci + 1 < clips.len()
+                let layer_time = held_end_sample_time(clip, has_next, time)
+                write_layer(
+                    mut sb.scene.layers[count],
+                    clip,
+                    layer_time,
+                    use_keyframes,
+                    padding,
+                    sb.scene.camera,
+                    cw,
+                    ch,
+                    mut sb.mask_scratch,
+                    !is_wc,
+                )
+                sb.scene.layers[count].opacity = clamp(sb.scene.layers[count].opacity * alpha, 0.0, 1.0)
+                if focus_target is .Some(target) {
+                    apply_camera_focus(mut sb.scene.layers[count], is_wc, focus_weight, cw, ch, target)
+                }
+                if sb.scene.layers[count].opacity <= 0.0 {
+                    continue
+                }
+                let cursor_visible = clip.effects.cursor_visible()
+                if cursor_visible {
+                    sb.scene.cursor_enabled = true
+                }
+                sb.scene.blackout = std.f64.max(sb.scene.blackout, blackout)
+                let authored = if clip.effects.motion_blur.is_finite() { clip.effects.motion_blur } else { 0.0 }
+                let mb = if cursor_visible && authored <= 0.0 {
+                    DEFAULT_CURSOR_MOTION_BLUR
+                } else {
+                    clamp(authored, 0.0, 1.0)
+                }
+                sb.scene.motion_blur = std.f64.max(sb.scene.motion_blur, mb)
+                count += 1
+            }
+        }
+    }
+    sb.scene.layer_count = count
+}
+
+/// Builds the scene and returns a view into the builder's internal scene slot.
+pub fn SceneBuilder.build(
+    mut sb: SceneBuilder,
+    project: sf_core.Project,
+    time: f64,
+    options: BuildSceneOptions,
+) -> view Scene {
+    sb.build_into(project, time, options)
+    sb.scene
+}
+
+/// Builds a scene without keeping the builder around. Used by export and thumbnails.
+pub fn build_scene(project: sf_core.Project, time: f64, options: BuildSceneOptions) -> Scene {
+    let builder = SceneBuilder.new(project.canvas.width, project.canvas.height)
+    builder.build_into(project, time, options)
+    builder.scene
+}
+
+/// Finds the scene layer for a clip id.
+pub fn find_scene_layer(scene: Scene, clip_id: str) -> Option<view SceneLayer> {
+    let active = scene.active_layers()
+    for i in 0..active.len() {
+        if active[i].id == clip_id {
+            return .Some(active[i])
+        }
+    }
+    .None
+}
+
+/// Maps a normalized cursor point into scene (project) pixels, through its layer's
+/// placed rect/crop/rotation/tilt when matched, else through the camera directly.
+pub fn cursor_scene_point(scene: Scene, x: f64, y: f64, clip_id: Option<str>) -> (f64, f64) {
+    let cx = clamp(x, 0.0, 1.0)
+    let cy = clamp(y, 0.0, 1.0)
+    if clip_id is .Some(id) {
+        if find_scene_layer(scene, id) is .Some(layer) {
+            let u = if layer.crop_width > EPSILON {
+                (cx - layer.crop_x) / layer.crop_width
+            } else {
+                cx
+            }
+            let v = if layer.crop_height > EPSILON {
+                (cy - layer.crop_y) / layer.crop_height
+            } else {
+                cy
+            }
+            let dx = (u - 0.5) * layer.width
+            let dy = (v - 0.5) * layer.height
+            let (sin_r, cos_r) = std.f64.sin_cos(layer.rotation)
+            return project_tilt_point_with_roll(
+                layer.x + layer.width * 0.5,
+                layer.y + layer.height * 0.5,
+                dx * cos_r - dy * sin_r,
+                dx * sin_r + dy * cos_r,
+                layer.tilt_x,
+                layer.tilt_y,
+                layer.tilt_z,
+                layer.perspective,
+            )
+        }
+    }
+    let camera = scene.camera
+    let sw = scene.width.to_f64()
+    let sh = scene.height.to_f64()
+    let flat_x = sw * 0.5 + (cx * sw - camera.center_x) * camera.scale
+    let flat_y = sh * 0.5 + (cy * sh - camera.center_y) * camera.scale
+    let long_side = std.f64.max(sw, sh)
+    let persp = if camera.perspective > 0.0 { camera.perspective * long_side } else { 0.0 }
+    project_tilt_point_with_roll(
+        sw * 0.5,
+        sh * 0.5,
+        flat_x - sw * 0.5,
+        flat_y - sh * 0.5,
+        camera.tilt_x,
+        camera.tilt_y,
+        camera.tilt_z,
+        persp,
+    )
+}
+
+/// Writes the placed rectangle of a rendered layer into `out`.
+/// Returns `false` while the clip is not visible in that frame.
+pub fn write_clip_placement(scene: Scene, clip_id: str, mut out: ClipPlacement) -> bool {
+    let .Some(layer) = find_scene_layer(scene, clip_id) else { return false }
+    write_scene_layer_placement(mut out, layer)
+    true
+}

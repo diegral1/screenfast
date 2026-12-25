@@ -1,0 +1,389 @@
+namespace sf_render
+
+// Background kind constants
+pub const BG_SOLID: i32 = 0
+pub const BG_LINEAR_GRAD: i32 = 1
+pub const BG_RADIAL_GRAD: i32 = 2
+pub const BG_IMAGE: i32 = 3
+pub const BG_PRESET: i32 = 4
+
+// Background preset constants
+pub const PRESET_AURORA: i32 = 0
+pub const PRESET_MESH: i32 = 1
+pub const PRESET_WAVES: i32 = 2
+pub const PRESET_PLASMA: i32 = 3
+pub const PRESET_SUNSET: i32 = 4
+pub const PRESET_SILK: i32 = 5
+
+// Mask shape constants
+pub const MASK_ROUNDED: i32 = 0
+pub const MASK_CIRCLE: i32 = 1
+pub const MASK_SQUARE: i32 = 2
+pub const MASK_RECT: i32 = 3
+pub const MASK_FULL: i32 = 4
+
+// Device frame chrome constants
+pub const FRAME_NONE: i32 = 0
+pub const FRAME_MACOS: i32 = 1
+pub const FRAME_BROWSER: i32 = 2
+pub const FRAME_LAPTOP: i32 = 3
+pub const FRAME_PHONE: i32 = 4
+
+// Backend kind constants
+pub const BACKEND_SOFTWARE: i32 = 0
+pub const BACKEND_WGPU_VULKAN: i32 = 1
+
+@repr(C) @derive(Copy)
+pub struct GpuBackground {
+    pub kind: i32 = 0
+    pub preset: i32 = 0
+    pub color_from: [f32; 4] = [0.0, 0.0, 0.0, 1.0]
+    pub color_to: [f32; 4] = [0.0, 0.0, 0.0, 1.0]
+    pub angle: f32 = 0.0
+    pub blur: f32 = 0.0
+    pub padding: f32 = 0.0
+    pub time_s: f32 = 0.0
+    pub parallax_x: f32 = 0.0
+    pub parallax_y: f32 = 0.0
+    pub parallax_scale: f32 = 1.0
+    pub image_slot: i32 = -1
+}
+
+@repr(C) @derive(Copy)
+pub struct GpuLayer {
+    pub asset_slot: i32 = 0
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+    pub u0: f32 = 0.0
+    pub v0: f32 = 0.0
+    pub u1: f32 = 1.0
+    pub v1: f32 = 1.0
+    pub opacity: f32 = 1.0
+    pub radius: f32 = 0.0
+    pub rotation: f32 = 0.0
+    pub mask_shape: i32 = 0
+    pub mask_feather: f32 = 0.0
+    pub shadow_opacity: f32 = 0.0
+    pub shadow_blur: f32 = 0.0
+    pub shadow_offset_x: f32 = 0.0
+    pub shadow_offset_y: f32 = 0.0
+    pub tilt_pitch: f32 = 0.0
+    pub tilt_yaw: f32 = 0.0
+    pub tilt_roll: f32 = 0.0
+    pub tilt_perspective: f32 = 0.0
+    pub frame_kind: i32 = 0
+    pub matte_slot: i32 = -1
+    pub matte_softness: f32 = 0.0
+    pub is_webcam: i32 = 0
+    pub frame_pad: f32 = 0.0
+    pub frame_color: [f32; 4] = [0.12, 0.13, 0.16, 1.0]
+    pub border_width: f32 = 0.0
+    pub border_color: [f32; 4] = [1.0, 1.0, 1.0, 0.2]
+}
+
+@repr(C) @derive(Copy)
+pub struct GpuCursor {
+    pub visible: i32 = 0
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub size: f32 = 32.0
+    pub opacity: f32 = 1.0
+    pub style: i32 = 0
+    pub shape: i32 = 0
+    pub ripple_progress: f32 = 0.0
+    pub ripple_opacity: f32 = 0.0
+    pub blur_strength: f32 = 0.0
+    pub blur_angle: f32 = 0.0
+}
+
+@repr(C) @derive(Copy)
+pub struct GpuPost {
+    pub fade_to_black: f32 = 0.0
+    pub motion_blur_x: f32 = 0.0
+    pub motion_blur_y: f32 = 0.0
+    pub spotlight_strength: f32 = 0.0
+    pub spotlight_x: f32 = 0.0
+    pub spotlight_y: f32 = 0.0
+    pub spotlight_radius: f32 = 0.0
+    pub spotlight_feather: f32 = 40.0
+    pub lens_distortion: f32 = 0.0
+    pub lens_vignette: f32 = 0.0
+    pub lens_cx: f32 = 0.5
+    pub lens_cy: f32 = 0.5
+}
+
+@repr(C) @derive(Copy)
+pub struct GpuBlurBlock {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+    pub strength: f32 = 0.0
+    pub feather: f32 = 8.0
+    pub radius: f32 = 0.0
+    pub rotation: f32 = 0.0
+}
+
+@repr(C) @derive(Copy)
+pub struct GpuFrameStats {
+    pub cpu_ms: f64 = 0.0
+    pub gpu_ms: f64 = -1.0
+    pub draw_calls: u32 = 0
+    pub textures_uploaded: u32 = 0
+    pub backend_kind: i32 = 0
+    pub reserved: i32 = 0
+}
+
+pub fn GpuBackground.solid(r: f32, g: f32, b: f32, a: f32) -> GpuBackground {
+    GpuBackground {
+        kind: BG_SOLID
+        color_from: [r, g, b, a]
+        color_to: [r, g, b, a]
+        ..GpuBackground {}
+    }
+}
+
+pub fn GpuBackground.linear(from: [f32; 4], to: [f32; 4], angle_rad: f32) -> GpuBackground {
+    GpuBackground {
+        kind: BG_LINEAR_GRAD
+        color_from: from
+        color_to: to
+        angle: angle_rad
+        ..GpuBackground {}
+    }
+}
+
+pub fn GpuBackground.radial(from: [f32; 4], to: [f32; 4]) -> GpuBackground {
+    GpuBackground {
+        kind: BG_RADIAL_GRAD
+        color_from: from
+        color_to: to
+        ..GpuBackground {}
+    }
+}
+
+pub fn GpuBackground.preset(preset: i32, from: [f32; 4], to: [f32; 4], time_s: f32) -> GpuBackground {
+    GpuBackground {
+        kind: BG_PRESET
+        preset: preset
+        color_from: from
+        color_to: to
+        time_s: time_s
+        ..GpuBackground {}
+    }
+}
+
+pub fn GpuPost.none() -> GpuPost { GpuPost {} }
+pub fn GpuCursor.hidden() -> GpuCursor { GpuCursor {} }
+
+pub extern service GpuRaw {
+    fn probe() -> i32 = "sf_gpu_probe"
+    fn set_force_software(force: i32) = "sf_gpu_set_force_software"
+    fn create(width: u32, height: u32) -> u64 = "sf_gpu_create"
+    fn destroy(handle: u64) = "sf_gpu_destroy"
+    fn resize(handle: u64, width: u32, height: u32) -> i32 = "sf_gpu_resize"
+    fn backend_kind(handle: u64) -> i32 = "sf_gpu_backend_kind"
+    fn has_timestamps(handle: u64) -> i32 = "sf_gpu_has_timestamps"
+    fn adapter_name(handle: u64, mut out: [u8]) -> u64 = "sf_gpu_adapter_name"
+    fn upload_texture(
+        handle: u64,
+        slot: u32,
+        frame_key: u64,
+        w: u32,
+        h: u32,
+        rgba: [u8]
+    ) -> i32 = "sf_gpu_upload_texture"
+    fn render(
+        handle: u64,
+        bg: GpuBackground,
+        layers: [GpuLayer],
+        post: GpuPost,
+        cursor: GpuCursor,
+        blurs: [GpuBlurBlock],
+        measure_gpu: i32,
+        mut out_stats: GpuFrameStats
+    ) -> i32 = "sf_gpu_render"
+    fn submit_only(
+        handle: u64,
+        bg: GpuBackground,
+        layers: [GpuLayer],
+        post: GpuPost,
+        cursor: GpuCursor,
+        blurs: [GpuBlurBlock],
+        measure_gpu: i32,
+        mut out_stats: GpuFrameStats
+    ) -> i32 = "sf_gpu_submit_only"
+    fn wait(handle: u64) -> i32 = "sf_gpu_wait"
+    fn readback_rgba(handle: u64, mut out: [u8]) -> i32 = "sf_gpu_readback_rgba"
+}
+
+@derive(Copy, Show)
+pub enum RenderError {
+    InitFailed { width: u32, height: u32 }
+    ResizeFailed { width: u32, height: u32 }
+    UploadFailed { slot: u32 }
+    RenderFailed
+    ReadbackFailed
+}
+
+pub fn gpu_probe() -> i32 needs { GpuRaw } {
+    GpuRaw.probe()
+}
+
+pub fn set_force_software(force: bool) needs { GpuRaw } {
+    let flag: i32 = if force { 1 } else { 0 }
+    GpuRaw.set_force_software(flag)
+}
+
+pub linear struct Compositor {
+    priv handle: u64
+    priv width: u32
+    priv height: u32
+}
+
+pub fn Compositor.new(width: u32, height: u32) -> Compositor needs { GpuRaw } fails { RenderError } {
+    let h = GpuRaw.create(width, height)
+    if h == 0 {
+        fail .InitFailed { width, height }
+    }
+    Compositor { handle: h, width, height }
+}
+
+pub fn Compositor.width(c: Compositor) -> u32 { c.width }
+pub fn Compositor.height(c: Compositor) -> u32 { c.height }
+
+pub fn Compositor.backend_kind(c: Compositor) -> i32 needs { GpuRaw } {
+    GpuRaw.backend_kind(c.handle)
+}
+
+pub fn Compositor.has_timestamps(c: Compositor) -> bool needs { GpuRaw } {
+    GpuRaw.has_timestamps(c.handle) != 0
+}
+
+pub fn Compositor.backend_name(c: Compositor) -> str needs { GpuRaw } {
+    let buf: Vec<u8> = Vec.filled<u8>(256, 0)
+    let n = GpuRaw.adapter_name(c.handle, mut buf)
+    let clamped = if n > 256 { 256 } else { n }
+    let slice = buf.slice(0, clamped)
+    std.text.from_utf8(slice) ?? "unknown"
+}
+
+pub fn Compositor.resize(mut c: Compositor, width: u32, height: u32) needs { GpuRaw } fails { RenderError } {
+    if width == c.width && height == c.height {
+        return
+    }
+    let rc = GpuRaw.resize(c.handle, width, height)
+    if rc != 0 {
+        fail .ResizeFailed { width, height }
+    }
+    c.width = width
+    c.height = height
+}
+
+pub fn Compositor.upload_texture(
+    c: Compositor,
+    slot: u32,
+    frame_key: u64,
+    w: u32,
+    h: u32,
+    rgba: [u8]
+) -> bool needs { GpuRaw } fails { RenderError } {
+    let rc = GpuRaw.upload_texture(c.handle, slot, frame_key, w, h, rgba)
+    if rc < 0 {
+        fail .UploadFailed { slot }
+    }
+    rc > 0
+}
+
+pub fn Compositor.render(
+    c: Compositor,
+    bg: GpuBackground,
+    layers: [GpuLayer],
+    post: GpuPost,
+    cursor: GpuCursor,
+    blurs: [GpuBlurBlock]
+) -> GpuFrameStats needs { GpuRaw } fails { RenderError } {
+    let stats = GpuFrameStats {}
+    let rc = GpuRaw.render(c.handle, bg, layers, post, cursor, blurs, 0, mut stats)
+    if rc != 0 {
+        fail .RenderFailed
+    }
+    stats
+}
+
+pub fn Compositor.render_measured(
+    c: Compositor,
+    bg: GpuBackground,
+    layers: [GpuLayer],
+    post: GpuPost,
+    cursor: GpuCursor,
+    blurs: [GpuBlurBlock],
+    measure_gpu: bool
+) -> GpuFrameStats needs { GpuRaw } fails { RenderError } {
+    let stats = GpuFrameStats {}
+    let flag: i32 = if measure_gpu { 1 } else { 0 }
+    let rc = GpuRaw.render(c.handle, bg, layers, post, cursor, blurs, flag, mut stats)
+    if rc != 0 {
+        fail .RenderFailed
+    }
+    stats
+}
+
+pub fn Compositor.submit_only(
+    c: Compositor,
+    bg: GpuBackground,
+    layers: [GpuLayer],
+    post: GpuPost,
+    cursor: GpuCursor,
+    blurs: [GpuBlurBlock],
+    measure_gpu: bool
+) -> GpuFrameStats needs { GpuRaw } fails { RenderError } {
+    let stats = GpuFrameStats {}
+    let flag: i32 = if measure_gpu { 1 } else { 0 }
+    let rc = GpuRaw.submit_only(c.handle, bg, layers, post, cursor, blurs, flag, mut stats)
+    if rc != 0 {
+        fail .RenderFailed
+    }
+    stats
+}
+
+pub fn Compositor.wait(c: Compositor) needs { GpuRaw } fails { RenderError } {
+    if GpuRaw.wait(c.handle) != 0 {
+        fail .RenderFailed
+    }
+}
+
+pub fn Compositor.readback_rgba(c: Compositor, mut out: [u8]) needs { GpuRaw } fails { RenderError } {
+    let rc = GpuRaw.readback_rgba(c.handle, mut out)
+    if rc != 0 {
+        fail .ReadbackFailed
+    }
+}
+
+pub fn Compositor.close(move c: Compositor) needs { GpuRaw } {
+    let Compositor { handle, width: _, height: _ } = c
+    GpuRaw.destroy(handle)
+}
+
+// Adaptive preview resolution stepping: 1.0 / 0.85 / 0.7 / 0.55
+pub fn next_render_scale(frame_ms: f64, current: f64) -> f64 {
+    let tiers: [f64; 4] = [1.0, 0.85, 0.7, 0.55]
+    let idx: u64 = if current >= 0.925 {
+        0
+    } else if current >= 0.775 {
+        1
+    } else if current >= 0.625 {
+        2
+    } else {
+        3
+    }
+    if frame_ms > 18.0 && idx < 3 {
+        return tiers[idx + 1]
+    }
+    if frame_ms < 10.0 && idx > 0 {
+        return tiers[idx - 1]
+    }
+    tiers[idx]
+}

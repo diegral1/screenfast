@@ -1,0 +1,301 @@
+namespace sf_core
+
+priv struct HistoryEntry {
+    label: str,
+    snapshot: Project,
+}
+
+priv struct Transaction {
+    label: str,
+    snapshot: Project,
+    depth: u32,
+}
+
+/// Undo/redo stacks plus the open gesture transaction (cap `HISTORY_LIMIT = 100`).
+pub struct History {
+    priv past: Vec<HistoryEntry>,
+    priv future: Vec<HistoryEntry>,
+    priv tx: Option<Transaction>,
+}
+
+pub fn History.new() -> History {
+    History {
+        past: [],
+        future: [],
+        tx: .None,
+    }
+}
+
+pub fn History.clear(mut h: History) {
+    h.past.clear()
+    h.future.clear()
+    h.tx = .None
+}
+
+priv fn history_push(mut h: History, move entry: HistoryEntry) {
+    h.past.push(move entry)
+    if h.past.len() > HISTORY_LIMIT {
+        let drop_n = h.past.len() - HISTORY_LIMIT
+        let kept: Vec<HistoryEntry> = []
+        for i in drop_n..h.past.len() {
+            kept.push(h.past[i].clone())
+        }
+        h.past = kept
+    }
+}
+
+pub fn History.record(mut h: History, label: str, previous: Project) {
+    h.future.clear()
+    history_push(mut h, move HistoryEntry { label: label.clone(), snapshot: previous.clone() })
+}
+
+pub fn History.begin(mut h: History, label: str, snapshot: Project) {
+    match h.tx {
+        .Some(t) => {
+            let next_t = Transaction { label: t.label.clone(), snapshot: t.snapshot.clone(), depth: t.depth + 1 }
+            h.tx = .Some(next_t)
+        }
+        .None => {
+            h.tx = .Some(Transaction { label: label.clone(), snapshot: snapshot.clone(), depth: 1 })
+        }
+    }
+}
+
+/// Commits the outermost transaction as one undo entry.
+/// Returns `true` when the outermost transaction closed.
+pub fn History.commit(mut h: History, current: Project) -> bool {
+    match h.tx {
+        .None => false,
+        .Some(t) => {
+            if t.depth > 1 {
+                let next_t = Transaction { label: t.label.clone(), snapshot: t.snapshot.clone(), depth: t.depth - 1 }
+                h.tx = .Some(next_t)
+                false
+            } else {
+                let lbl = t.label.clone()
+                let snap = t.snapshot.clone()
+                h.tx = .None
+                if current != snap {
+                    h.future.clear()
+                    history_push(mut h, move HistoryEntry { label: lbl, snapshot: snap })
+                }
+                true
+            }
+        }
+    }
+}
+
+/// Cancels the open transaction and returns its starting snapshot.
+pub fn History.cancel(mut h: History) -> Option<Project> {
+    let snap: Option<Project> = match h.tx {
+        .Some(t) => .Some(t.snapshot.clone()),
+        .None => .None,
+    }
+    h.tx = .None
+    snap
+}
+
+pub fn History.in_transaction(h: History) -> bool {
+    h.tx.is_some()
+}
+
+/// Undoes the last entry. Inside a transaction this cancels the gesture instead.
+pub fn History.undo(mut h: History, mut current: Project) -> bool {
+    if h.tx is .Some(t) {
+        let snap = t.snapshot.clone()
+        h.tx = .None
+        current = snap
+        return true
+    }
+    if h.past.is_empty() {
+        return false
+    }
+    let entry = h.past.pop() ?? return false
+    h.future.push(HistoryEntry { label: entry.label, snapshot: current.clone() })
+    current = entry.snapshot
+    true
+}
+
+/// Redoes the last undone entry. Returns `false` inside a transaction.
+pub fn History.redo(mut h: History, mut current: Project) -> bool {
+    if h.tx.is_some() || h.future.is_empty() {
+        return false
+    }
+    let entry = h.future.pop() ?? return false
+    history_push(mut h, move HistoryEntry { label: entry.label, snapshot: current.clone() })
+    current = entry.snapshot
+    true
+}
+
+pub fn History.can_undo(h: History) -> bool {
+    h.tx.is_some() || !h.past.is_empty()
+}
+
+pub fn History.can_redo(h: History) -> bool {
+    !h.future.is_empty()
+}
+
+pub fn History.len(h: History) -> u64 {
+    h.past.len()
+}
+
+pub fn History.is_empty(h: History) -> bool {
+    h.past.is_empty()
+}
+
+/// Document store: project, undo history, transactions and closure-free subscriptions.
+pub struct Store {
+    priv doc: Project,
+    priv history: History,
+    priv selected: Option<str>,
+    priv rev: u64,
+    priv subs: Vec<Subscription>,
+    priv next_sub: u64,
+}
+
+pub fn Store.new(project: Project) -> Store {
+    Store {
+        doc: project.clone(),
+        history: History.new(),
+        selected: .None,
+        rev: 0,
+        subs: [],
+        next_sub: 1,
+    }
+}
+
+priv fn store_notify(mut s: Store) {
+    s.rev += 1
+    for sub in mut s.subs {
+        sub.ticks += 1
+    }
+}
+
+pub fn Store.project(s: Store) -> view Project {
+    s.doc
+}
+
+pub fn Store.project_cloned(s: Store) -> Project {
+    s.doc.clone()
+}
+
+pub fn Store.version(s: Store) -> u64 {
+    s.rev
+}
+
+pub fn Store.selected_clip(s: Store) -> Option<str> {
+    s.selected.clone()
+}
+
+pub fn Store.select_clip(mut s: Store, clip: Option<str>) {
+    if s.selected == clip {
+        return
+    }
+    s.selected = clip.clone()
+    store_notify(mut s)
+}
+
+/// Runs one edit command as a single undo entry. Returning `false` rolls back and skips history.
+pub fn Store.execute(mut s: Store, label: str, cmd: |mut Project| -> bool) -> bool {
+    let previous = s.doc.clone()
+    let candidate = s.doc.clone()
+    if !cmd(mut candidate) {
+        return false
+    }
+    s.doc = candidate
+    if !s.history.in_transaction() {
+        s.history.record(label, previous)
+    }
+    store_notify(mut s)
+    true
+}
+
+/// Replaces the current project with an already-built snapshot as one undo entry.
+pub fn Store.replace(mut s: Store, label: str, next: Project) -> bool {
+    if next == s.doc {
+        return false
+    }
+    let previous = s.doc.clone()
+    if !s.history.in_transaction() {
+        s.history.record(label, previous)
+    }
+    s.doc = next.clone()
+    store_notify(mut s)
+    true
+}
+
+pub fn Store.begin_transaction(mut s: Store, label: str) {
+    s.history.begin(label, s.doc.clone())
+}
+
+pub fn Store.commit_transaction(mut s: Store) {
+    if s.history.commit(s.doc) {
+        store_notify(mut s)
+    }
+}
+
+pub fn Store.cancel_transaction(mut s: Store) {
+    if s.history.cancel() is .Some(snap) {
+        s.doc = snap
+        store_notify(mut s)
+    }
+}
+
+pub fn Store.in_transaction(s: Store) -> bool {
+    s.history.in_transaction()
+}
+
+pub fn Store.undo(mut s: Store) -> bool {
+    if !s.history.undo(mut s.doc) {
+        return false
+    }
+    store_notify(mut s)
+    true
+}
+
+pub fn Store.redo(mut s: Store) -> bool {
+    if !s.history.redo(mut s.doc) {
+        return false
+    }
+    store_notify(mut s)
+    true
+}
+
+pub fn Store.can_undo(s: Store) -> bool {
+    s.history.can_undo()
+}
+
+pub fn Store.can_redo(s: Store) -> bool {
+    s.history.can_redo()
+}
+
+pub fn Store.history_len(s: Store) -> u64 {
+    s.history.len()
+}
+
+pub fn Store.load_project(mut s: Store, project: Project) {
+    s.doc = project.clone()
+    s.history.clear()
+    s.selected = .None
+    store_notify(mut s)
+}
+
+pub fn Store.subscribe(mut s: Store) -> u64 {
+    let id = s.next_sub
+    s.next_sub += 1
+    s.subs.push(Subscription { id, ticks: 0 })
+    id
+}
+
+pub fn Store.unsubscribe(mut s: Store, id: u64) {
+    s.subs.retain { sub => sub.id != id }
+}
+
+pub fn Store.sub_ticks(s: Store, id: u64) -> u64 {
+    for sub in s.subs {
+        if sub.id == id {
+            return sub.ticks
+        }
+    }
+    0
+}

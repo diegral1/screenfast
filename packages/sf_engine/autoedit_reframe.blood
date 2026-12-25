@@ -1,0 +1,145 @@
+namespace sf_engine.autoedit
+
+pub const REFRAME_STIFFNESS: f64 = 120.0
+pub const REFRAME_DAMPING: f64 = 22.0
+pub const REFRAME_MASS: f64 = 1.0
+
+@derive(Eq, Show)
+pub struct ReframeOptions {
+    pub target_aspect: f64 = 0.5625,
+    pub sample_rate: f64 = 60.0,
+    pub safe: f64 = 0.06,
+    pub dead_zone: f64 = 0.6,
+    pub stiffness: f64 = 120.0,
+    pub damping: f64 = 22.0,
+    pub mass: f64 = 1.0,
+    pub camera: Option<Vec<CameraKeyframe>> = .None,
+    pub end_time: Option<f64> = .None,
+}
+
+pub fn ReframeOptions.default() -> ReframeOptions {
+    ReframeOptions {
+        target_aspect: 9.0 / 16.0,
+        sample_rate: 60.0,
+        safe: 0.06,
+        dead_zone: 0.6,
+        stiffness: REFRAME_STIFFNESS,
+        damping: REFRAME_DAMPING,
+        mass: REFRAME_MASS,
+        camera: .None,
+        end_time: .None,
+    }
+}
+
+pub fn reframe_size(source_width: f64, source_height: f64, target_aspect: f64) -> (f64, f64) {
+    let w = positive_or(source_width, 1920.0)
+    let h = positive_or(source_height, 1080.0)
+    let source_aspect = w / h
+    let target = if target_aspect.is_finite() { max_f64(target_aspect, 0.01) } else { 9.0 / 16.0 }
+    if source_aspect >= target {
+        (target / source_aspect, 1.0)
+    } else {
+        (1.0, source_aspect / target)
+    }
+}
+
+priv fn safe_range(size: f64, safe: f64) -> (f64, f64) {
+    let lo = size * 0.5 + safe * size
+    let hi = 1.0 - size * 0.5 - safe * size
+    if lo <= hi { (lo, hi) } else { (size * 0.5, 1.0 - size * 0.5) }
+}
+
+priv fn nudge(focus: f64, target: f64, dead: f64) -> f64 {
+    if focus > target + dead {
+        focus - dead
+    } else if focus < target - dead {
+        focus + dead
+    } else {
+        target
+    }
+}
+
+pub fn plan_reframe(track: sf_core.TelemetryTrack, options: ReframeOptions) -> Vec<ReframeKeyframe> {
+    let duration = track_duration(track, options.end_time)
+    if duration <= 0.0 { return [] }
+    let rate = clamp(options.sample_rate, 10.0, 240.0)
+    let raw_count = (duration * rate).floor().to_u64() + 1
+    let count = if raw_count < 2 { 2 } else { raw_count }
+    let dt = 1.0 / rate
+    let (w, h) = reframe_size(track.width.to_f64(), track.height.to_f64(), options.target_aspect)
+    let (safe_x_min, safe_x_max) = safe_range(w, clamp01(options.safe))
+    let (safe_y_min, safe_y_max) = safe_range(h, clamp01(options.safe))
+    let dead_x = max_f64(options.dead_zone, 0.0) * w * 0.5
+    let dead_y = max_f64(options.dead_zone, 0.0) * h * 0.5
+    let path = build_cursor_path(track, CursorOptions.default())
+    let cursor = CursorSample.default()
+    let zoom = CameraPose.default()
+    let centre_x = spring_state(0.5)
+    let centre_y = spring_state(0.5)
+    let spring = SpringConfig { stiffness: options.stiffness, damping: options.damping, mass: options.mass }
+    let target_x = 0.5
+    let target_y = 0.5
+    let frames: Vec<ReframeKeyframe> = Vec.with_capacity(count)
+    for frame in 0..count {
+        let t = frame.to_f64() * dt
+        let focus_x = target_x
+        let focus_y = target_y
+        sample_cursor(path, t, mut cursor)
+        if cursor.visible {
+            focus_x = cursor.x
+            focus_y = cursor.y
+        }
+        if options.camera is .Some(cam) {
+            sample_camera_into(cam, t, mut zoom)
+            if zoom.scale > 1.02 {
+                focus_x = zoom.cx
+                focus_y = zoom.cy
+            }
+        }
+        target_x = clamp(nudge(focus_x, target_x, dead_x), safe_x_min, safe_x_max)
+        target_y = clamp(nudge(focus_y, target_y, dead_y), safe_y_min, safe_y_max)
+        spring_step(mut centre_x, target_x, dt, spring)
+        spring_step(mut centre_y, target_y, dt, spring)
+        let cx = clamp(centre_x.value, w * 0.5, 1.0 - w * 0.5)
+        let cy = clamp(centre_y.value, h * 0.5, 1.0 - h * 0.5)
+        frames.push(ReframeKeyframe { t, cx, cy, w, h })
+    }
+    frames
+}
+
+pub fn sample_reframe(keyframes: Vec<ReframeKeyframe>, t: f64) -> ReframeKeyframe {
+    if keyframes.is_empty() {
+        return ReframeKeyframe { t, cx: 0.5, cy: 0.5, w: 1.0, h: 1.0 }
+    }
+    let first = keyframes[0]
+    let last = keyframes[keyframes.len() - 1]
+    if t <= first.t {
+        return ReframeKeyframe { t, cx: first.cx, cy: first.cy, w: first.w, h: first.h }
+    }
+    if t >= last.t {
+        return ReframeKeyframe { t, cx: last.cx, cy: last.cy, w: last.w, h: last.h }
+    }
+    let lo: u64 = 0
+    let hi: u64 = keyframes.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if keyframes[mid].t <= t { lo = mid + 1 } else { hi = mid }
+    }
+    let idx = if lo == 0 { 0 } else { lo - 1 }
+    let before = keyframes[idx]
+    let nxt = if idx + 1 < keyframes.len() { idx + 1 } else { keyframes.len() - 1 }
+    let after = keyframes[nxt]
+    let span = after.t - before.t
+    let alpha = if span > 0.0 { clamp01((t - before.t) / span) } else { 0.0 }
+    ReframeKeyframe {
+        t,
+        cx: lerp(before.cx, after.cx, alpha),
+        cy: lerp(before.cy, after.cy, alpha),
+        w: lerp(before.w, after.w, alpha),
+        h: lerp(before.h, after.h, alpha),
+    }
+}
+
+pub fn reframe_rect(kf: ReframeKeyframe) -> Bounds {
+    Bounds { x: kf.cx - kf.w * 0.5, y: kf.cy - kf.h * 0.5, w: kf.w, h: kf.h }
+}

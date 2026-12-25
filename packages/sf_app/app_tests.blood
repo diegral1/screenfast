@@ -1,0 +1,353 @@
+namespace sf_app
+
+priv fn run_with_host(args: [str]) -> CliRun needs { std.sys.Fs, std.sys.Env, std.sys.Clock, sf_media.FfRaw, sf_render.GpuRaw, sf_io.CapRaw, sf_io.InputRaw } {
+    run_cli(args)
+}
+
+priv fn parse_json_ok(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? std.json.Value.Null
+}
+
+priv fn json_str_field(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(f) => f.as_str() ?? "",
+        .None => "",
+    }
+}
+
+priv fn json_bool_field(v: std.json.Value, key: str) -> bool {
+    match v.get_view(key) {
+        .Some(f) => f.as_bool() ?? false,
+        .None => false,
+    }
+}
+
+priv fn json_u64_field(v: std.json.Value, key: str) -> u64 {
+    match v.get_view(key) {
+        .Some(f) => f.as_u64() ?? 0,
+        .None => 0,
+    }
+}
+
+priv fn json_f64_field(v: std.json.Value, key: str) -> f64 {
+    match v.get_view(key) {
+        .Some(f) => f.as_f64() ?? 0.0,
+        .None => 0.0,
+    }
+}
+
+test "routing matches GUI vs CLI contract" {
+    assert !should_run_cli([])
+    assert !should_run_cli(["--snap", "/tmp/x.png"])
+    assert !should_run_cli(["--tree", "/tmp/t.json"])
+    assert !should_run_cli(["--script", "/tmp/e.json"])
+    assert !should_run_cli(["/tmp/Demo.ezdit"])
+    assert should_run_cli(["bogus"])
+    assert should_run_cli(["--help"])
+    assert should_run_cli(["--version"])
+    assert should_run_cli(["project", "list"])
+    assert should_run_cli(["--json", "project", "list"])
+    assert should_run_cli(["export", "--output", "x.mp4"])
+    assert should_run_cli(["--app-data", "/tmp/appdata", "project", "create", "Demo"])
+    assert should_run_cli(["--project=/tmp/Demo.ezdit", "clip", "list"])
+}
+
+test "version and help JSON contracts" {
+    provide { std.sys.Host, sf_media.FfRaw, sf_render.GpuRaw, sf_io.CapRaw, sf_io.InputRaw } {
+        let v_plain = run_with_host(["--version"])
+        assert v_plain.code == 0
+        assert v_plain.stdout.contains("screenfast")
+        assert v_plain.stdout.contains(sf_core.VERSION)
+
+        let v_json = run_with_host(["--version", "--json"])
+        assert v_json.code == 0
+        let parsed_v = parse_json_ok(v_json.stdout)
+        assert json_str_field(parsed_v, "name") == "screenfast"
+        assert json_str_field(parsed_v, "version") == sf_core.VERSION
+
+        let h_plain = run_with_host(["--help"])
+        assert h_plain.code == 0
+        assert h_plain.stdout.contains("project create")
+        assert h_plain.stdout.contains("export run")
+        assert h_plain.stdout.contains("record permissions")
+
+        let h_json = run_with_host(["--help", "--json"])
+        assert h_json.code == 0
+        let parsed_h = parse_json_ok(h_json.stdout)
+        assert json_str_field(parsed_h, "help").contains("project create")
+    }
+}
+
+test "error JSON envelope and exit codes 2 and 1" {
+    provide { std.sys.Host, sf_media.FfRaw, sf_render.GpuRaw, sf_io.CapRaw, sf_io.InputRaw } {
+        let usage_run = run_with_host(["--json", "bogus"])
+        assert usage_run.code == 2
+        assert usage_run.stdout.is_empty()
+        let u_err = parse_json_ok(usage_run.stderr)
+        assert !json_bool_field(u_err, "ok")
+        assert json_str_field(u_err, "code") == "usage"
+        assert !json_str_field(u_err, "error").is_empty()
+
+        let missing_flag = run_with_host(["--json", "project"])
+        assert missing_flag.code == 2
+        let m_err = parse_json_ok(missing_flag.stderr)
+        assert json_str_field(m_err, "code") == "usage"
+
+        let tmp = std.r#test.TempDir.with_prefix("sf-cli-err-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let missing_proj = run_with_host(["--app-data", tmp.path(), "--json", "project", "info"])
+        assert missing_proj.code == 1
+        let p_err = parse_json_ok(missing_proj.stderr)
+        assert !json_bool_field(p_err, "ok")
+        assert json_str_field(p_err, "code") == "error"
+    }
+}
+
+priv fn run_proj(
+    app_data: str,
+    proj: str,
+    tail: [str],
+) -> CliRun needs { std.sys.Fs, std.sys.Env, std.sys.Clock, sf_media.FfRaw, sf_render.GpuRaw, sf_io.CapRaw, sf_io.InputRaw } {
+    let args: Vec<str> = ["--app-data", app_data.clone(), "--project", proj.clone(), "--json"]
+    for t in tail {
+        args.push(t.clone())
+    }
+    run_cli(args.view_of())
+}
+
+priv fn run_app(
+    app_data: str,
+    tail: [str],
+) -> CliRun needs { std.sys.Fs, std.sys.Env, std.sys.Clock, sf_media.FfRaw, sf_render.GpuRaw, sf_io.CapRaw, sf_io.InputRaw } {
+    let args: Vec<str> = ["--app-data", app_data.clone(), "--json"]
+    for t in tail {
+        args.push(t.clone())
+    }
+    run_cli(args.view_of())
+}
+
+test "project CRUD, tracks, canvas, zoom, blur, cursor, audio, captions, keys, record" {
+    provide { std.sys.Host, sf_media.FfRaw, sf_render.GpuRaw, sf_io.CapRaw, sf_io.InputRaw } {
+        let tmp = std.r#test.TempDir.with_prefix("sf-cli-crud-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let app_data = tmp.join("appdata")?
+
+        // Create project
+        let created = run_app(app_data, ["project", "create", "Launch Demo", "--width", "1280", "--height", "720", "--fps", "30"])
+        assert created.code == 0
+        let c_json = parse_json_ok(created.stdout)
+        let proj_path = json_str_field(c_json, "path")
+        assert !proj_path.is_empty()
+
+        // List & info & rename & dump
+        let listed = run_app(app_data, ["project", "list"])
+        assert listed.code == 0
+        assert json_u64_field(parse_json_ok(listed.stdout), "count") == 1
+
+        let info = run_proj(app_data, proj_path, ["project", "info"])
+        assert info.code == 0
+        assert json_str_field(parse_json_ok(info.stdout), "name") == "Launch Demo"
+
+        let renamed = run_proj(app_data, proj_path, ["project", "rename", "Renamed Demo"])
+        assert renamed.code == 0
+        assert json_str_field(parse_json_ok(renamed.stdout), "name") == "Renamed Demo"
+
+        let dumped = run_proj(app_data, proj_path, ["project", "dump"])
+        assert dumped.code == 0
+        assert json_str_field(parse_json_ok(dumped.stdout), "name") == "Renamed Demo"
+
+        // Track add/list/set/remove
+        let t_add = run_proj(app_data, proj_path, ["track", "add", "webcam", "--name", "Cam"])
+        assert t_add.code == 0
+        let tid = match parse_json_ok(t_add.stdout).get_view("track") {
+            .Some(tv) => json_str_field(tv.clone(), "id"),
+            .None => "",
+        }
+        assert !tid.is_empty()
+        assert run_proj(app_data, proj_path, ["track", "set", tid.clone(), "--mute", "true", "--lock", "true"]).code == 0
+        assert run_proj(app_data, proj_path, ["track", "remove", tid.clone()]).code == 0
+
+        // Canvas
+        assert run_proj(app_data, proj_path, ["canvas", "presets"]).code == 0
+        assert run_proj(app_data, proj_path, ["canvas", "set", "--aspect", "9:16", "--fps", "60"]).code == 0
+        assert run_proj(app_data, proj_path, ["canvas", "background", "--kind", "animated", "--preset", "plasma", "--padding", "24"]).code == 0
+        let c_get = run_proj(app_data, proj_path, ["canvas", "get"])
+        assert c_get.code == 0
+        assert json_u64_field(parse_json_ok(c_get.stdout), "width") == 1080
+
+        // Zoom add/update/list/settings/remove & generate fails without telemetry
+        let z_add = run_proj(app_data, proj_path, ["zoom", "add", "--start", "0.5", "--end", "2.0", "--scale", "1.6", "--x", "0.4", "--y", "0.6"])
+        assert z_add.code == 0
+        let zid = match parse_json_ok(z_add.stdout).get_view("zoom") {
+            .Some(zv) => json_str_field(zv.clone(), "id"),
+            .None => "",
+        }
+        assert !zid.is_empty()
+        assert run_proj(app_data, proj_path, ["zoom", "update", zid.clone(), "--scale", "2.0"]).code == 0
+        assert json_u64_field(parse_json_ok(run_proj(app_data, proj_path, ["zoom", "list"]).stdout), "count") == 1
+        assert run_proj(app_data, proj_path, ["zoom", "settings", "--enabled", "true", "--spotlight", "true"]).code == 0
+        assert run_proj(app_data, proj_path, ["zoom", "generate"]).code == 1
+        assert run_proj(app_data, proj_path, ["zoom", "remove", zid.clone()]).code == 0
+
+        // Blur add/update/list/remove
+        let b_add = run_proj(app_data, proj_path, ["blur", "add", "--start", "0.0", "--end", "1.0", "--x", "0.7", "--y", "0.1", "--width", "0.2", "--height", "0.15", "--style", "pixelate"])
+        assert b_add.code == 0
+        let bid = match parse_json_ok(b_add.stdout).get_view("blur") {
+            .Some(bv) => json_str_field(bv.clone(), "id"),
+            .None => "",
+        }
+        assert !bid.is_empty()
+        assert run_proj(app_data, proj_path, ["blur", "update", bid.clone(), "--intensity", "1.0"]).code == 0
+        assert run_proj(app_data, proj_path, ["blur", "remove", bid.clone()]).code == 0
+
+        // Cursor & audio
+        assert run_proj(app_data, proj_path, ["cursor", "set", "--enabled", "true", "--style", "soft", "--hide-idle", "2.5"]).code == 0
+        assert run_proj(app_data, proj_path, ["cursor", "get"]).code == 0
+        assert run_proj(app_data, proj_path, ["audio", "set", "--master-volume", "0.9", "--click-mute", "true"]).code == 0
+        assert run_proj(app_data, proj_path, ["audio", "get"]).code == 0
+
+        // Captions + SRT + VTT + hex-status
+        let cap_add = run_proj(app_data, proj_path, ["captions", "add", "--start", "0.2", "--end", "1.5", "--text", "Hello Blood"])
+        assert cap_add.code == 0
+        let cap_id = match parse_json_ok(cap_add.stdout).get_view("caption") {
+            .Some(cv) => json_str_field(cv.clone(), "id"),
+            .None => "",
+        }
+        assert !cap_id.is_empty()
+        assert run_proj(app_data, proj_path, ["captions", "update", cap_id.clone(), "--text", "Hello ScreenFast"]).code == 0
+        assert run_proj(app_data, proj_path, ["captions", "style", "--position", "bc", "--font", "sans"]).code == 0
+        let srt_path = tmp.join("subs.srt")?
+        let vtt_path = tmp.join("subs.vtt")?
+        assert run_proj(app_data, proj_path, ["captions", "export-srt", srt_path.clone()]).code == 0
+        assert run_proj(app_data, proj_path, ["captions", "export-vtt", vtt_path.clone()]).code == 0
+        assert std.sys.Fs.read_text(srt_path)?.contains("Hello ScreenFast")
+        assert std.sys.Fs.read_text(vtt_path)?.starts_with("WEBVTT")
+        assert run_cli(["--json", "captions", "hex-status"]).code == 0
+        assert run_proj(app_data, proj_path, ["captions", "remove", cap_id.clone()]).code == 0
+
+        // Keys
+        let k_add = run_proj(app_data, proj_path, ["keys", "add", "--start", "0.5", "--end", "1.5", "--label", "Ctrl+K"])
+        assert k_add.code == 0
+        let kid = match parse_json_ok(k_add.stdout).get_view("key") {
+            .Some(kv) => json_str_field(kv.clone(), "id"),
+            .None => "",
+        }
+        assert !kid.is_empty()
+        assert run_proj(app_data, proj_path, ["keys", "style", "--enabled", "true", "--position", "bl"]).code == 0
+        assert run_proj(app_data, proj_path, ["keys", "generate"]).code == 1
+        assert run_proj(app_data, proj_path, ["keys", "remove", kid.clone()]).code == 0
+
+        // Record devices, permissions, hex-status
+        assert run_cli(["--json", "record", "devices"]).code == 0
+        assert run_cli(["--json", "record", "permissions"]).code == 0
+        assert run_cli(["--json", "record", "hex-status"]).code == 0
+
+        // Delete requires --yes
+        assert run_app(app_data, ["project", "delete", proj_path.clone()]).code == 2
+        assert run_app(app_data, ["project", "delete", proj_path.clone(), "--yes"]).code == 0
+        assert !sf_storage.Bundle.exists(proj_path)
+    }
+}
+
+test "end-to-end export MP4, GIF, SRT, PNG snap, media import, and clip ops" {
+    provide { std.sys.Host, sf_media.FfRaw, sf_render.GpuRaw, sf_io.CapRaw, sf_io.InputRaw } {
+        let tmp = std.r#test.TempDir.with_prefix("sf-cli-e2e-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let app_data = tmp.join("appdata")?
+        let bundle_dir = tmp.join("demo.ezdit")?
+
+        // Build a short 0.5s demo project with caption and blur
+        let demo = sf_core.create_demo_project()
+        demo.canvas = sf_core.Canvas { width: 320, height: 180, fps: 10.0 }
+        demo.tracks[0].clips[0].duration = 0.5
+        demo.tracks[1].clips[0].duration = 0.5
+        demo.tracks[2].clips[0].duration = 0.5
+        demo.background.kind = sf_core.BackgroundType.Gradient
+        demo.background.preset = .Some(sf_core.GradientPreset.Plasma)
+        demo.captions = [sf_core.Caption {
+            id: "cap-1",
+            start: 0.0,
+            end: 0.4,
+            text: "ScreenFast Blood Export",
+            words: [],
+            style: .None,
+            extra: Map.new(),
+        }]
+        demo.blurs = .Some([sf_engine.scene.create_blur_block(sf_engine.scene.BlurBlockInit {
+            id: .Some("blur-1"),
+            start: .Some(0.0),
+            duration: .Some(0.5),
+            x: .Some(0.5),
+            y: .Some(0.5),
+            width: .Some(0.2),
+            height: .Some(0.2),
+            strength: .Some(0.5),
+            ..sf_engine.scene.BlurBlockInit.default()
+        })])
+        let bundle = sf_storage.Bundle.create(bundle_dir, demo)?
+
+        // Export probe & plan
+        let probe = run_cli(["--json", "export", "probe"])
+        assert probe.code == 0
+        assert json_bool_field(parse_json_ok(probe.stdout), "available")
+
+        let plan = run_proj(app_data, bundle_dir, ["export", "plan", "--width", "320", "--height", "180", "--fps", "10"])
+        assert plan.code == 0
+        assert json_u64_field(parse_json_ok(plan.stdout), "frames") == 10
+
+        // PNG snap check
+        let png_path = tmp.join("snap.png")?
+        let png_bytes = render_project_png(demo, bundle.paths(), 0.2, 320, 180, png_path)?
+        assert png_bytes > 100
+        let raw_png = std.sys.Fs.read(png_path)?
+        assert sf_render.png.probe_png(raw_png.view_of()) == .Some((320, 180))
+
+        // Export MP4 + SRT sidecar
+        let mp4_path = tmp.join("out.mp4")?
+        let mp4_run = run_proj(app_data, bundle_dir, ["export", "run", "--output", mp4_path.clone(), "--width", "320", "--height", "180", "--fps", "10", "--captions-srt"])
+        assert mp4_run.code == 0
+        let mj = parse_json_ok(mp4_run.stdout)
+        assert json_u64_field(mj, "frames") == 10
+        assert json_u64_field(mj, "bytes") > 0
+        assert json_f64_field(mj, "total_ms") >= 0.0
+        assert !json_str_field(mj, "subtitlePath").is_empty()
+        let srt_content = std.sys.Fs.read_text(json_str_field(mj, "subtitlePath"))?
+        assert srt_content.contains("ScreenFast Blood Export")
+
+        // Export GIF
+        let gif_path = tmp.join("out.gif")?
+        let gif_run = run_proj(app_data, bundle_dir, ["export", "run", "--output", gif_path.clone(), "--format", "gif", "--width", "160", "--height", "90", "--fps", "5"])
+        assert gif_run.code == 0
+        let gj = parse_json_ok(gif_run.stdout)
+        assert json_str_field(gj, "container") == "gif"
+        assert json_u64_field(gj, "bytes") > 0
+
+        // Media probe & import using the real exported MP4, then clip ops
+        let mp_probe = run_cli(["--json", "media", "probe", mp4_path.clone()])
+        assert mp_probe.code == 0
+
+        let imp = run_proj(app_data, bundle_dir, ["media", "import", mp4_path.clone(), "--at", "2.0"])
+        assert imp.code == 0
+        let ij = parse_json_ok(imp.stdout)
+        let asset_id = json_str_field(ij, "id")
+        let clip_id = match ij.get_view("clip") {
+            .Some(cv) => json_str_field(cv.clone(), "id"),
+            .None => "",
+        }
+        assert !asset_id.is_empty()
+        assert !clip_id.is_empty()
+
+        assert run_proj(app_data, bundle_dir, ["clip", "info", clip_id.clone()]).code == 0
+        assert run_proj(app_data, bundle_dir, ["clip", "move", clip_id.clone(), "--start", "3.0"]).code == 0
+        assert run_proj(app_data, bundle_dir, ["clip", "trim", clip_id.clone(), "--duration", "0.8"]).code == 0
+        assert run_proj(app_data, bundle_dir, ["clip", "fade", clip_id.clone(), "--in", "0.1", "--out", "0.1"]).code == 0
+        assert run_proj(app_data, bundle_dir, ["clip", "transform", clip_id.clone(), "--x", "10", "--y", "10", "--scale", "0.9"]).code == 0
+        assert run_proj(app_data, bundle_dir, ["clip", "set", clip_id.clone(), "--speed", "1.5", "--radius", "12"]).code == 0
+        assert run_proj(app_data, bundle_dir, ["clip", "duplicate", clip_id.clone()]).code == 0
+        assert run_proj(app_data, bundle_dir, ["clip", "split", clip_id.clone(), "--at", "3.4"]).code == 0
+        assert run_proj(app_data, bundle_dir, ["clip", "fill", clip_id.clone()]).code == 0
+        assert run_proj(app_data, bundle_dir, ["clip", "center", clip_id.clone()]).code == 0
+        assert run_proj(app_data, bundle_dir, ["clip", "remove", clip_id.clone()]).code == 0
+        assert run_proj(app_data, bundle_dir, ["media", "remove", asset_id.clone()]).code == 0
+    }
+}

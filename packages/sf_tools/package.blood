@@ -1,0 +1,6 @@
+Package {
+    name: "sf_tools"
+    entry: "sf_tools.main"
+    caps: [.Fs, .Process, .Env, .Stdio, .Clock]
+    test_caps: [.Fs, .Process, .Env, .Stdio, .Clock]
+}

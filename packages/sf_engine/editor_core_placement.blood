@@ -1,0 +1,358 @@
+namespace sf_engine.editor
+
+pub const IMAGE_CLIP_DURATION: f64 = 5.0
+pub const AUDIO_CLIP_DURATION: f64 = 10.0
+pub const VIDEO_CLIP_DURATION: f64 = 10.0
+pub const VOICE_VOLUME: f64 = 1.0
+pub const SYSTEM_AUDIO_VOLUME: f64 = 0.60
+pub const IMPORTED_AUDIO_VOLUME: f64 = 0.22
+
+priv const PLACE_PADDING_FRACTION: f64 = 0.025
+priv const PLACE_EPSILON: f64 = 1e-4
+
+priv fn place_js_round(value: f64) -> f64 {
+    (value + 0.5).floor()
+}
+
+priv fn place_round(value: f64) -> f64 {
+    place_js_round(value * 1000.0) / 1000.0
+}
+
+@derive(Eq, Show)
+pub struct PlacementAsset {
+    pub id: str = ""
+    pub name: str = ""
+    pub kind: sf_core.MediaKind = sf_core.MediaKind.Video
+    pub clip_kind: Option<sf_core.ClipKind> = .None
+    pub duration: Option<f64> = .None
+    pub start_offset: f64 = 0.0
+    pub width: Option<u32> = .None
+    pub height: Option<u32> = .None
+    pub volume: Option<f64> = .None
+}
+
+pub struct PlacementOptions {
+    pub at: f64 = 0.0
+    pub canvas: sf_core.Canvas = sf_core.Canvas.default()
+    pub track_id: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct PlacedClip {
+    pub clip_id: str = ""
+    pub track_id: str = ""
+}
+
+pub struct PlacementResult {
+    pub project: sf_core.Project
+    pub clip_id: str = ""
+    pub track_id: str = ""
+}
+
+pub struct MultiPlacementResult {
+    pub project: sf_core.Project
+    pub clips: Vec<PlacedClip> = []
+}
+
+pub fn clip_kind_for_asset(asset: PlacementAsset) -> sf_core.ClipKind {
+    match asset.clip_kind {
+        .Some(k) => k,
+        .None => match asset.kind {
+            .Image => sf_core.ClipKind.Image,
+            .Audio => sf_core.ClipKind.Audio,
+            .Video => sf_core.ClipKind.Video,
+        },
+    }
+}
+
+pub fn default_volume_for_clip_kind(kind: sf_core.ClipKind) -> f64 {
+    match kind {
+        .Webcam | .Video | .Image => VOICE_VOLUME,
+        .Screen => SYSTEM_AUDIO_VOLUME,
+        .Audio => IMPORTED_AUDIO_VOLUME,
+    }
+}
+
+pub fn duration_for_asset(asset: PlacementAsset) -> f64 {
+    match asset.duration {
+        .Some(known) if known.is_finite() && known > 0.0 => known,
+        _ => match asset.kind {
+            .Image => IMAGE_CLIP_DURATION,
+            .Audio => AUDIO_CLIP_DURATION,
+            .Video => VIDEO_CLIP_DURATION,
+        },
+    }
+}
+
+pub fn default_transform(
+    clip_kind: sf_core.ClipKind,
+    canvas: sf_core.Canvas,
+    source: Option<(u32, u32)>,
+) -> sf_core.Transform {
+    if clip_kind == sf_core.ClipKind.Audio {
+        return sf_core.Transform { x: 0.0, y: 0.0, width: 0.0, height: 0.0, scale: 1.0, rotation: 0.0, opacity: 1.0, radius: 0.0 }
+    }
+    let cw = (if canvas.width < 1 { 1 } else { canvas.width }).to_f64()
+    let ch = (if canvas.height < 1 { 1 } else { canvas.height }).to_f64()
+    let aspect = 16.0 / 9.0
+    match source {
+        .Some((w, h)) => {
+            if w > 0 && h > 0 {
+                aspect = w.to_f64() / h.to_f64()
+            }
+        }
+        .None => {}
+    }
+    if clip_kind == sf_core.ClipKind.Webcam {
+        let width = place_js_round(cw * 0.2)
+        let height = std.f64.max(place_js_round(width / aspect), 1.0)
+        let margin = place_js_round(cw * 0.025)
+        let x = std.f64.max(cw - width - margin, 0.0)
+        let y = std.f64.max(ch - height - margin, 0.0)
+        return sf_core.Transform { x, y, width, height, scale: 1.0, rotation: 0.0, opacity: 1.0, radius: 18.0 }
+    }
+    let bw = cw - cw * PLACE_PADDING_FRACTION * 2.0
+    let bh = ch - ch * PLACE_PADDING_FRACTION * 2.0
+    let width = bw
+    let height = bw / aspect
+    if height > bh {
+        height = bh
+        width = bh * aspect
+    }
+    sf_core.Transform {
+        x: place_round((cw - width) / 2.0),
+        y: place_round((ch - height) / 2.0),
+        width: place_round(width),
+        height: place_round(height),
+        scale: 1.0,
+        rotation: 0.0,
+        opacity: 1.0,
+        radius: 18.0,
+    }
+}
+
+priv fn place_create_clip(
+    asset: PlacementAsset,
+    options: PlacementOptions,
+    start: f64,
+    salt: u64,
+) -> sf_core.Clip {
+    let kind = clip_kind_for_asset(asset)
+    let duration = std.f64.max(sf_core.MIN_DURATION, duration_for_asset(asset))
+    let name = if asset.name.is_empty() { "Untitled" } else { asset.name.clone() }
+    let volume = match asset.volume {
+        .Some(v) if v.is_finite() => v,
+        _ => default_volume_for_clip_kind(kind),
+    }
+    let fade_in = if kind != sf_core.ClipKind.Image { std.f64.min(duration * 0.2, 0.15) } else { 0.0 }
+    let fade_out = if kind != sf_core.ClipKind.Image { std.f64.min(duration * 0.25, 0.30) } else { 0.0 }
+    let effects = sf_core.ClipEffects.default()
+    effects.cursor = kind == sf_core.ClipKind.Screen
+    let source: Option<(u32, u32)> = match (asset.width, asset.height) {
+        (.Some(w), .Some(h)) => .Some((w, h)),
+        _ => .None,
+    }
+    let seed = sf_core.hash_str(asset.id) ^ sf_core.hash_str(asset.name) ^ place_seed_time(start) ^ salt ^ 0x91ac
+    let clip = sf_core.Clip.default()
+    clip.id = sf_core.fresh_id_from(seed)
+    clip.name = name
+    clip.kind = kind
+    clip.start = std.f64.max(place_round(start), 0.0)
+    clip.duration = place_round(duration)
+    clip.source_in = 0.0
+    clip.media_id = .Some(asset.id.clone())
+    clip.transform = default_transform(kind, options.canvas, source)
+    clip.volume = volume
+    clip.fade_in = fade_in
+    clip.fade_out = fade_out
+    clip.effects = effects
+    clip
+}
+
+priv fn place_seed_time(time: f64) -> u64 {
+    if time.is_finite() {
+        (time * 1000.0).to_i64().to_u64()
+    } else {
+        0
+    }
+}
+
+pub fn create_clip_for_asset(asset: PlacementAsset, options: PlacementOptions, start: f64) -> sf_core.Clip {
+    place_create_clip(asset, options, start, 0)
+}
+
+pub fn find_clip_id_for_media(project: sf_core.Project, media_id: str) -> Option<str> {
+    for track in project.tracks {
+        for clip in track.clips {
+            if clip.media_id == .Some(media_id.clone()) {
+                return .Some(clip.id.clone())
+            }
+        }
+    }
+    .None
+}
+
+pub fn track_has_room(track: sf_core.Track, start: f64, duration: f64) -> bool {
+    let end = start + duration
+    for clip in track.clips {
+        if start < clip.start + clip.duration - PLACE_EPSILON && clip.start < end - PLACE_EPSILON {
+            return false
+        }
+    }
+    true
+}
+
+priv fn place_find_track_idx(
+    project: sf_core.Project,
+    kind: sf_core.TrackKind,
+    clip_kind: sf_core.ClipKind,
+    start: f64,
+    duration: f64,
+    preferred: Option<str>,
+) -> Option<u64> {
+    match preferred {
+        .Some(pref) => {
+            for i in 0..project.tracks.len() {
+                let t = project.tracks[i]
+                if t.id == pref && t.kind == kind && !t.locked && track_has_room(t, start, duration) {
+                    return .Some(i)
+                }
+            }
+        }
+        .None => {}
+    }
+    for i in 0..project.tracks.len() {
+        let t = project.tracks[i]
+        if t.kind == kind && !t.locked && track_has_room(t, start, duration) {
+            for c in t.clips {
+                if c.kind == clip_kind {
+                    return .Some(i)
+                }
+            }
+        }
+    }
+    for i in 0..project.tracks.len() {
+        let t = project.tracks[i]
+        if t.kind == kind && !t.locked && track_has_room(t, start, duration) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn find_placement_track(
+    project: sf_core.Project,
+    kind: sf_core.TrackKind,
+    clip_kind: sf_core.ClipKind,
+    start: f64,
+    duration: f64,
+    preferred: Option<str>,
+) -> Option<sf_core.Track> {
+    match place_find_track_idx(project, kind, clip_kind, start, duration, preferred) {
+        .Some(i) => .Some(project.tracks[i].clone()),
+        .None => .None,
+    }
+}
+
+priv fn place_insert(
+    project: sf_core.Project,
+    asset: PlacementAsset,
+    options: PlacementOptions,
+    salt: u64,
+) -> Option<(sf_core.Project, PlacedClip)> {
+    let clip_kind = clip_kind_for_asset(asset)
+    let track_kind = sf_core.track_kind_for_clip(clip_kind)
+    let duration = std.f64.max(sf_core.MIN_DURATION, duration_for_asset(asset))
+    let offset = if asset.start_offset.is_finite() { std.f64.max(asset.start_offset, 0.0) } else { 0.0 }
+    let start = if options.at.is_finite() {
+        std.f64.max(options.at, 0.0) + offset
+    } else {
+        offset
+    }
+    let clip = place_create_clip(asset, options, start, salt)
+    if clip.duration < sf_core.MIN_DURATION {
+        return .None
+    }
+    let clip_id = clip.id.clone()
+    let working = project.clone()
+    let track_id = match place_find_track_idx(working, track_kind, clip_kind, start, duration, options.track_id) {
+        .Some(ti) => working.tracks[ti].id.clone(),
+        .None => {
+            let before: Vec<str> = []
+            for t in working.tracks {
+                before.push(t.id.clone())
+            }
+            working = sf_core.add_track(working, track_kind, .None)
+            let found: Option<str> = .None
+            for t in working.tracks {
+                let existed = false
+                for id in before {
+                    if id == t.id {
+                        existed = true
+                    }
+                }
+                if !existed {
+                    found = .Some(t.id.clone())
+                    break
+                }
+            }
+            match found {
+                .Some(id) => id,
+                .None => return .None,
+            }
+        }
+    }
+    let with_clip = sf_core.add_clip(working, track_id, clip)
+    if with_clip.find_clip(clip_id).is_none() {
+        return .None
+    }
+    let placed_track: Option<str> = .None
+    for t in with_clip.tracks {
+        for c in t.clips {
+            if c.id == clip_id {
+                placed_track = .Some(t.id.clone())
+            }
+        }
+    }
+    match placed_track {
+        .Some(tid) => .Some((with_clip, PlacedClip { clip_id, track_id: tid })),
+        .None => .None,
+    }
+}
+
+pub fn insert_media_asset(
+    project: sf_core.Project,
+    asset: PlacementAsset,
+    options: PlacementOptions,
+) -> Option<PlacementResult> {
+    match place_insert(project, asset, options, 0) {
+        .Some((proj, placed)) => .Some(PlacementResult {
+            project: proj,
+            clip_id: placed.clip_id,
+            track_id: placed.track_id,
+        }),
+        .None => .None,
+    }
+}
+
+pub fn insert_media_assets(
+    project: sf_core.Project,
+    assets: [PlacementAsset],
+    options: PlacementOptions,
+) -> MultiPlacementResult {
+    let working = project.clone()
+    let clips: Vec<PlacedClip> = []
+    let index: u64 = 0
+    for asset in assets {
+        match place_insert(working, asset, options, index) {
+            .Some((next, placed)) => {
+                working = next
+                clips.push(placed)
+            }
+            .None => {}
+        }
+        index += 1
+    }
+    MultiPlacementResult { project: working, clips }
+}

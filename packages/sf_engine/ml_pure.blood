@@ -1,0 +1,862 @@
+namespace sf_engine.ml
+
+pub const WHISPER_SAMPLE_RATE: u64 = 16000
+
+pub const DEFAULT_MAX_CHARS: u64 = 42
+pub const DEFAULT_MAX_LINES: u64 = 2
+pub const DEFAULT_MAX_DURATION: f64 = 6.0
+pub const DEFAULT_MIN_DURATION: f64 = 0.8
+pub const DEFAULT_MAX_GAP: f64 = 0.65
+pub const DEFAULT_ID_PREFIX: str = "caption"
+
+priv const EDIT_MAX_CHARS: u64 = 42
+priv const EDIT_MAX_LINES: u64 = 2
+priv const MERGE_MAX_LINES: u64 = 4
+
+priv fn fmax(a: f64, b: f64) -> f64 {
+    if a.is_nan() {
+        b
+    } else if b.is_nan() {
+        a
+    } else if a > b {
+        a
+    } else {
+        b
+    }
+}
+
+priv fn fmin(a: f64, b: f64) -> f64 {
+    if a.is_nan() {
+        b
+    } else if b.is_nan() {
+        a
+    } else if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+priv fn umax(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+priv fn umin(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+priv fn nonneg_u64(x: f64) -> u64 {
+    if x.is_nan() || x <= 0.0 {
+        0
+    } else if x >= 18446744073709551616.0 {
+        std.u64.MAX
+    } else {
+        x.to_u64()
+    }
+}
+
+priv fn compare_f64(a: f64, b: f64) -> Ordering {
+    if a < b {
+        .Less
+    } else if a > b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn round_ms(value: f64) -> f64 {
+    (value * 1000.0).round() / 1000.0
+}
+
+priv fn option_f64(value: Option<f64>, fallback: f64) -> f64 {
+    match value {
+        .Some(found) => found,
+        .None => fallback,
+    }
+}
+
+priv fn option_u64(value: Option<u64>, fallback: u64) -> u64 {
+    match value {
+        .Some(found) => found,
+        .None => fallback,
+    }
+}
+
+priv fn option_str(value: Option<str>, fallback: str) -> str {
+    match value {
+        .Some(found) => found.clone(),
+        .None => fallback.clone(),
+    }
+}
+
+/// A speech range in seconds.
+@derive(Copy, std.Json)
+pub struct SpeechRange {
+    pub start: f64,
+    pub end: f64,
+}
+
+/// One raw chunk from the ASR runtime.
+@derive(std.Json)
+pub struct RawTranscriptChunk {
+    pub text: str,
+    pub timestamp: Option<Vec<Option<f64>>>,
+}
+
+/// Voice-activity detection options.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct VadOptions {
+    pub frame_ms: Option<f64>,
+    pub hop_ms: Option<f64>,
+    pub absolute_floor: Option<f64>,
+    pub threshold_factor: Option<f64>,
+    pub hangover_ms: Option<f64>,
+    pub min_speech_ms: Option<f64>,
+    pub min_gap_ms: Option<f64>,
+    pub padding_ms: Option<f64>,
+    pub max_zcr: Option<f64>,
+}
+
+pub fn VadOptions.default() -> VadOptions {
+    VadOptions {
+        frame_ms: .Some(20.0),
+        hop_ms: .Some(10.0),
+        absolute_floor: .None,
+        threshold_factor: .None,
+        hangover_ms: .None,
+        min_speech_ms: .None,
+        min_gap_ms: .None,
+        padding_ms: .None,
+        max_zcr: .None,
+    }
+}
+
+/// One word of a caption.
+@derive(std.Json)
+pub struct CaptionWord {
+    pub text: str,
+    pub start: f64,
+    pub end: f64,
+}
+
+/// A caption block on the timeline.
+@derive(std.Json)
+pub struct Caption {
+    pub id: str,
+    pub start: f64,
+    pub end: f64,
+    pub text: str,
+    pub words: Vec<CaptionWord>,
+}
+
+/// Partial overrides for caption layout; `None` uses the default.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct CaptionLayoutOptions {
+    pub max_chars: Option<u64> = .None,
+    pub max_lines: Option<u64> = .None,
+    pub max_duration: Option<f64> = .None,
+    pub min_duration: Option<f64> = .None,
+    pub max_gap: Option<f64> = .None,
+    pub id_prefix: Option<str> = .None,
+}
+
+pub fn CaptionLayoutOptions.default() -> CaptionLayoutOptions {
+    CaptionLayoutOptions {}
+}
+
+/// Resolved caption layout options.
+pub struct CaptionLayout {
+    pub max_chars: u64,
+    pub max_lines: u64,
+    pub max_duration: f64,
+    pub min_duration: f64,
+    pub max_gap: f64,
+    pub id_prefix: str,
+}
+
+pub fn CaptionLayoutOptions.resolve(options: CaptionLayoutOptions) -> CaptionLayout {
+    CaptionLayout {
+        max_chars: option_u64(options.max_chars, DEFAULT_MAX_CHARS),
+        max_lines: option_u64(options.max_lines, DEFAULT_MAX_LINES),
+        max_duration: option_f64(options.max_duration, DEFAULT_MAX_DURATION),
+        min_duration: option_f64(options.min_duration, DEFAULT_MIN_DURATION),
+        max_gap: option_f64(options.max_gap, DEFAULT_MAX_GAP),
+        id_prefix: option_str(options.id_prefix, DEFAULT_ID_PREFIX),
+    }
+}
+
+priv fn is_sound_tag(text: str) -> bool {
+    let bytes = text
+    let len = bytes.len()
+    if len < 3 {
+        return false
+    }
+    let first = bytes.byte(0)
+    let last = bytes.byte(len - 1)
+    let closer = (first == 91 && last == 93) || (first == 40 && last == 41)
+    if !closer {
+        return false
+    }
+    let inner = text[1..(len - 1)]
+    std.text.eq_ignore_ascii_case(inner, "blank_audio")
+        || std.text.eq_ignore_ascii_case(inner, "music")
+        || std.text.eq_ignore_ascii_case(inner, "applause")
+        || std.text.eq_ignore_ascii_case(inner, "laughter")
+        || std.text.eq_ignore_ascii_case(inner, "inaudible")
+}
+
+/// True when a raw ASR chunk carries speech text rather than a special token.
+pub fn is_speech_word(text: str) -> bool {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return false
+    }
+    if trimmed.len() >= 4 && trimmed.starts_with("<|") && trimmed.ends_with("|>") {
+        return false
+    }
+    if is_sound_tag(trimmed) {
+        return false
+    }
+    true
+}
+
+priv fn char_count(text: str) -> u64 {
+    let count: u64 = 0
+    for _ in text.chars() {
+        count += 1
+    }
+    count
+}
+
+/// Estimates a plausible word duration when the runtime reports no timings.
+pub fn estimate_word_duration(text: str) -> f64 {
+    let letters: u64 = 0
+    for ch in text.chars() {
+        if !std.text.is_whitespace(ch) {
+            letters += 1
+        }
+    }
+    let raw = 0.08 * letters.to_f64() + 0.08
+    if raw < 0.18 {
+        0.18
+    } else if raw > 1.2 {
+        1.2
+    } else {
+        raw
+    }
+}
+
+/// Converts raw chunks into schema words, applying an offset and filling missing timings.
+pub fn normalize_word_chunks(
+    chunks: [RawTranscriptChunk],
+    offset_seconds: f64,
+) -> Vec<CaptionWord> {
+    let words: Vec<CaptionWord> = Vec.with_capacity(chunks.len())
+    let cursor = offset_seconds
+    for chunk in chunks {
+        let text = chunk.text.trim()
+        if !is_speech_word(text) {
+            continue
+        }
+        let timestamp = chunk.timestamp
+        let raw_start: Option<f64> = match timestamp {
+            .Some(times) => times[0],
+            .None => .None,
+        }
+        let raw_end: Option<f64> = match timestamp {
+            .Some(times) => times[1],
+            .None => .None,
+        }
+        let start_offset = option_f64(raw_start, cursor - offset_seconds)
+        let start = fmax(cursor, offset_seconds + start_offset)
+        let end_offset = option_f64(raw_end, start - offset_seconds)
+        let end = fmax(start + 0.02, offset_seconds + end_offset)
+        words.push(CaptionWord { text, start, end })
+        cursor = end
+    }
+    words
+}
+
+priv fn normalize_text(text: str) -> str {
+    let out = ""
+    for ch in std.text.lower(text).chars() {
+        if std.text.is_alphanumeric(ch) || ch == 39 {
+            out.push(std.text.from_scalar(ch))
+        }
+    }
+    out
+}
+
+/// Drops the duplicate head of a chunk that overlaps the tail of the previous one.
+pub fn merge_overlap_words(
+    existing: [CaptionWord],
+    incoming: [CaptionWord],
+    overlap_start: f64,
+    overlap_end: f64,
+) -> Vec<CaptionWord> {
+    let result: Vec<CaptionWord> = Vec.with_capacity(incoming.len())
+    if existing.len() == 0 {
+        for word in incoming {
+            result.push(word.clone())
+        }
+        return result
+    }
+    let recent: Vec<(str, f64)> = []
+    for word in existing {
+        if word.start >= overlap_start - 0.25 {
+            recent.push((normalize_text(word.text), word.start))
+        }
+    }
+    for word in incoming {
+        let duplicate = word.start <= overlap_end && {
+            let key = normalize_text(word.text)
+            for pair in recent {
+                if pair.0 == key && (pair.1 - word.start).abs() < 0.4 {
+                    break true
+                }
+            } else {
+                false
+            }
+        }
+        if !duplicate {
+            result.push(word.clone())
+        }
+    }
+    result
+}
+
+/// Joins words back into one display string.
+pub fn words_to_text(words: [CaptionWord]) -> str {
+    let parts: Vec<str> = []
+    for word in words {
+        let trimmed = word.text.trim()
+        if !trimmed.is_empty() {
+            parts.push(trimmed)
+        }
+    }
+    std.text.join(parts, " ")
+}
+
+/// Wraps words into at most `max_lines` lines of roughly `max_chars` characters.
+pub fn layout_lines(words: [CaptionWord], max_chars: u64, max_lines: u64) -> Vec<str> {
+    let line_limit = umax(max_lines, 1)
+    let lines: Vec<str> = []
+    let current = ""
+    let current_chars: u64 = 0
+    for word in words {
+        let text = word.text.trim()
+        if text.is_empty() {
+            continue
+        }
+        let text_chars = char_count(text)
+        if current.is_empty() {
+            current = text
+            current_chars = text_chars
+        } else if current_chars + 1 + text_chars <= max_chars {
+            current.push(" ")
+            current.push(text)
+            current_chars += 1 + text_chars
+        } else if lines.len() + 1 < line_limit {
+            lines.push(current)
+            current = text
+            current_chars = text_chars
+        } else {
+            current.push(" ")
+            current.push(text)
+            current_chars += 1 + text_chars
+        }
+    }
+    if !current.is_empty() {
+        lines.push(current)
+    }
+    lines
+}
+
+priv fn is_usable_word(word: CaptionWord) -> bool {
+    word.start.is_finite()
+        && word.end.is_finite()
+        && word.end > word.start
+        && !word.text.trim().is_empty()
+}
+
+priv fn is_closer(c: str) -> bool {
+    c == "\"" || c == "'" || c == "”" || c == "’" || c == ")" || c == "]"
+}
+
+priv fn is_terminal(c: str) -> bool {
+    c == "." || c == "!" || c == "?" || c == "…"
+}
+
+priv fn ends_sentence(text: str) -> bool {
+    let chars: Vec<str> = []
+    for ch in text.trim().chars() {
+        chars.push(std.text.from_scalar(ch))
+    }
+    if chars.len() == 0 {
+        return false
+    }
+    let index = chars.len() - 1
+    if is_closer(chars[index]) {
+        if index == 0 {
+            return false
+        }
+        index -= 1
+    }
+    is_terminal(chars[index])
+}
+
+/// Groups words into caption-sized blocks.
+pub fn group_caption_words(
+    words: [CaptionWord],
+    options: CaptionLayoutOptions,
+) -> Vec<Vec<CaptionWord>> {
+    let layout = options.resolve()
+    let char_budget = layout.max_chars * layout.max_lines
+    let sorted: Vec<CaptionWord> = []
+    for word in words {
+        if is_usable_word(word) {
+            sorted.push(word.clone())
+        }
+    }
+    sorted.sort_by { left, right => compare_f64(left.start, right.start) }
+
+    let groups: Vec<Vec<CaptionWord>> = []
+    let group: Vec<CaptionWord> = []
+    let group_chars: u64 = 0
+    let has_group = false
+    let group_start = 0.0
+    let prev_end = 0.0
+    let prev_ends_sentence = false
+    for word in move sorted {
+        let trimmed_chars = char_count(word.text.trim())
+        if !has_group {
+            group.push(word)
+            group_chars = trimmed_chars
+            has_group = true
+            group_start = group[group.len() - 1].start
+            prev_end = group[group.len() - 1].end
+            prev_ends_sentence = ends_sentence(group[group.len() - 1].text)
+            continue
+        }
+        let word_start = word.start
+        let word_end = word.end
+        let word_ends_sentence = ends_sentence(word.text)
+        let joined_chars = group_chars + 1 + trimmed_chars
+        let duration = word_end - group_start
+        let breaks = word_start - prev_end > layout.max_gap
+            || prev_ends_sentence
+            || joined_chars > char_budget
+            || duration > layout.max_duration
+        if breaks {
+            groups.push(group)
+            group = []
+            group_chars = trimmed_chars
+            group_start = word_start
+        } else {
+            group_chars = joined_chars
+        }
+        group.push(word)
+        prev_end = word_end
+        prev_ends_sentence = word_ends_sentence
+    }
+    if has_group {
+        groups.push(group)
+    }
+    groups
+}
+
+/// Turns Whisper words into editable schema captions.
+pub fn layout_captions(words: [CaptionWord], options: CaptionLayoutOptions) -> Vec<Caption> {
+    let layout = options.resolve()
+    let groups = group_caption_words(words, options)
+    let captions: Vec<Caption> = []
+    let index: u64 = 0
+    for group in move groups {
+        let start = group[0].start
+        let end = group[group.len() - 1].end
+        let lines = layout_lines(group, layout.max_chars, layout.max_lines)
+        let text = std.text.join(lines, "\n")
+        let id = "${layout.id_prefix}-${index}"
+        captions.push(Caption { id, start, end, text, words: group })
+        index += 1
+    }
+    for i in 0..captions.len() {
+        let caption_start = captions[i].start
+        let caption_end = captions[i].end
+        let target = caption_start + layout.min_duration
+        let limit = if i + 1 < captions.len() {
+            fmax(captions[i + 1].start - 0.02, caption_start)
+        } else {
+            target
+        }
+        if caption_end < target {
+            let candidate = fmin(target, limit)
+            if candidate > caption_start {
+                captions[i].end = candidate
+            }
+        }
+    }
+    captions
+}
+
+priv fn words_to_caption_text(words: [CaptionWord], max_lines: u64) -> str {
+    if words.len() == 0 {
+        return ""
+    }
+    let lines = layout_lines(words, EDIT_MAX_CHARS, max_lines)
+    std.text.join(lines, "\n")
+}
+
+/// Replaces the caption's text and spreads its existing duration across the new words.
+pub fn edit_caption_text(caption: Caption, new_text: str) -> Caption {
+    let tokens = std.text.split_whitespace(new_text)
+    if tokens.len() == 0 {
+        let words: Vec<CaptionWord> = []
+        return Caption {
+            id: caption.id.clone(),
+            start: caption.start,
+            end: caption.end,
+            text: "",
+            words,
+        }
+    }
+    let duration = fmax(caption.end - caption.start, 0.0)
+    let total_weight: u64 = 0
+    for token in tokens {
+        total_weight += umax(char_count(token), 1)
+    }
+    let words: Vec<CaptionWord> = Vec.with_capacity(tokens.len())
+    let cursor = caption.start
+    for i in 0..tokens.len() {
+        let token = tokens[i]
+        let is_last = i + 1 == tokens.len()
+        let chars = umax(char_count(token), 1)
+        let slice = if is_last {
+            caption.end - cursor
+        } else {
+            duration * chars.to_f64() / total_weight.to_f64()
+        }
+        let end = if is_last {
+            caption.end
+        } else {
+            fmin(caption.end, cursor + slice)
+        }
+        let word_end = fmax(cursor, end)
+        words.push(CaptionWord { text: token.clone(), start: cursor, end: word_end })
+        cursor = end
+    }
+    let text = std.text.join(tokens, " ")
+    Caption { id: caption.id.clone(), start: caption.start, end: caption.end, text, words }
+}
+
+priv fn make_split_caption(
+    id: str,
+    start: f64,
+    end: f64,
+    words: Vec<CaptionWord>,
+) -> Caption {
+    let text = words_to_caption_text(words, EDIT_MAX_LINES)
+    Caption { id: id.clone(), start, end, text, words: words.clone() }
+}
+
+/// Splits a caption at a timeline time, snapping the cut to the first word past `at`.
+pub fn split_caption(caption: Caption, at: f64) -> Vec<Caption> {
+    let unchanged: Vec<Caption> = []
+    if !at.is_finite() || at <= caption.start || at >= caption.end {
+        unchanged.push(caption.clone())
+        return unchanged
+    }
+    let fallback = if caption.text.is_empty() {
+        let parts: Vec<str> = []
+        for i in 0..caption.words.len() {
+            parts.push(caption.words[i].text.clone())
+        }
+        std.text.join(parts, " ")
+    } else {
+        caption.text.clone()
+    }
+    let source = if caption.words.len() >= 2 {
+        caption.clone()
+    } else {
+        edit_caption_text(caption, fallback)
+    }
+    if source.words.len() < 2 {
+        unchanged.push(caption.clone())
+        return unchanged
+    }
+    let index: u64 = source.words.len() - 1
+    for i in 0..source.words.len() {
+        let mid = (source.words[i].start + source.words[i].end) / 2.0
+        if mid >= at {
+            index = i
+            break
+        }
+    }
+    if index == 0 {
+        unchanged.push(caption.clone())
+        return unchanged
+    }
+    let before: Vec<CaptionWord> = []
+    for i in 0..index {
+        before.push(source.words[i].clone())
+    }
+    let after: Vec<CaptionWord> = []
+    for i in index..source.words.len() {
+        after.push(source.words[i].clone())
+    }
+    let boundary = if after.len() > 0 { after[0].start } else { caption.end }
+    let id_a = "${caption.id}-a"
+    let id_b = "${caption.id}-b"
+    let result: Vec<Caption> = []
+    result.push(make_split_caption(id_a, caption.start, boundary, before))
+    result.push(make_split_caption(id_b, boundary, caption.end, after))
+    result
+}
+
+/// Merges two adjacent captions into one block, sorted and re-laid out.
+pub fn merge_captions(first: Caption, second: Caption) -> Caption {
+    let words: Vec<CaptionWord> = []
+    for i in 0..first.words.len() {
+        words.push(first.words[i].clone())
+    }
+    for i in 0..second.words.len() {
+        words.push(second.words[i].clone())
+    }
+    words.sort_by { left, right => compare_f64(left.start, right.start) }
+    let parts: Vec<str> = []
+    let first_text = first.text.trim()
+    if !first_text.is_empty() {
+        parts.push(first_text)
+    }
+    let second_text = second.text.trim()
+    if !second_text.is_empty() {
+        parts.push(second_text)
+    }
+    let fallback = std.text.join(parts, " ")
+    let text = if words.is_empty() {
+        fallback
+    } else {
+        words_to_caption_text(words, MERGE_MAX_LINES)
+    }
+    Caption {
+        id: first.id.clone(),
+        start: fmin(first.start, second.start),
+        end: fmax(first.end, second.end),
+        text,
+        words,
+    }
+}
+
+@derive(Copy)
+priv struct FrameStats {
+    time: f64,
+    rms: f64,
+    zcr: f64,
+}
+
+priv fn negative(sample: f32) -> bool {
+    sample < 0.0 || sample.is_nan()
+}
+
+priv fn frame_stats(
+    samples: [f32],
+    sample_rate: u64,
+    frame_ms: f64,
+    hop_ms: f64,
+) -> (Vec<FrameStats>, f64) {
+    let rate = sample_rate.to_f64()
+    let frame_length = nonneg_u64(fmax(((frame_ms / 1000.0) * rate).round(), 1.0))
+    let hop_length = nonneg_u64(fmax(((hop_ms / 1000.0) * rate).round(), 1.0))
+    let frames: Vec<FrameStats> = []
+    let offset: u64 = 0
+    while offset < samples.len() {
+        let end = umin(offset + frame_length, samples.len())
+        let energy: f64 = 0.0
+        for i in offset..end {
+            let value = samples[i].to_f64()
+            energy = energy + value * value
+        }
+        let crossings: u64 = 0
+        if end > offset {
+            let previous = negative(samples[offset])
+            for i in (offset + 1)..end {
+                let current = negative(samples[i])
+                if current != previous {
+                    crossings += 1
+                }
+                previous = current
+            }
+        }
+        let length = end - offset
+        let time = offset.to_f64() / rate
+        let rms = (energy / length.to_f64()).sqrt()
+        let zcr = if length > 1 {
+            crossings.to_f64() / (length - 1).to_f64()
+        } else {
+            0.0
+        }
+        frames.push(FrameStats { time, rms, zcr })
+        offset += hop_length
+    }
+    (frames, hop_length.to_f64() / rate)
+}
+
+/// Merges speech ranges separated by at most `min_gap_seconds`.
+pub fn merge_ranges(ranges: [SpeechRange], min_gap_seconds: f64) -> Vec<SpeechRange> {
+    let merged: Vec<SpeechRange> = []
+    for range in ranges {
+        if merged.len() > 0
+            && range.start - merged[merged.len() - 1].end <= min_gap_seconds
+        {
+            let last = merged.len() - 1
+            let previous_end = merged[last].end
+            merged[last].end = fmax(previous_end, range.end)
+        } else {
+            merged.push(range)
+        }
+    }
+    merged
+}
+
+/// Detects speech ranges from 16 kHz mono samples using adaptive RMS thresholds.
+pub fn detect_speech(
+    samples: [f32],
+    sample_rate: u64,
+    options: VadOptions,
+) -> Vec<SpeechRange> {
+    let empty: Vec<SpeechRange> = []
+    if samples.len() == 0 || sample_rate == 0 {
+        return empty
+    }
+    let frame_ms = option_f64(options.frame_ms, 20.0)
+    let hop_ms = option_f64(options.hop_ms, 10.0)
+    let absolute_floor = option_f64(options.absolute_floor, 0.004)
+    let threshold_factor = option_f64(options.threshold_factor, 3.0)
+    let hangover_ms = option_f64(options.hangover_ms, 220.0)
+    let min_speech_ms = option_f64(options.min_speech_ms, 200.0)
+    let min_gap_ms = option_f64(options.min_gap_ms, 300.0)
+    let padding_ms = option_f64(options.padding_ms, 80.0)
+    let max_zcr = option_f64(options.max_zcr, 0.45)
+    let stats = frame_stats(samples, sample_rate, frame_ms, hop_ms)
+    let frames = stats.0
+    let hop_seconds = stats.1
+    if frames.len() == 0 {
+        return empty
+    }
+    let rms: Vec<f64> = []
+    for i in 0..frames.len() {
+        rms.push(frames[i].rms)
+    }
+    rms.sort_by { left, right => compare_f64(left, right) }
+    let noise_index = umin(
+        nonneg_u64((0.1 * rms.len().to_f64()).floor()),
+        rms.len() - 1,
+    )
+    let loud_index = umin(
+        nonneg_u64((0.9 * rms.len().to_f64()).floor()),
+        rms.len() - 1,
+    )
+    let noise_floor = fmax(0.00001, rms[noise_index])
+    let loud_level = rms[loud_index]
+    let has_silence = loud_level > 0.0 && noise_floor < loud_level * 0.25
+    let enter_threshold = if has_silence {
+        fmin(fmax(noise_floor * threshold_factor, absolute_floor), loud_level * 0.6)
+    } else {
+        fmax(loud_level * 0.15, absolute_floor)
+    }
+    let exit_threshold = fmax(absolute_floor * 0.6, enter_threshold * 0.55)
+    let hangover_frames = umax(nonneg_u64((hangover_ms / hop_ms).round()), 1)
+
+    let raw: Vec<SpeechRange> = []
+    let in_speech = false
+    let start = 0.0
+    let silence_frames: u64 = 0
+    for i in 0..frames.len() {
+        let frame = frames[i]
+        let threshold = if in_speech { exit_threshold } else { enter_threshold }
+        let active = frame.rms >= threshold
+            && (frame.zcr <= max_zcr || frame.rms >= enter_threshold * 2.5)
+        if active {
+            silence_frames = 0
+            if !in_speech {
+                in_speech = true
+                start = frame.time
+            }
+        } else if in_speech {
+            silence_frames += 1
+            if silence_frames >= hangover_frames {
+                let end = frame.time - (silence_frames - 1).to_f64() * hop_seconds
+                if end > start {
+                    raw.push(SpeechRange { start, end })
+                }
+                in_speech = false
+            }
+        }
+    }
+    if in_speech && frames.len() > 0 {
+        let last = frames[frames.len() - 1]
+        raw.push(SpeechRange { start, end: last.time + hop_seconds })
+    }
+
+    let duration = samples.len().to_f64() / sample_rate.to_f64()
+    let min_speech_seconds = min_speech_ms / 1000.0
+    let padding_seconds = padding_ms / 1000.0
+    let padded: Vec<SpeechRange> = []
+    for i in 0..raw.len() {
+        let range = raw[i]
+        if range.end - range.start >= min_speech_seconds {
+            padded.push(SpeechRange {
+                start: fmax(range.start - padding_seconds, 0.0),
+                end: fmin(range.end + padding_seconds, duration),
+            })
+        }
+    }
+    padded.sort_by { left, right => compare_f64(left.start, right.start) }
+    let merged = merge_ranges(padded, min_gap_ms / 1000.0)
+    let out: Vec<SpeechRange> = []
+    for range in merged {
+        out.push(SpeechRange {
+            start: round_ms(range.start),
+            end: round_ms(range.end),
+        })
+    }
+    out
+}
+
+priv fn push_idle(
+    mut idle: Vec<SpeechRange>,
+    start: f64,
+    end: f64,
+    min_idle: f64,
+) {
+    if end - start >= min_idle {
+        idle.push(SpeechRange { start: round_ms(start), end: round_ms(end) })
+    }
+}
+
+/// Complement of speech, filtered to real idle stretches.
+pub fn detect_idle(
+    samples: [f32],
+    sample_rate: u64,
+    options: VadOptions,
+    min_idle_ms: Option<f64>,
+) -> Vec<SpeechRange> {
+    let idle: Vec<SpeechRange> = []
+    if samples.len() == 0 || sample_rate == 0 {
+        return idle
+    }
+    let duration = samples.len().to_f64() / sample_rate.to_f64()
+    let min_idle = option_f64(min_idle_ms, 500.0) / 1000.0
+    let cursor = 0.0
+    let speech = detect_speech(samples, sample_rate, options)
+    for i in 0..speech.len() {
+        let range = speech[i]
+        push_idle(mut idle, cursor, range.start, min_idle)
+        cursor = fmax(cursor, range.end)
+    }
+    push_idle(mut idle, cursor, duration, min_idle)
+    idle
+}

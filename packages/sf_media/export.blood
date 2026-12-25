@@ -1,0 +1,609 @@
+namespace sf_media.export
+
+/// Export container/codec family.
+@derive(Copy, Eq, Show)
+pub enum ExportFormat {
+    Mp4
+    Webm
+    Gif
+}
+
+/// Resolution/bitrate presets.
+@derive(Copy, Eq, Show)
+pub enum ExportPreset {
+    P720
+    P1080
+    P4k
+    Gif
+}
+
+pub fn ExportPreset.dimensions(preset: ExportPreset) -> (u32, u32) {
+    match preset {
+        .P720 => (1280, 720)
+        .P1080 => (1920, 1080)
+        .P4k => (3840, 2160)
+        .Gif => (1280, 720)
+    }
+}
+
+pub fn ExportPreset.bitrate(preset: ExportPreset) -> u64 {
+    match preset {
+        .P720 => 5_000_000
+        .P1080 => 12_000_000
+        .P4k => 40_000_000
+        .Gif => 0
+    }
+}
+
+pub fn ExportPreset.max_fps(preset: ExportPreset) -> f64 {
+    match preset {
+        .Gif => 15.0
+        _ => 240.0
+    }
+}
+
+pub fn ExportFormat.extension(format: ExportFormat) -> str {
+    match format {
+        .Mp4 => "mp4"
+        .Webm => "webm"
+        .Gif => "gif"
+    }
+}
+
+pub fn ExportFormat.codec_id(format: ExportFormat) -> u32 {
+    match format {
+        .Mp4 => sf_media.CODEC_MP4
+        .Webm => sf_media.CODEC_WEBM
+        .Gif => sf_media.CODEC_GIF
+    }
+}
+
+/// Errors planning or encoding an export.
+@derive(Copy, Eq, Show)
+pub struct ExportError {
+    pub code: u32 = 0
+}
+
+pub const EXPORT_ERROR_INVALID_RANGE: u32 = 1
+pub const EXPORT_ERROR_INVALID_FPS: u32 = 2
+pub const EXPORT_ERROR_ENCODE: u32 = 3
+
+/// Settings describing one export request.
+pub struct ExportSettings {
+    pub format: ExportFormat = ExportFormat.Mp4
+    pub preset: ExportPreset = ExportPreset.P1080
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub fps: f64 = 0.0
+    pub source_width: u32 = 1920
+    pub source_height: u32 = 1080
+    pub source_fps: f64 = 30.0
+    pub duration: f64 = 1.0
+    pub start: f64 = 0.0
+    pub end: f64 = -1.0
+    pub audio: bool = false
+    pub video_bitrate: u64 = 0
+    pub audio_bitrate: u64 = 192_000
+    pub audio_sample_rate: u32 = 48_000
+    pub audio_channels: u32 = 2
+}
+
+/// Fully resolved export plan.
+pub struct ExportPlan {
+    pub width: u32
+    pub height: u32
+    pub aspect: f64
+    pub start: f64
+    pub end: f64
+    pub duration: f64
+    pub fps: f64
+    pub frames: u64
+    pub frame_duration: f64
+    pub format: ExportFormat
+    pub video_codec: str
+    pub audio_codec: str
+    pub audio: bool
+    pub video_bitrate: u64
+    pub audio_bitrate: u64
+    pub audio_sample_rate: u32
+    pub audio_channels: u32
+    pub estimated_bytes: u64
+}
+
+pub fn ExportPlan.extension(plan: ExportPlan) -> str {
+    plan.format.extension()
+}
+
+pub const GIF_MAX_FPS: f64 = 15.0
+pub const GIF_MAX_LONG_EDGE: u32 = 1280
+pub const MIN_VIDEO_BITRATE: u64 = 100_000
+pub const MAX_VIDEO_BITRATE: u64 = 80_000_000
+
+/// Rounds to the nearest whole value and truncates to a multiple of 4 (min 4).
+pub fn round_dimension(value: f64) -> u32 {
+    if !std.f64.is_finite(value) {
+        return 4
+    }
+    let rounded = std.f64.round(value)
+    if rounded < 4.0 {
+        return 4
+    }
+    let whole = rounded.to_u32()
+    let aligned = (whole / 4) * 4
+    if aligned < 4 { 4 } else { aligned }
+}
+
+/// Caps GIF output to a 1280px long edge while keeping multiples of 4.
+pub fn cap_gif_size(width: u32, height: u32) -> (u32, u32) {
+    let long_edge = if width > height { width } else { height }
+    if long_edge <= GIF_MAX_LONG_EDGE {
+        return (width, height)
+    }
+    let scale = GIF_MAX_LONG_EDGE.to_f64() / long_edge.to_f64()
+    (
+        round_dimension(width.to_f64() * scale),
+        round_dimension(height.to_f64() * scale),
+    )
+}
+
+/// Number of output frames for a duration and frame rate (ceil, minimum 1).
+pub fn frame_count(duration: f64, fps: f64) -> u64 {
+    if duration <= 0.0 || fps <= 0.0 {
+        return 1
+    }
+    let count = std.f64.ceil(duration * fps - 1e-6)
+    if count < 1.0 { 1 } else { count.to_u64() }
+}
+
+fn finite_or(value: f64, fallback: f64) -> f64 {
+    if std.f64.is_finite(value) { value } else { fallback }
+}
+
+/// Builds a concrete export plan from settings.
+pub fn plan_export(settings: ExportSettings) -> ExportPlan fails { ExportError } {
+    let is_gif = match settings.format {
+        .Gif => true
+        _ => false
+    }
+    let src_w = if settings.source_width > 0 { settings.source_width } else { 1920 }
+    let src_h = if settings.source_height > 0 { settings.source_height } else { 1080 }
+    let src_aspect = src_w.to_f64() / src_h.to_f64()
+    let preset_dims = settings.preset.dimensions()
+    let (base_w, base_h) = if settings.width > 0 && settings.height > 0 {
+        (
+            round_dimension(settings.width.to_f64()),
+            round_dimension(settings.height.to_f64()),
+        )
+    } else if settings.width > 0 {
+        let w = round_dimension(settings.width.to_f64())
+        (w, round_dimension(w.to_f64() / src_aspect))
+    } else if settings.height > 0 {
+        let h = round_dimension(settings.height.to_f64())
+        (round_dimension(h.to_f64() * src_aspect), h)
+    } else {
+        (preset_dims.0, preset_dims.1)
+    }
+    let (width, height) = if is_gif { cap_gif_size(base_w, base_h) } else { (base_w, base_h) }
+    let aspect = width.to_f64() / height.to_f64()
+
+    let total = if std.f64.is_finite(settings.duration) && settings.duration > 0.0 {
+        settings.duration
+    } else {
+        0.0
+    }
+    let start_raw = finite_or(settings.start, 0.0)
+    let start = std.f64.clamp(start_raw, 0.0, total)
+    let end_raw = if settings.end < 0.0 || !std.f64.is_finite(settings.end) {
+        total
+    } else {
+        settings.end
+    }
+    let end = std.f64.clamp(end_raw, 0.0, total)
+    if end <= start {
+        fail ExportError { code: EXPORT_ERROR_INVALID_RANGE }
+    }
+    let duration = end - start
+
+    let fps_input = if settings.fps == 0.0 { settings.source_fps } else { settings.fps }
+    if !std.f64.is_finite(fps_input) || fps_input <= 0.0 {
+        fail ExportError { code: EXPORT_ERROR_INVALID_FPS }
+    }
+    let fps_clamped = std.f64.clamp(fps_input, 1.0, 240.0)
+    let fps_rounded = std.f64.round(fps_clamped * 1000.0) / 1000.0
+    let fps = if is_gif {
+        std.f64.min(fps_rounded, GIF_MAX_FPS)
+    } else {
+        fps_rounded
+    }
+    let frames = frame_count(duration, fps)
+    let frame_duration = 1.0 / fps
+
+    let audio = settings.audio && !is_gif
+    let video_bitrate = if is_gif {
+        0
+    } else if settings.video_bitrate > 0 {
+        let clamped = if settings.video_bitrate < MIN_VIDEO_BITRATE {
+            MIN_VIDEO_BITRATE
+        } else if settings.video_bitrate > MAX_VIDEO_BITRATE {
+            MAX_VIDEO_BITRATE
+        } else {
+            settings.video_bitrate
+        }
+        (clamped / 1000) * 1000
+    } else {
+        settings.preset.bitrate()
+    }
+    let audio_bitrate = if settings.audio_bitrate < 32_000 {
+        32_000
+    } else if settings.audio_bitrate > 512_000 {
+        512_000
+    } else {
+        settings.audio_bitrate
+    }
+    let audio_sample_rate = if settings.audio_sample_rate >= 8_000 && settings.audio_sample_rate <= 192_000 {
+        settings.audio_sample_rate
+    } else {
+        48_000
+    }
+    let audio_channels = if settings.audio_channels == 0 {
+        2
+    } else if settings.audio_channels > 8 {
+        8
+    } else {
+        settings.audio_channels
+    }
+    let bits_per_sec = video_bitrate.to_f64() + if audio { audio_bitrate.to_f64() } else { 0.0 }
+    let estimated = std.f64.ceil((bits_per_sec / 8.0) * duration * 1.02) + 131_072.0
+    let estimated_bytes = if estimated < 0.0 { 0 } else { estimated.to_u64() }
+    let video_codec = match settings.format {
+        .Mp4 => "h264"
+        .Webm => "vp9"
+        .Gif => "gif"
+    }
+    let audio_codec = if audio {
+        match settings.format {
+            .Webm => "opus"
+            _ => "aac"
+        }
+    } else {
+        ""
+    }
+    ExportPlan {
+        width: width
+        height: height
+        aspect: aspect
+        start: start
+        end: end
+        duration: duration
+        fps: fps
+        frames: frames
+        frame_duration: frame_duration
+        format: settings.format
+        video_codec: video_codec
+        audio_codec: audio_codec
+        audio: audio
+        video_bitrate: video_bitrate
+        audio_bitrate: audio_bitrate
+        audio_sample_rate: audio_sample_rate
+        audio_channels: audio_channels
+        estimated_bytes: estimated_bytes
+    }
+}
+
+/// Which encoders are available in the linked FFmpeg build.
+@derive(Copy, Eq, Show)
+pub struct ExportCapabilities {
+    pub mask: u32 = 0
+    pub h264_vaapi: bool = false
+    pub hevc_vaapi: bool = false
+    pub libopenh264: bool = false
+    pub libx264: bool = false
+    pub libvpx_vp9: bool = false
+    pub libsvtav1: bool = false
+    pub gif: bool = false
+    pub aac: bool = false
+    pub libopus: bool = false
+}
+
+pub fn probe_capabilities() -> ExportCapabilities needs { sf_media.FfRaw } {
+    let mask = sf_media.probe_encoders()
+    ExportCapabilities {
+        mask: mask
+        h264_vaapi: (mask & sf_media.ENC_H264_VAAPI) != 0
+        hevc_vaapi: (mask & sf_media.ENC_HEVC_VAAPI) != 0
+        libopenh264: (mask & sf_media.ENC_LIBOPENH264) != 0
+        libx264: (mask & sf_media.ENC_LIBX264) != 0
+        libvpx_vp9: (mask & sf_media.ENC_LIBVPX_VP9) != 0
+        libsvtav1: (mask & sf_media.ENC_LIBSVTAV1) != 0
+        gif: (mask & sf_media.ENC_GIF) != 0
+        aac: (mask & sf_media.ENC_AAC) != 0
+        libopus: (mask & sf_media.ENC_LIBOPUS) != 0
+    }
+}
+
+pub fn ExportCapabilities.supports(caps: ExportCapabilities, format: ExportFormat) -> bool {
+    match format {
+        .Mp4 => caps.h264_vaapi || caps.hevc_vaapi || caps.libopenh264 || caps.libx264
+        .Webm => caps.libvpx_vp9
+        .Gif => caps.gif
+    }
+}
+
+pub fn ExportCapabilities.audio_supported(caps: ExportCapabilities, format: ExportFormat) -> bool {
+    match format {
+        .Mp4 => caps.aac
+        .Webm => caps.libopus
+        .Gif => false
+    }
+}
+
+pub fn ExportCapabilities.best_encoder(caps: ExportCapabilities, format: ExportFormat) -> str {
+    match format {
+        .Mp4 => if caps.h264_vaapi {
+            "h264_vaapi"
+        } else if caps.libx264 {
+            "libx264"
+        } else if caps.libopenh264 {
+            "libopenh264"
+        } else {
+            "mpeg4"
+        }
+        .Webm => "libvpx-vp9"
+        .Gif => "gif"
+    }
+}
+
+/// Live encoder session backed by one C encoder handle.
+pub struct EncoderSession {
+    handle: u64
+    path: str
+    width: u32
+    height: u32
+    fps: f64
+    format: ExportFormat
+    has_audio: bool
+    sample_rate: u32
+    frames_written: u64
+    audio_frames_written: u64
+    closed: bool
+}
+
+pub fn EncoderSession.open(out_path: str, width: u32, height: u32, fps: f64, bitrate: u64, format: ExportFormat, has_audio: bool, sample_rate: u32) -> EncoderSession needs { sf_media.FfRaw } fails { ExportError } {
+    let handle = sf_media.raw_open_encoder(
+        out_path,
+        width,
+        height,
+        fps,
+        bitrate,
+        format.codec_id(),
+        if has_audio { 1 } else { 0 },
+        sample_rate,
+    )
+    if handle == 0 {
+        fail ExportError { code: EXPORT_ERROR_ENCODE }
+    }
+    EncoderSession {
+        handle: handle
+        path: out_path.clone()
+        width: width
+        height: height
+        fps: fps
+        format: format
+        has_audio: has_audio
+        sample_rate: sample_rate
+        frames_written: 0
+        audio_frames_written: 0
+        closed: false
+    }
+}
+
+pub fn EncoderSession.open_plan(out_path: str, plan: ExportPlan) -> EncoderSession needs { sf_media.FfRaw } fails { ExportError } {
+    EncoderSession.open(
+        out_path,
+        plan.width,
+        plan.height,
+        plan.fps,
+        plan.video_bitrate,
+        plan.format,
+        plan.audio,
+        plan.audio_sample_rate,
+    )?
+}
+
+pub fn EncoderSession.handle(session: EncoderSession) -> u64 {
+    session.handle
+}
+
+pub fn EncoderSession.path(session: EncoderSession) -> str {
+    session.path.clone()
+}
+
+pub fn EncoderSession.frames_written(session: EncoderSession) -> u64 {
+    session.frames_written
+}
+
+pub fn EncoderSession.audio_frames_written(session: EncoderSession) -> u64 {
+    session.audio_frames_written
+}
+
+pub fn EncoderSession.is_closed(session: EncoderSession) -> bool {
+    session.closed
+}
+
+pub fn EncoderSession.encode_frame_rgba(mut session: EncoderSession, rgba: [u8], width: u32, height: u32, pts_idx: u64) -> () needs { sf_media.FfRaw } fails { ExportError } {
+    if session.closed {
+        fail ExportError { code: EXPORT_ERROR_ENCODE }
+    }
+    let rc = sf_media.raw_encode_frame_rgba(session.handle, rgba, width, height, pts_idx)
+    if rc != 0 {
+        fail ExportError { code: EXPORT_ERROR_ENCODE }
+    }
+    session.frames_written += 1
+}
+
+pub fn EncoderSession.encode_frame(mut session: EncoderSession, frame: sf_media.FrameBuffer, pts_idx: u64) -> () needs { sf_media.FfRaw } fails { ExportError } {
+    session.encode_frame_rgba(frame.pixels.view_of(), frame.width, frame.height, pts_idx)?
+}
+
+pub fn EncoderSession.encode_audio(mut session: EncoderSession, pcm: [f32], frames: u32) -> () needs { sf_media.FfRaw } fails { ExportError } {
+    if session.closed {
+        fail ExportError { code: EXPORT_ERROR_ENCODE }
+    }
+    if !session.has_audio {
+        if frames == 0 {
+            return
+        }
+        fail ExportError { code: EXPORT_ERROR_ENCODE }
+    }
+    let rc = sf_media.raw_encode_audio_f32(session.handle, pcm, frames)
+    if rc != 0 {
+        fail ExportError { code: EXPORT_ERROR_ENCODE }
+    }
+    session.audio_frames_written += frames.to_u64()
+}
+
+pub fn EncoderSession.close(mut session: EncoderSession) -> () needs { sf_media.FfRaw } fails { ExportError } {
+    if session.closed {
+        return
+    }
+    let handle = session.handle
+    session.closed = true
+    session.handle = 0
+    let rc = sf_media.raw_close_encoder(handle)
+    if rc != 0 {
+        fail ExportError { code: EXPORT_ERROR_ENCODE }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Subtitles (SRT / WebVTT)
+// ---------------------------------------------------------------------------
+
+/// One timed subtitle cue in output-timeline seconds.
+@derive(Show)
+pub struct SubtitleCue {
+    pub start: f64 = 0.0
+    pub end: f64 = 0.0
+    pub text: str = ""
+}
+
+fn push_pad2(mut out: str, value: u64) {
+    if value < 10 {
+        out.push("0")
+        out.push_u64(value)
+    } else {
+        out.push_u64(value)
+    }
+}
+
+fn push_pad3(mut out: str, value: u64) {
+    if value < 10 {
+        out.push("00")
+        out.push_u64(value)
+    } else if value < 100 {
+        out.push("0")
+        out.push_u64(value)
+    } else {
+        out.push_u64(value)
+    }
+}
+
+/// Formats seconds as `HH:MM:SS<sep>mmm` (SRT uses `,`, WebVTT uses `.`).
+pub fn format_timestamp(seconds: f64, decimal_separator: u8) -> str {
+    let total_ms: u64 = if std.f64.is_finite(seconds) && seconds > 0.0 {
+        std.f64.round(seconds * 1000.0).to_u64()
+    } else {
+        0
+    }
+    let total_seconds = total_ms / 1000
+    let h = total_seconds / 3600
+    let m = (total_seconds / 60) % 60
+    let s = total_seconds % 60
+    let ms = total_ms % 1000
+    let out: str = ""
+    push_pad2(mut out, h)
+    out.push(":")
+    push_pad2(mut out, m)
+    out.push(":")
+    push_pad2(mut out, s)
+    out.push_byte(decimal_separator & 127)
+    push_pad3(mut out, ms)
+    out
+}
+
+/// Projects cues into `[range_start, range_end]`, clamped, relative, sorted.
+pub fn project_cues(cues: [SubtitleCue], range_start: f64, range_end: f64) -> Vec<SubtitleCue> {
+    let start = if std.f64.is_finite(range_start) && range_start > 0.0 {
+        range_start
+    } else {
+        0.0
+    }
+    let end = if std.f64.is_finite(range_end) && range_end > start {
+        range_end
+    } else {
+        start
+    }
+    let duration = end - start
+    let out = Vec.new()
+    for cue in cues {
+        if !std.f64.is_finite(cue.start) || !std.f64.is_finite(cue.end) {
+            continue
+        }
+        let text = cue.text.trim()
+        if text.is_empty() {
+            continue
+        }
+        let cue_start = std.f64.clamp(cue.start - start, 0.0, duration)
+        let cue_end = std.f64.clamp(cue.end - start, 0.0, duration)
+        if cue_end <= cue_start {
+            continue
+        }
+        out.push(SubtitleCue { start: cue_start, end: cue_end, text: text })
+    }
+    out.sort_by { a, b =>
+        if a.start < b.start {
+            .Less
+        } else if a.start > b.start {
+            .Greater
+        } else if a.end < b.end {
+            .Less
+        } else if a.end > b.end {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    out
+}
+
+/// Renders cues in SubRip (`.srt`) format. Empty input yields an empty string.
+pub fn write_srt(cues: [SubtitleCue]) -> str {
+    let out: str = ""
+    let index: u64 = 0
+    for cue in cues {
+        index += 1
+        out.push_u64(index)
+        out.push("\n")
+        out.push(format_timestamp(cue.start, ','))
+        out.push(" --> ")
+        out.push(format_timestamp(cue.end, ','))
+        out.push("\n")
+        out.push(cue.text)
+        out.push("\n\n")
+    }
+    out
+}
+
+/// Renders cues in WebVTT (`.vtt`) format. Empty input yields just the header.
+pub fn write_vtt(cues: [SubtitleCue]) -> str {
+    let out: str = "WEBVTT\n\n"
+    for cue in cues {
+        out.push(format_timestamp(cue.start, '.'))
+        out.push(" --> ")
+        out.push(format_timestamp(cue.end, '.'))
+        out.push("\n")
+        out.push(cue.text)
+        out.push("\n\n")
+    }
+    out
+}

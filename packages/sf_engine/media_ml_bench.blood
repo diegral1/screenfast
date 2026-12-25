@@ -1,0 +1,66 @@
+namespace sf_engine.media_ml_bench
+
+priv fn bench_vad_samples() -> Vec<f32> {
+    let samples: Vec<f32> = Vec.with_capacity(32000)
+    for i in 0..32000 {
+        let phase = i % 16000
+        let value: f32 = if phase >= 3200 && phase < 9600 {
+            if (i % 8) < 4 { 0.3 } else { -0.3 }
+        } else {
+            0.0
+        }
+        samples.push(value)
+    }
+    samples
+}
+
+priv fn bench_waveform_samples() -> Vec<f32> {
+    let samples: Vec<f32> = Vec.with_capacity(48000)
+    for i in 0..48000 {
+        let phase = i % 480
+        let base: f32 = if phase < 240 { 0.6 } else { -0.6 }
+        let ripple: f32 = ((i % 7).to_f32() - 3.0) * 0.01
+        samples.push(base + ripple)
+    }
+    samples
+}
+
+/// Measures adaptive voice-activity detection over two seconds of 16 kHz mono audio.
+pub fn bench_vad_energy(mut b: std.perf.Bencher) -> u64 {
+    let samples = bench_vad_samples()
+    let options = sf_engine.ml.VadOptions.default()
+    let acc: u64 = 0
+    while b.step() {
+        let ranges = sf_engine.ml.detect_speech(samples, 16000, options)
+        acc = acc.wrapping_add(ranges.len())
+    }
+    acc
+}
+
+/// Measures streaming waveform peak accumulation over one second of 48 kHz audio.
+pub fn bench_waveform_peaks(mut b: std.perf.Bencher) -> u64 {
+    let samples = bench_waveform_samples()
+    let acc: u64 = 0
+    while b.step() {
+        let peaks = sf_engine.media_math.PeakAccumulator.new(0.0, 1.0, 48000, 512)
+        let offset: u64 = 0
+        while offset < samples.len() {
+            let end = if offset + 1024 < samples.len() {
+                offset + 1024
+            } else {
+                samples.len()
+            }
+            peaks.push_interleaved(samples[offset..end], 1, offset.to_f64() / 48000.0)
+            offset = end
+        }
+        let out = peaks.finish()
+        let nonzero: u64 = 0
+        for i in 0..out.len() {
+            if out[i] != 0.0 {
+                nonzero += 1
+            }
+        }
+        acc = acc.wrapping_add(nonzero.wrapping_add(out.len()))
+    }
+    acc
+}

@@ -1,0 +1,897 @@
+namespace sf_engine.editor
+
+// -- constants --------------------------------------------------------------------------------
+
+pub const BUBBLE_MARGIN: f64 = 48.0
+priv const GEST_DEG: f64 = 0.017453292519943295
+priv const GEST_EPSILON: f64 = 1e-4
+priv const GEST_MIN_SIZE: f64 = 32.0
+priv const GEST_MIN_ZOOM: f64 = 1.0
+priv const GEST_MAX_ZOOM: f64 = 4.0
+
+// -- helpers ----------------------------------------------------------------------------------
+
+priv fn gest_clamp(value: f64, min: f64, max: f64) -> f64 {
+    std.f64.min(std.f64.max(value, min), max)
+}
+
+priv fn gest_finite(value: f64, fallback: f64) -> f64 {
+    if value.is_finite() { value } else { fallback }
+}
+
+priv fn gest_safe_scale(t: sf_core.Transform) -> f64 {
+    if t.scale.is_finite() && t.scale > 0.0 { t.scale } else { 1.0 }
+}
+
+priv fn gest_is_finite_rect(r: sf_core.Rect) -> bool {
+    r.x.is_finite() && r.y.is_finite() && r.width.is_finite() && r.height.is_finite()
+}
+
+priv fn gest_cmp_f64(a: f64, b: f64) -> std.Ordering {
+    if a < b { std.Ordering.Less } else if a > b { std.Ordering.Greater } else { std.Ordering.Equal }
+}
+
+// -- types ------------------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum ResizeHandle {
+    Nw,
+    N,
+    Ne,
+    E,
+    Se,
+    S,
+    Sw,
+    W,
+}
+
+@derive(Copy, Eq, Show)
+pub struct ResizeOptions {
+    pub keep_aspect: bool = false
+    pub from_center: bool = false
+    pub min_size: Option<f64> = .None
+}
+
+pub fn ResizeOptions.default() -> ResizeOptions {
+    ResizeOptions { keep_aspect: false, from_center: false, min_size: .None }
+}
+
+@derive(Copy, Eq, Show)
+pub struct RotateOptions {
+    pub snap: bool = false
+    pub snap_step: Option<f64> = .None
+}
+
+pub fn RotateOptions.default() -> RotateOptions {
+    RotateOptions { snap: false, snap_step: .None }
+}
+
+@derive(Eq, Show)
+pub struct SelectableClip {
+    pub id: str = ""
+    pub transform: sf_core.Transform
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum SnapAxis {
+    X,
+    Y,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SnapGuide {
+    pub axis: SnapAxis = SnapAxis.X
+    pub position: f64 = 0.0
+}
+
+pub struct SnapOptions {
+    pub canvas: sf_core.Size
+    pub targets: Vec<sf_core.Rect> = []
+    pub safe_area: Option<sf_core.Rect> = .None
+    pub threshold: f64 = 8.0
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SnapOutcome {
+    pub dx: f64 = 0.0
+    pub dy: f64 = 0.0
+    pub guides: Vec<SnapGuide> = []
+}
+
+pub struct SnappedResize {
+    pub transform: sf_core.Transform
+    pub guides: Vec<SnapGuide> = []
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Camera {
+    pub scale: f64 = 1.0
+    pub center_x: f64 = 0.0
+    pub center_y: f64 = 0.0
+    pub velocity_x: f64 = 0.0
+    pub velocity_y: f64 = 0.0
+    pub velocity_scale: f64 = 0.0
+}
+
+pub fn Camera.centered(width: f64, height: f64) -> Camera {
+    Camera {
+        scale: 1.0,
+        center_x: width / 2.0,
+        center_y: height / 2.0,
+        velocity_x: 0.0,
+        velocity_y: 0.0,
+        velocity_scale: 0.0,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum BubbleCorner {
+    Nw,
+    Ne,
+    Sw,
+    Se,
+}
+
+priv const GEST_BUBBLE_CORNERS: [BubbleCorner; 4] = [
+    BubbleCorner.Nw, BubbleCorner.Ne, BubbleCorner.Sw, BubbleCorner.Se,
+]
+
+@derive(Copy, Eq, Show)
+pub struct BubbleSnap {
+    pub dx: f64 = 0.0
+    pub dy: f64 = 0.0
+    pub corner: BubbleCorner = BubbleCorner.Nw,
+}
+
+// -- geometry ---------------------------------------------------------------------------------
+
+pub fn clip_center(t: sf_core.Transform) -> sf_core.Point {
+    sf_core.Point.new(t.x + t.width / 2.0, t.y + t.height / 2.0)
+}
+
+pub fn effective_rect(t: sf_core.Transform) -> sf_core.Rect {
+    let c = clip_center(t)
+    let w = t.width * gest_safe_scale(t)
+    let h = t.height * gest_safe_scale(t)
+    sf_core.Rect.new(c.x - w / 2.0, c.y - h / 2.0, w, h)
+}
+
+pub fn clip_corners(t: sf_core.Transform) -> Vec<sf_core.Point> {
+    let c = clip_center(t)
+    let r = effective_rect(t)
+    let hw = r.width / 2.0
+    let hh = r.height / 2.0
+    let rad = t.rotation * GEST_DEG
+    let cos_v = std.f64.cos(rad)
+    let sin_v = std.f64.sin(rad)
+    let corners: Vec<sf_core.Point> = []
+    corners.push(sf_core.Point.new(c.x + (-hw) * cos_v - (-hh) * sin_v, c.y + (-hw) * sin_v + (-hh) * cos_v))
+    corners.push(sf_core.Point.new(c.x + hw * cos_v - (-hh) * sin_v, c.y + hw * sin_v + (-hh) * cos_v))
+    corners.push(sf_core.Point.new(c.x + hw * cos_v - hh * sin_v, c.y + hw * sin_v + hh * cos_v))
+    corners.push(sf_core.Point.new(c.x + (-hw) * cos_v - hh * sin_v, c.y + (-hw) * sin_v + hh * cos_v))
+    corners
+}
+
+pub fn bounds_of(t: sf_core.Transform) -> sf_core.Rect {
+    if t.rotation == 0.0 {
+        return effective_rect(t)
+    }
+    let min_x = std.f64.INFINITY
+    let min_y = std.f64.INFINITY
+    let max_x = std.f64.NEG_INFINITY
+    let max_y = std.f64.NEG_INFINITY
+    for c in clip_corners(t) {
+        min_x = std.f64.min(min_x, c.x)
+        min_y = std.f64.min(min_y, c.y)
+        max_x = std.f64.max(max_x, c.x)
+        max_y = std.f64.max(max_y, c.y)
+    }
+    sf_core.Rect.new(min_x, min_y, max_x - min_x, max_y - min_y)
+}
+
+pub fn union_bounds(transforms: [sf_core.Transform]) -> Option<sf_core.Rect> {
+    let result: Option<sf_core.Rect> = .None
+    for t in transforms {
+        let b = bounds_of(t)
+        match result {
+            .None => result = .Some(b),
+            .Some(a) => {
+                let min_x = std.f64.min(a.x, b.x)
+                let min_y = std.f64.min(a.y, b.y)
+                let max_x = std.f64.max(a.x + a.width, b.x + b.width)
+                let max_y = std.f64.max(a.y + a.height, b.y + b.height)
+                result = .Some(sf_core.Rect.new(min_x, min_y, max_x - min_x, max_y - min_y))
+            }
+        }
+    }
+    result
+}
+
+pub fn point_in_clip(t: sf_core.Transform, point: sf_core.Point) -> bool {
+    let c = clip_center(t)
+    let rad = -t.rotation * GEST_DEG
+    let dx = point.x - c.x
+    let dy = point.y - c.y
+    let lx = dx * std.f64.cos(rad) - dy * std.f64.sin(rad)
+    let ly = dx * std.f64.sin(rad) + dy * std.f64.cos(rad)
+    let r = effective_rect(t)
+    lx.abs() <= r.width / 2.0 && ly.abs() <= r.height / 2.0
+}
+
+pub fn hit_test_clips(clips: [SelectableClip], point: sf_core.Point) -> Option<SelectableClip> {
+    for c in clips {
+        if point_in_clip(c.transform, point) {
+            return .Some(c.clone())
+        }
+    }
+    .None
+}
+
+priv fn gest_normalize_rotation(rotation: f64) -> f64 {
+    ((rotation + 180.0) % 360.0 + 360.0) % 360.0 - 180.0
+}
+
+pub fn sanitize_transform(t: sf_core.Transform) -> sf_core.Transform {
+    sf_core.Transform {
+        x: gest_finite(t.x, 0.0),
+        y: gest_finite(t.y, 0.0),
+        width: std.f64.max(gest_finite(t.width, 1.0), 1.0),
+        height: std.f64.max(gest_finite(t.height, 1.0), 1.0),
+        scale: std.f64.max(gest_finite(t.scale, 1.0), 0.01),
+        rotation: gest_normalize_rotation(gest_finite(t.rotation, 0.0)),
+        opacity: gest_clamp(gest_finite(t.opacity, 1.0), 0.0, 1.0),
+        radius: std.f64.max(gest_finite(t.radius, 0.0), 0.0),
+    }
+}
+
+pub fn translate_transform(t: sf_core.Transform, dx: f64, dy: f64) -> sf_core.Transform {
+    let out = t
+    out.x = gest_finite(t.x, 0.0) + gest_finite(dx, 0.0)
+    out.y = gest_finite(t.y, 0.0) + gest_finite(dy, 0.0)
+    out
+}
+
+pub fn clamp_transform_to_canvas(t: sf_core.Transform, canvas: sf_core.Size, overshoot: f64) -> sf_core.Transform {
+    let safe = sanitize_transform(t)
+    let o = std.f64.max(gest_finite(overshoot, 0.2), 0.0)
+    let c = clip_center(safe)
+    let tx = gest_clamp(c.x, -o * safe.width * safe.scale, canvas.width + o * safe.width * safe.scale) - c.x
+    let ty = gest_clamp(c.y, -o * safe.height * safe.scale, canvas.height + o * safe.height * safe.scale) - c.y
+    safe.x += tx
+    safe.y += ty
+    safe
+}
+
+pub fn clamp_bounds_to_canvas(bounds: sf_core.Rect, canvas: sf_core.Size, overshoot: f64) -> sf_core.Point {
+    if !gest_is_finite_rect(bounds) {
+        return sf_core.Point.new(0.0, 0.0)
+    }
+    let o = std.f64.max(gest_finite(overshoot, 0.2), 0.0)
+    let cx = bounds.x + bounds.width / 2.0
+    let cy = bounds.y + bounds.height / 2.0
+    sf_core.Point.new(
+        gest_clamp(cx, -o * bounds.width, canvas.width + o * bounds.width) - cx,
+        gest_clamp(cy, -o * bounds.height, canvas.height + o * bounds.height) - cy,
+    )
+}
+
+priv fn gest_handle_axes(h: ResizeHandle) -> (f64, f64) {
+    match h {
+        .N => (0.0, -1.0),
+        .S => (0.0, 1.0),
+        .E => (1.0, 0.0),
+        .W => (-1.0, 0.0),
+        .Ne => (1.0, -1.0),
+        .Nw => (-1.0, -1.0),
+        .Se => (1.0, 1.0),
+        .Sw => (-1.0, 1.0),
+    }
+}
+
+pub fn resize_transform(
+    original: sf_core.Transform,
+    handle: ResizeHandle,
+    delta: sf_core.Point,
+    options: ResizeOptions,
+) -> sf_core.Transform {
+    let scale = gest_safe_scale(original)
+    let rad = original.rotation * GEST_DEG
+    let ux = std.f64.cos(rad)
+    let uy = std.f64.sin(rad)
+    let vx = -std.f64.sin(rad)
+    let vy = std.f64.cos(rad)
+    let du = delta.x * ux + delta.y * uy
+    let dv = delta.x * vx + delta.y * vy
+    let (sx, sy) = gest_handle_axes(handle)
+    let min = options.min_size ?? GEST_MIN_SIZE
+    let factor = if options.from_center { 2.0 } else { 1.0 }
+    let bw = std.f64.max(original.width * scale, 1.0)
+    let bh = std.f64.max(original.height * scale, 1.0)
+    let width = bw + sx * du * factor
+    let height = bh + sy * dv * factor
+    if sx == 0.0 {
+        width = bw
+    }
+    if sy == 0.0 {
+        height = bh
+    }
+    if options.keep_aspect {
+        if sx != 0.0 && sy != 0.0 {
+            let kx = width / bw
+            let ky = height / bh
+            let k = if (kx - 1.0).abs() >= (ky - 1.0).abs() { kx } else { ky }
+            width = bw * k
+            height = bh * k
+        } else if sx != 0.0 {
+            height = width * (bh / bw)
+        } else if sy != 0.0 {
+            width = height / (bh / bw)
+        }
+        let k = std.f64.max(
+            std.f64.max(std.f64.max(width / bw, height / bh), std.f64.max(min / bw, min / bh)),
+            0.01,
+        )
+        width = bw * k
+        height = bh * k
+    } else {
+        width = std.f64.max(width, min)
+        height = std.f64.max(height, min)
+    }
+    let su = if options.from_center { 0.0 } else { sx * (width - bw) / 2.0 }
+    let sv = if options.from_center { 0.0 } else { sy * (height - bh) / 2.0 }
+    let c = clip_center(original)
+    let cx = c.x + su * ux + sv * vx
+    let cy = c.y + su * uy + sv * vy
+    sanitize_transform(sf_core.Transform {
+        x: cx - width / 2.0 / scale,
+        y: cy - height / 2.0 / scale,
+        width: width / scale,
+        height: height / scale,
+        scale: original.scale,
+        rotation: original.rotation,
+        opacity: original.opacity,
+        radius: original.radius,
+    })
+}
+
+priv fn gest_moving_probe(bounds: sf_core.Rect, handle: ResizeHandle) -> sf_core.Rect {
+    let (sx, sy) = gest_handle_axes(handle)
+    let x = if sx > 0.0 { bounds.x + bounds.width } else if sx < 0.0 { bounds.x } else { bounds.x + bounds.width / 2.0 }
+    let y = if sy > 0.0 { bounds.y + bounds.height } else if sy < 0.0 { bounds.y } else { bounds.y + bounds.height / 2.0 }
+    sf_core.Rect.new(x, y, 0.0, 0.0)
+}
+
+pub fn resize_transform_snapped(
+    original: sf_core.Transform,
+    handle: ResizeHandle,
+    delta: sf_core.Point,
+    options: ResizeOptions,
+    snap: Option<SnapOptions>,
+) -> SnappedResize {
+    let draft = resize_transform(original, handle, delta, options)
+    let is_some = snap is .Some(_)
+    if options.from_center || !is_some {
+        return SnappedResize { transform: draft, guides: [] }
+    }
+    let s = match snap {
+        .Some(v) => v,
+        .None => return SnappedResize { transform: draft, guides: [] },
+    }
+    let (sx, sy) = gest_handle_axes(handle)
+    let result = snap_bounds(gest_moving_probe(bounds_of(draft), handle), s)
+    let dx = if sx == 0.0 { 0.0 } else { result.dx }
+    let dy = if sy == 0.0 { 0.0 } else { result.dy }
+    if dx == 0.0 && dy == 0.0 {
+        return SnappedResize { transform: draft, guides: [] }
+    }
+    let guides: Vec<SnapGuide> = []
+    for g in result.guides {
+        let keep = match g.axis {
+            .X => sx != 0.0 && dx != 0.0,
+            .Y => sy != 0.0 && dy != 0.0,
+        }
+        if keep {
+            guides.push(g)
+        }
+    }
+    SnappedResize {
+        transform: resize_transform(original, handle, sf_core.Point.new(delta.x + dx, delta.y + dy), options),
+        guides,
+    }
+}
+
+pub fn pointer_angle(center: sf_core.Point, point: sf_core.Point) -> f64 {
+    std.f64.atan2(point.y - center.y, point.x - center.x) / GEST_DEG
+}
+
+pub fn rotate_transform(
+    original: sf_core.Transform,
+    start: sf_core.Point,
+    current: sf_core.Point,
+    options: RotateOptions,
+) -> sf_core.Transform {
+    let c = clip_center(original)
+    let rotation = original.rotation + pointer_angle(c, current) - pointer_angle(c, start)
+    if options.snap {
+        let step = options.snap_step ?? 15.0
+        rotation = (rotation / step).round() * step
+    }
+    sanitize_transform(sf_core.Transform {
+        rotation: gest_normalize_rotation(rotation),
+        ..original
+    })
+}
+
+priv fn gest_edges(start: f64, len: f64) -> [f64; 3] {
+    [start, start + len / 2.0, start + len]
+}
+
+priv fn gest_nearest(
+    values: [f64],
+    start: f64,
+    len: f64,
+    threshold: f64,
+    best: Option<(f64, f64)>,
+) -> Option<(f64, f64)> {
+    let current = best
+    for v in values {
+        for t in gest_edges(start, len) {
+            let d = t - v
+            let accept = d.abs() <= threshold && match current {
+                .Some((bd, _)) => d.abs() < bd.abs(),
+                .None => true,
+            }
+            if accept {
+                current = .Some((d, t))
+            }
+        }
+    }
+    current
+}
+
+pub fn snap_bounds(bounds: sf_core.Rect, options: SnapOptions) -> SnapOutcome {
+    if !gest_is_finite_rect(bounds) {
+        return SnapOutcome { dx: 0.0, dy: 0.0, guides: [] }
+    }
+    let xs = gest_edges(bounds.x, bounds.width)
+    let ys = gest_edges(bounds.y, bounds.height)
+    let bx: Option<(f64, f64)> = .None
+    let by: Option<(f64, f64)> = .None
+    bx = gest_nearest(xs, 0.0, options.canvas.width, options.threshold, bx)
+    by = gest_nearest(ys, 0.0, options.canvas.height, options.threshold, by)
+    if options.safe_area is .Some(s) && gest_is_finite_rect(s) {
+        bx = gest_nearest(xs, s.x, s.width, options.threshold, bx)
+        by = gest_nearest(ys, s.y, s.height, options.threshold, by)
+    }
+    for t in options.targets {
+        bx = gest_nearest(xs, t.x, t.width, options.threshold, bx)
+        by = gest_nearest(ys, t.y, t.height, options.threshold, by)
+    }
+    let guides: Vec<SnapGuide> = []
+    match bx {
+        .Some((_, position)) => guides.push(SnapGuide { axis: SnapAxis.X, position }),
+        .None => {}
+    }
+    match by {
+        .Some((_, position)) => guides.push(SnapGuide { axis: SnapAxis.Y, position }),
+        .None => {}
+    }
+    let dx = match bx { .Some((d, _)) => d, .None => 0.0 }
+    let dy = match by { .Some((d, _)) => d, .None => 0.0 }
+    SnapOutcome { dx, dy, guides }
+}
+
+pub fn rect_from_points(a: sf_core.Point, b: sf_core.Point) -> sf_core.Rect {
+    sf_core.Rect.new(
+        std.f64.min(a.x, b.x),
+        std.f64.min(a.y, b.y),
+        (a.x - b.x).abs(),
+        (a.y - b.y).abs(),
+    )
+}
+
+pub fn rect_corners(rect: sf_core.Rect) -> Vec<sf_core.Point> {
+    let out: Vec<sf_core.Point> = []
+    out.push(sf_core.Point.new(rect.x, rect.y))
+    out.push(sf_core.Point.new(rect.x + rect.width, rect.y))
+    out.push(sf_core.Point.new(rect.x + rect.width, rect.y + rect.height))
+    out.push(sf_core.Point.new(rect.x, rect.y + rect.height))
+    out
+}
+
+priv fn gest_separated(a: [sf_core.Point], b: [sf_core.Point]) -> bool {
+    if a.len() == 0 {
+        return false
+    }
+    for i in 0..a.len() {
+        let c = a[i]
+        let n = a[(i + 1) % a.len()]
+        let ex = n.x - c.x
+        let ey = n.y - c.y
+        let len = std.f64.hypot(ex, ey)
+        if len < 1e-6 {
+            continue
+        }
+        let ax = -ey / len
+        let ay = ex / len
+        let alo = std.f64.INFINITY
+        let ahi = std.f64.NEG_INFINITY
+        for pt in a {
+            let v = pt.x * ax + pt.y * ay
+            alo = std.f64.min(alo, v)
+            ahi = std.f64.max(ahi, v)
+        }
+        let blo = std.f64.INFINITY
+        let bhi = std.f64.NEG_INFINITY
+        for pt in b {
+            let v = pt.x * ax + pt.y * ay
+            blo = std.f64.min(blo, v)
+            bhi = std.f64.max(bhi, v)
+        }
+        if ahi < blo || bhi < alo {
+            return true
+        }
+    }
+    false
+}
+
+pub fn polygons_intersect(a: [sf_core.Point], b: [sf_core.Point]) -> bool {
+    !gest_separated(a, b) && !gest_separated(b, a)
+}
+
+pub fn marquee_selection(clips: [SelectableClip], marquee: sf_core.Rect) -> Vec<str> {
+    if marquee.width < 0.5 && marquee.height < 0.5 {
+        return []
+    }
+    let frame = rect_corners(marquee)
+    let out: Vec<str> = []
+    for c in clips {
+        if polygons_intersect(clip_corners(c.transform), frame) {
+            out.push(c.id.clone())
+        }
+    }
+    out
+}
+
+pub fn visible_clips(project: sf_core.Project, time: f64) -> Vec<sf_core.Clip> {
+    let out: Vec<sf_core.Clip> = []
+    for track in project.tracks {
+        if track.kind != sf_core.TrackKind.Video || track.locked || track.muted {
+            continue
+        }
+        for clip in track.clips {
+            if time >= clip.start && time < clip.start + clip.duration {
+                out.push(clip.clone())
+            }
+        }
+    }
+    out
+}
+
+// -- camera and zoom --------------------------------------------------------------------------
+
+priv fn gest_clamp_scale(scale: f64) -> f64 {
+    gest_clamp(scale, GEST_MIN_ZOOM, GEST_MAX_ZOOM)
+}
+
+pub fn read_normalized_zooms(project: sf_core.Project) -> Vec<sf_core.ZoomSegment> {
+    let out: Vec<sf_core.ZoomSegment> = []
+    match project.zooms {
+        .Some(zs) => {
+            for z in zs {
+                let n = z.clone()
+                n.scale = gest_clamp_scale(gest_finite(z.scale, 1.0))
+                n.focus = gest_read_focus(z.focus)
+                out.push(n)
+            }
+        }
+        .None => {}
+    }
+    out
+}
+
+pub fn gest_read_focus(focus: sf_core.ZoomFocus) -> sf_core.ZoomFocus {
+    sf_core.ZoomFocus {
+        mode: focus.mode,
+        x: gest_clamp(gest_finite(focus.x, 0.5), 0.0, 1.0),
+        y: gest_clamp(gest_finite(focus.y, 0.5), 0.0, 1.0),
+    }
+}
+
+priv fn gest_sample_keyframes(frames: [sf_core.Keyframe], time: f64) -> Option<f64> {
+    let index: Option<u64> = .None
+    for i in 0..frames.len() {
+        if frames[i].time >= time {
+            index = .Some(i)
+            break
+        }
+    }
+    let i = match index {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let f = frames[i]
+    if f.time == time || i == 0 {
+        return .Some(f.value)
+    }
+    let prev = frames[i - 1]
+    let span = f.time - prev.time
+    if span <= 0.0 {
+        .Some(f.value)
+    } else {
+        .Some(prev.value + (f.value - prev.value) * (time - prev.time) / span)
+    }
+}
+
+priv fn gest_has_kf(c: sf_core.Clip) -> bool {
+    let has_scale = match c.keyframes.scale {
+        .Some(v) => !v.is_empty(),
+        .None => false,
+    }
+    let has_x = match c.keyframes.x {
+        .Some(v) => !v.is_empty(),
+        .None => false,
+    }
+    let has_y = match c.keyframes.y {
+        .Some(v) => !v.is_empty(),
+        .None => false,
+    }
+    has_scale || has_x || has_y
+}
+
+pub fn preview_camera(project: sf_core.Project, time: f64) -> Camera {
+    let w = std.f64.max(project.canvas.width.to_f64(), 1.0)
+    let h = std.f64.max(project.canvas.height.to_f64(), 1.0)
+    match project.zooms {
+        .Some(zs) => {
+            for z in zs {
+                if time >= z.start && time < z.end {
+                    let f = gest_read_focus(z.focus)
+                    return Camera {
+                        scale: gest_clamp_scale(gest_finite(z.scale, 1.0)),
+                        center_x: f.x * w,
+                        center_y: f.y * h,
+                        velocity_x: 0.0,
+                        velocity_y: 0.0,
+                        velocity_scale: 0.0,
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    let found: Option<sf_core.Clip> = .None
+    for track in project.tracks {
+        if track.kind != sf_core.TrackKind.Video || track.muted {
+            continue
+        }
+        for clip in track.clips {
+            if time >= clip.start && time < clip.start + clip.duration && gest_has_kf(clip) {
+                found = .Some(clip.clone())
+                break
+            }
+        }
+        if found.is_some() {
+            break
+        }
+    }
+    let camera = Camera.centered(w, h)
+    match found {
+        .Some(c) => {
+            match c.keyframes.scale {
+                .Some(f) => camera.scale = gest_clamp_scale(gest_sample_keyframes(f, time) ?? 1.0),
+                .None => {}
+            }
+            match c.keyframes.x {
+                .Some(f) => camera.center_x = gest_sample_keyframes(f, time) ?? (w / 2.0),
+                .None => {}
+            }
+            match c.keyframes.y {
+                .Some(f) => camera.center_y = gest_sample_keyframes(f, time) ?? (h / 2.0),
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    camera
+}
+
+priv fn gest_camera_scale(c: Camera) -> f64 {
+    std.f64.max(gest_finite(c.scale, 1.0), 1e-4)
+}
+
+pub fn project_point_to_camera(point: sf_core.Point, camera: Camera, canvas: sf_core.Size) -> sf_core.Point {
+    let s = gest_camera_scale(camera)
+    sf_core.Point.new(
+        std.f64.max(canvas.width, 1.0) / 2.0 + (point.x - camera.center_x) * s,
+        std.f64.max(canvas.height, 1.0) / 2.0 + (point.y - camera.center_y) * s,
+    )
+}
+
+pub fn camera_point_to_project(point: sf_core.Point, camera: Camera, canvas: sf_core.Size) -> sf_core.Point {
+    let s = gest_camera_scale(camera)
+    sf_core.Point.new(
+        gest_finite(camera.center_x, 0.0) + (point.x - std.f64.max(canvas.width, 1.0) / 2.0) / s,
+        gest_finite(camera.center_y, 0.0) + (point.y - std.f64.max(canvas.height, 1.0) / 2.0) / s,
+    )
+}
+
+pub fn camera_rect(rect: sf_core.Rect, camera: Camera, canvas: sf_core.Size) -> sf_core.Rect {
+    let s = gest_camera_scale(camera)
+    let c = project_point_to_camera(
+        sf_core.Point.new(rect.x + rect.width / 2.0, rect.y + rect.height / 2.0),
+        camera,
+        canvas,
+    )
+    sf_core.Rect.new(
+        c.x - rect.width * s / 2.0,
+        c.y - rect.height * s / 2.0,
+        rect.width * s,
+        rect.height * s,
+    )
+}
+
+pub fn active_zoom(zooms: [sf_core.ZoomSegment], time: f64) -> Option<sf_core.ZoomSegment> {
+    for z in zooms {
+        if time >= z.start && time < z.end {
+            return .Some(z.clone())
+        }
+    }
+    .None
+}
+
+pub fn zoomed_area(zoom: sf_core.ZoomSegment, canvas: sf_core.Size) -> sf_core.Rect {
+    let w = std.f64.max(canvas.width, 1.0)
+    let h = std.f64.max(canvas.height, 1.0)
+    let s = std.f64.max(gest_finite(zoom.scale, 1.0), GEST_MIN_ZOOM)
+    sf_core.Rect.new(
+        zoom.focus.x * w - w / s / 2.0,
+        zoom.focus.y * h - h / s / 2.0,
+        w / s,
+        h / s,
+    )
+}
+
+pub fn clamp_zoom_focus(focus: sf_core.Point, scale: f64, canvas: sf_core.Size) -> sf_core.Point {
+    clamp_zoom_focus_with_overscan(focus, scale, canvas, sf_core.ZOOM_EDGE_OVERSCAN_DEFAULT)
+}
+
+pub fn clamp_zoom_focus_with_overscan(
+    focus: sf_core.Point,
+    scale: f64,
+    _canvas: sf_core.Size,
+    edge_overscan: f64,
+) -> sf_core.Point {
+    let f = std.f64.max(gest_finite(scale, 1.0), GEST_MIN_ZOOM)
+    let overscan = if edge_overscan.is_finite() {
+        gest_clamp(edge_overscan, 0.0, 0.5)
+    } else {
+        0.0
+    }
+    let margin = (0.5 - overscan) / f
+    let min = margin
+    let max = 1.0 - margin
+    if min > max {
+        return sf_core.Point.new(0.5, 0.5)
+    }
+    sf_core.Point.new(
+        gest_clamp(gest_finite(focus.x, 0.5), min, max),
+        gest_clamp(gest_finite(focus.y, 0.5), min, max),
+    )
+}
+
+pub fn set_zoom_focus(zoom: sf_core.ZoomSegment, focus: sf_core.Point, canvas: sf_core.Size) -> sf_core.ZoomSegment {
+    let p = clamp_zoom_focus(focus, zoom.scale, canvas)
+    if zoom.focus.mode == sf_core.ZoomFocusMode.Fixed &&
+        (zoom.focus.x - p.x).abs() < GEST_EPSILON &&
+        (zoom.focus.y - p.y).abs() < GEST_EPSILON {
+        return zoom.clone()
+    }
+    let out = zoom.clone()
+    out.focus = sf_core.ZoomFocus { mode: sf_core.ZoomFocusMode.Fixed, x: p.x, y: p.y }
+    out
+}
+
+pub fn set_zoom_scale(zoom: sf_core.ZoomSegment, scale: f64, canvas: sf_core.Size) -> sf_core.ZoomSegment {
+    let next = gest_clamp(gest_finite(scale, zoom.scale), GEST_MIN_ZOOM, GEST_MAX_ZOOM)
+    let p = clamp_zoom_focus(sf_core.Point.new(zoom.focus.x, zoom.focus.y), next, canvas)
+    if (zoom.scale - next).abs() < GEST_EPSILON && p.x == zoom.focus.x && p.y == zoom.focus.y {
+        return zoom.clone()
+    }
+    let out = zoom.clone()
+    out.scale = next
+    out.focus = sf_core.ZoomFocus { mode: zoom.focus.mode, x: p.x, y: p.y }
+    out
+}
+
+pub fn zoom_scale_from_wheel(scale: f64, delta_y: f64) -> f64 {
+    let next = gest_finite(scale, 1.0) * std.f64.exp(-gest_finite(delta_y, 0.0) * 0.0015)
+    gest_clamp((next * 100.0).round() / 100.0, GEST_MIN_ZOOM, GEST_MAX_ZOOM)
+}
+
+// -- bubbles and content rect -----------------------------------------------------------------
+
+pub fn bubble_preset(canvas: sf_core.Size, size: sf_core.Size, corner: BubbleCorner, margin: f64) -> sf_core.Rect {
+    let x = match corner {
+        .Nw | .Sw => margin,
+        _ => canvas.width - size.width - margin,
+    }
+    let y = match corner {
+        .Nw | .Ne => margin,
+        _ => canvas.height - size.height - margin,
+    }
+    sf_core.Rect.new(x, y, size.width, size.height)
+}
+
+pub fn snap_bubble_corner(
+    bounds: sf_core.Rect,
+    canvas: sf_core.Size,
+    threshold: f64,
+    margin: f64,
+) -> Option<BubbleSnap> {
+    let best: Option<(f64, BubbleSnap)> = .None
+    for corner in GEST_BUBBLE_CORNERS {
+        let p = bubble_preset(canvas, sf_core.Size.new(bounds.width, bounds.height), corner, margin)
+        let dx = p.x - bounds.x
+        let dy = p.y - bounds.y
+        if dx.abs() <= threshold && dy.abs() <= threshold {
+            let score = dx.abs() + dy.abs()
+            let candidate = BubbleSnap { dx, dy, corner }
+            let take = match best {
+                .Some((bs, _)) => score < bs,
+                .None => true,
+            }
+            if take {
+                best = .Some((score, candidate))
+            }
+        }
+    }
+    match best {
+        .Some((_, snap)) => .Some(snap),
+        .None => .None,
+    }
+}
+
+pub fn place_bubble(
+    t: sf_core.Transform,
+    canvas: sf_core.Size,
+    corner: BubbleCorner,
+    margin: f64,
+) -> sf_core.Transform {
+    let r = effective_rect(t)
+    let p = bubble_preset(canvas, sf_core.Size.new(r.width, r.height), corner, margin)
+    let out = t
+    out.x = p.x + p.width / 2.0 - t.width / 2.0
+    out.y = p.y + p.height / 2.0 - t.height / 2.0
+    out
+}
+
+pub fn resize_bubble(t: sf_core.Transform, factor: f64) -> sf_core.Transform {
+    let s = gest_safe_scale(t)
+    let c = clip_center(t)
+    let r = effective_rect(t)
+    let w = std.f64.max(r.width * factor, GEST_MIN_SIZE)
+    let h = std.f64.max(r.height * factor, GEST_MIN_SIZE)
+    let out = t
+    out.x = c.x - w / 2.0 / s
+    out.y = c.y - h / 2.0 / s
+    out.width = w / s
+    out.height = h / s
+    out
+}
+
+pub fn content_rect(canvas: sf_core.Size, padding: f64) -> sf_core.Rect {
+    let w = std.f64.max(gest_finite(canvas.width, 1.0), 1.0)
+    let h = std.f64.max(gest_finite(canvas.height, 1.0), 1.0)
+    let f = 1.0 - (gest_clamp(gest_finite(padding, 0.0), 0.0, 100.0) / 100.0) * 0.4
+    sf_core.Rect.new(
+        (w - w * f) / 2.0,
+        (h - h * f) / 2.0,
+        std.f64.max(w * f, 1.0),
+        std.f64.max(h * f, 1.0),
+    )
+}

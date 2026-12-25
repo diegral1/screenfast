@@ -1,0 +1,179 @@
+namespace sf_core
+
+/// Library version string.
+pub const VERSION: str = "0.6.0-blood"
+
+/// Shortest duration the editor accepts for a clip or block (seconds).
+pub const MIN_DURATION: f64 = 0.01
+
+/// Current project format version. Version 2 adds the persisted `assets` array.
+pub const PROJECT_VERSION: u32 = 2
+
+/// Maximum undo history entries retained.
+pub const HISTORY_LIMIT: u64 = 100
+
+/// Shortest clip allowed after a split or trim, in seconds.
+pub const MIN_CLIP_DURATION: f64 = 0.05
+
+/// Shortest camera fullscreen segment allowed, in seconds.
+pub const MIN_CAMERA_FOCUS_DURATION: f64 = 0.1
+
+/// Default timestamp stamped on pure demo/normalized projects when no wall clock is provided.
+pub const DEFAULT_TIMESTAMP: str = "2026-01-01T00:00:00.000Z"
+
+// -- deterministic id & timestamp helpers (pure, zero I/O) ------------------------------------
+
+@overflow(wrap)
+priv fn splitmix64(state: u64) -> u64 {
+    let z = state + 0x9e3779b97f4a7c15
+    let z2 = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+    let z3 = (z2 ^ (z2 >> 27)) * 0x94d049bb133111eb
+    z3 ^ (z3 >> 31)
+}
+
+priv fn hex_digit(n: u64) -> u8 {
+    let v = n & 0xf
+    let z: u8 = '0'
+    let a: u8 = 'a'
+    if v < 10 {
+        z + v.to_u8()
+    } else {
+        a + (v - 10).to_u8()
+    }
+}
+
+priv fn push_hex_byte(mut out: std.bytes.Bytes, byte_val: u64) {
+    out.push_byte(hex_digit(byte_val >> 4))
+    out.push_byte(hex_digit(byte_val & 0xf))
+}
+
+/// Formats two 64-bit seeds as a valid 36-char RFC 4122 UUID v4 string.
+pub fn format_uuid(seed_a: u64, seed_b: u64) -> str {
+    let a = splitmix64(seed_a)
+    let b = splitmix64(seed_b ^ 0x517cc1b727220a95)
+    // Set version = 4 (bits 12..16 of byte 6..7) and variant = 10xx (byte 8)
+    let b6 = ((a >> 8) & 0x0f) | 0x40
+    let b8 = ((b >> 56) & 0x3f) | 0x80
+    let dash: u8 = '-'
+    let out = std.bytes.Bytes.with_capacity(36)
+    push_hex_byte(mut out, (a >> 56) & 0xff)
+    push_hex_byte(mut out, (a >> 48) & 0xff)
+    push_hex_byte(mut out, (a >> 40) & 0xff)
+    push_hex_byte(mut out, (a >> 32) & 0xff)
+    out.push_byte(dash)
+    push_hex_byte(mut out, (a >> 24) & 0xff)
+    push_hex_byte(mut out, (a >> 16) & 0xff)
+    out.push_byte(dash)
+    push_hex_byte(mut out, b6)
+    push_hex_byte(mut out, a & 0xff)
+    out.push_byte(dash)
+    push_hex_byte(mut out, b8)
+    push_hex_byte(mut out, (b >> 48) & 0xff)
+    out.push_byte(dash)
+    push_hex_byte(mut out, (b >> 40) & 0xff)
+    push_hex_byte(mut out, (b >> 32) & 0xff)
+    push_hex_byte(mut out, (b >> 24) & 0xff)
+    push_hex_byte(mut out, (b >> 16) & 0xff)
+    push_hex_byte(mut out, (b >> 8) & 0xff)
+    push_hex_byte(mut out, b & 0xff)
+    out.to_str() ?? "00000000-0000-4000-8000-000000000000"
+}
+
+/// Generates a deterministic RFC 4122 UUID v4 string from a single seed.
+pub fn fresh_id_from(seed: u64) -> str {
+    format_uuid(seed, seed ^ 0xd6e8feb86659fd93)
+}
+
+/// Simple deterministic FNV-1a hash of a string for pure ID seeding.
+@overflow(wrap)
+pub fn hash_str(s: str) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for i in 0..s.len() {
+        h = (h ^ s.byte(i).to_u64()) * 0x100000001b3
+    }
+    h
+}
+
+priv fn push_padded(mut out: std.bytes.Bytes, value: u64, width: u64) {
+    let zero: u8 = '0'
+    let digits = std.text.show(value)
+    if digits.len() < width {
+        for _ in 0..(width - digits.len()) {
+            out.push_byte(zero)
+        }
+    }
+    out.push_str(digits)
+}
+
+priv fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if r != 0 && ((r < 0) != (b < 0)) {
+        q - 1
+    } else {
+        q
+    }
+}
+
+priv fn rem_euclid_i64(a: i64, b: i64) -> i64 {
+    let r = a % b
+    if r < 0 { r + b } else { r }
+}
+
+priv fn civil_from_days(days: i64) -> (i64, u64, u64) {
+    let shifted = days + 719468
+    let era = if shifted >= 0 { shifted } else { shifted - 146096 } / 146097
+    let day_of_era = shifted - era * 146097
+    let yoe = (day_of_era - day_of_era / 1460 + day_of_era / 36524 - day_of_era / 146096) / 365
+    let doy = day_of_era - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = if month <= 2 { yoe + era * 400 + 1 } else { yoe + era * 400 }
+    (year, month.to_u64(), day.to_u64())
+}
+
+/// Formats a Unix timestamp (seconds + milliseconds) as UTC ISO-8601 (`YYYY-MM-DDTHH:MM:SS.mmmZ`).
+pub fn format_iso8601(unix_seconds: i64, millis: u32) -> str {
+    let days = floor_div(unix_seconds, 86400)
+    let sod = rem_euclid_i64(unix_seconds, 86400).to_u64()
+    let (year, month, day) = civil_from_days(days)
+    let minus: u8 = '-'
+    let dash: u8 = '-'
+    let t_ch: u8 = 'T'
+    let colon: u8 = ':'
+    let dot: u8 = '.'
+    let z_ch: u8 = 'Z'
+    let out = std.bytes.Bytes.with_capacity(24)
+    if year < 0 {
+        out.push_byte(minus)
+        push_padded(mut out, (-year).to_u64(), 4)
+    } else {
+        push_padded(mut out, year.to_u64(), 4)
+    }
+    out.push_byte(dash)
+    push_padded(mut out, month, 2)
+    out.push_byte(dash)
+    push_padded(mut out, day, 2)
+    out.push_byte(t_ch)
+    push_padded(mut out, sod / 3600, 2)
+    out.push_byte(colon)
+    push_padded(mut out, (sod % 3600) / 60, 2)
+    out.push_byte(colon)
+    push_padded(mut out, sod % 60, 2)
+    out.push_byte(dot)
+    push_padded(mut out, millis.to_u64(), 3)
+    out.push_byte(z_ch)
+    out.to_str() ?? DEFAULT_TIMESTAMP
+}
+
+/// Clamps an `f64` into `[lo, hi]`.
+pub fn clamp_f64(value: f64, lo: f64, hi: f64) -> f64 {
+    let v = if value < lo { lo } else { value }
+    if v > hi { hi } else { v }
+}
+
+/// Returns `value` if finite, otherwise `fallback`.
+pub fn finite_or(value: f64, fallback: f64) -> f64 {
+    if value.is_finite() { value } else { fallback }
+}

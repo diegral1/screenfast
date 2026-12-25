@@ -1,0 +1,370 @@
+namespace sf_engine.editor_util
+
+pub const DEFAULT_TIMECODE_FPS: f64 = 60.0
+
+priv fn fmax(a: f64, b: f64) -> f64 {
+    if a.is_nan() {
+        b
+    } else if b.is_nan() {
+        a
+    } else if a > b {
+        a
+    } else {
+        b
+    }
+}
+
+priv fn fmin(a: f64, b: f64) -> f64 {
+    if a.is_nan() {
+        b
+    } else if b.is_nan() {
+        a
+    } else if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+priv fn finite(value: f64, fallback: f64) -> f64 {
+    if value.is_finite() { value } else { fallback }
+}
+
+priv fn nonneg_i64_sat(x: f64) -> i64 {
+    if x.is_nan() || x <= 0.0 {
+        0
+    } else if x >= 9223372036854775807.0 {
+        9223372036854775807
+    } else {
+        x.to_i64()
+    }
+}
+
+priv fn pad_zero(value: i64, width: u64) -> str {
+    let text = "${value}"
+    let digits = text.len()
+    let out = ""
+    if width > digits {
+        for _ in 0..(width - digits) {
+            out.push("0")
+        }
+    }
+    out.push(text)
+    out
+}
+
+priv fn safe_fps(fps: f64) -> i64 {
+    if fps.is_finite() && fps > 0.0 {
+        let rounded = fps.round()
+        let clamped = if rounded < 1.0 {
+            1.0
+        } else if rounded > 240.0 {
+            240.0
+        } else {
+            rounded
+        }
+        clamped.to_i64()
+    } else {
+        60
+    }
+}
+
+/// Formats seconds as editor timecode `HH:MM:SS:FF` (`fps=None` falls back to 60).
+pub fn format_timecode(seconds: f64, fps: Option<f64>) -> str {
+    let requested = match fps {
+        .Some(value) => value,
+        .None => DEFAULT_TIMECODE_FPS,
+    }
+    let rate = safe_fps(requested)
+    let safe = if seconds.is_finite() { fmax(seconds, 0.0) } else { 0.0 }
+    let total_frames = nonneg_i64_sat((safe * rate.to_f64() + 1e-6).floor())
+    let hours = total_frames / rate / 3600
+    let minutes = total_frames / rate / 60 % 60
+    let secs = total_frames / rate % 60
+    let frames = total_frames % rate
+    "${pad_zero(hours, 2)}:${pad_zero(minutes, 2)}:${pad_zero(secs, 2)}:${pad_zero(frames, 2)}"
+}
+
+/// Formats seconds for the ruler, with optional sub-second digits.
+pub fn format_ruler_time(seconds: f64, fraction_digits: u64) -> str {
+    let safe = if seconds.is_nan() { 0.0 } else { fmax(seconds, 0.0) }
+    let minutes = nonneg_i64_sat((safe / 60.0).floor())
+    let secs = nonneg_i64_sat((safe % 60.0).floor())
+    let base = "${minutes}:${pad_zero(secs, 2)}"
+    if fraction_digits == 0 {
+        return base
+    }
+    let scale: f64 = 1.0
+    for _ in 0..fraction_digits {
+        scale *= 10.0
+    }
+    let fraction = nonneg_i64_sat(((safe % 1.0) * scale).floor())
+    "${base}.${pad_zero(fraction, fraction_digits)}"
+}
+
+/// Compact duration label for clip headers.
+pub fn format_duration(seconds: f64) -> str {
+    let safe = if seconds.is_nan() { 0.0 } else { fmax(seconds, 0.0) }
+    if safe >= 60.0 {
+        let digits: u64 = if safe < 600.0 { 1 } else { 0 }
+        format_ruler_time(safe, digits)
+    } else {
+        "${std.text.fmt_f64_fixed(safe, 1)}s"
+    }
+}
+
+/// What is selected on the timeline: a clip or an effects/text lane block.
+@derive(Eq, std.Json)
+@std.Json(tag: "type", rename_all: "camelCase")
+pub enum TimelineSelection {
+    Clip { id: str },
+    Zoom { id: str },
+    Blur { id: str },
+    CameraFocus { id: str },
+    Caption { id: str },
+    Keystroke { id: str },
+}
+
+/// A tiny observable selection store with notification de-duplication.
+pub struct TimelineSelectionStore {
+    current: Option<TimelineSelection>,
+    listeners: Vec<u64>,
+    next_listener: u64,
+    notifications: u64,
+}
+
+pub fn TimelineSelectionStore.new() -> TimelineSelectionStore {
+    let listeners: Vec<u64> = []
+    TimelineSelectionStore {
+        current: .None,
+        listeners,
+        next_listener: 1,
+        notifications: 0,
+    }
+}
+
+pub fn TimelineSelectionStore.get(store: TimelineSelectionStore) -> Option<TimelineSelection> {
+    if store.current is .Some(selection) {
+        .Some(selection.clone())
+    } else {
+        .None
+    }
+}
+
+priv fn clone_selection(value: Option<TimelineSelection>) -> Option<TimelineSelection> {
+    match value {
+        .Some(selection) => .Some(selection.clone()),
+        .None => .None,
+    }
+}
+
+pub fn TimelineSelectionStore.set(
+    mut store: TimelineSelectionStore,
+    next: Option<TimelineSelection>,
+) {
+    let same = match store.current {
+        .Some(current) => match next {
+            .Some(candidate) => current == candidate,
+            .None => false,
+        },
+        .None => next.is_none(),
+    }
+    if same {
+        return
+    }
+    store.current = clone_selection(next)
+    store.notifications += store.listeners.len()
+}
+
+pub fn TimelineSelectionStore.subscribe(mut store: TimelineSelectionStore) -> u64 {
+    let id = store.next_listener
+    store.next_listener += 1
+    store.listeners.push(id)
+    id
+}
+
+pub fn TimelineSelectionStore.unsubscribe(
+    mut store: TimelineSelectionStore,
+    id: u64,
+) {
+    let kept: Vec<u64> = Vec.with_capacity(store.listeners.len())
+    for i in 0..store.listeners.len() {
+        let listener = store.listeners[i]
+        if listener != id {
+            kept.push(listener)
+        }
+    }
+    store.listeners = kept
+}
+
+pub fn TimelineSelectionStore.notification_count(store: TimelineSelectionStore) -> u64 {
+    store.notifications
+}
+
+pub fn TimelineSelectionStore.listener_count(store: TimelineSelectionStore) -> u64 {
+    store.listeners.len()
+}
+
+/// An axis-aligned rectangle in project pixels.
+@derive(Copy, std.Json)
+pub struct Rect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+pub fn Rect.new(x: f64, y: f64, width: f64, height: f64) -> Rect {
+    Rect { x, y, width, height }
+}
+
+/// A point in world or preview pixels.
+@derive(Copy, std.Json)
+pub struct Point {
+    pub x: f64,
+    pub y: f64,
+}
+
+pub fn Point.new(x: f64, y: f64) -> Point {
+    Point { x, y }
+}
+
+/// A width and height in pixels.
+@derive(Copy, std.Json)
+pub struct Size {
+    pub width: f64,
+    pub height: f64,
+}
+
+pub fn Size.new(width: f64, height: f64) -> Size {
+    Size { width, height }
+}
+
+/// Preview transform from project space to preview pixels.
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Viewport {
+    pub offset_x: f64,
+    pub offset_y: f64,
+    pub scale: f64,
+}
+
+pub fn Viewport.default() -> Viewport {
+    Viewport { offset_x: 0.0, offset_y: 0.0, scale: 1.0 }
+}
+
+pub fn Viewport.new(offset_x: f64, offset_y: f64, scale: f64) -> Viewport {
+    Viewport { offset_x, offset_y, scale }
+}
+
+priv fn is_finite_rect(r: Rect) -> bool {
+    r.x.is_finite() && r.y.is_finite() && r.width.is_finite() && r.height.is_finite()
+}
+
+/// Writes the preview viewport for a project frame into `out`.
+pub fn write_fit_viewport(
+    mut out: Viewport,
+    canvas_width: f64,
+    canvas_height: f64,
+    box_width: f64,
+    box_height: f64,
+    padding: f64,
+    content: Option<Rect>,
+) {
+    let cw = fmax(finite(canvas_width, 1.0), 1.0)
+    let ch = fmax(finite(canvas_height, 1.0), 1.0)
+    let bw = fmax(finite(box_width, 1.0), 1.0)
+    let bh = fmax(finite(box_height, 1.0), 1.0)
+    let pad = fmax(finite(padding, 0.0), 0.0)
+    let min_x = 0.0
+    let min_y = 0.0
+    let max_x = cw
+    let max_y = ch
+    if content is .Some(c) {
+        if is_finite_rect(c) {
+            min_x = fmin(min_x, c.x)
+            min_y = fmin(min_y, c.y)
+            max_x = fmax(max_x, c.x + c.width)
+            max_y = fmax(max_y, c.y + c.height)
+        }
+    }
+    let tw = fmax(max_x - min_x, 1.0)
+    let th = fmax(max_y - min_y, 1.0)
+    let scale = fmax(
+        fmin(fmax(bw - pad * 2.0, 1.0) / tw, fmax(bh - pad * 2.0, 1.0) / th),
+        1e-6,
+    )
+    out.scale = scale
+    out.offset_x = (bw - tw * scale) / 2.0 - min_x * scale
+    out.offset_y = (bh - th * scale) / 2.0 - min_y * scale
+}
+
+/// Convenience allocation for one-off layout and tests.
+pub fn fit_viewport(
+    canvas: Size,
+    box_size: Size,
+    padding: f64,
+    content: Option<Rect>,
+) -> Viewport {
+    let out = Viewport.default()
+    write_fit_viewport(
+        mut out,
+        canvas.width,
+        canvas.height,
+        box_size.width,
+        box_size.height,
+        padding,
+        content,
+    )
+    out
+}
+
+/// Fits a project frame inside a preview box, letterboxing as needed.
+pub fn fit_project(
+    project_width: f64,
+    project_height: f64,
+    box_width: f64,
+    box_height: f64,
+    padding: f64,
+) -> Viewport {
+    fit_viewport(
+        Size.new(project_width, project_height),
+        Size.new(box_width, box_height),
+        padding,
+        .None,
+    )
+}
+
+/// Largest axis-aligned box by area; the main clip in the preview.
+pub fn largest_rect(rects: [Rect]) -> Option<Rect> {
+    let best: Option<Rect> = .None
+    let best_area = 0.0
+    for i in 0..rects.len() {
+        let r = rects[i]
+        if is_finite_rect(r) {
+            let area = fmax(r.width, 0.0) * fmax(r.height, 0.0)
+            if area > best_area {
+                best = .Some(r)
+                best_area = area
+            }
+        }
+    }
+    best
+}
+
+/// Maps a world-space point to preview pixels.
+pub fn world_to_viewport(viewport: Viewport, x: f64, y: f64) -> Point {
+    Point {
+        x: viewport.offset_x + x * viewport.scale,
+        y: viewport.offset_y + y * viewport.scale,
+    }
+}
+
+/// Maps a preview-space point back to project pixels.
+pub fn viewport_to_world(viewport: Viewport, x: f64, y: f64) -> Point {
+    let scale = if viewport.scale > 0.0 { viewport.scale } else { 1.0 }
+    Point {
+        x: (x - viewport.offset_x) / scale,
+        y: (y - viewport.offset_y) / scale,
+    }
+}

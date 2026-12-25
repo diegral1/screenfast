@@ -1,0 +1,26 @@
+Package {
+    name: "sf_media"
+    caps: [.Fs, .Process, .Clock, .Scheduler, .Env]
+    test_caps: [.Fs, .Process, .Clock, .Scheduler, .Env]
+    deps: [
+        Dep { name: "sf_core" }
+        Dep { name: "sf_engine" }
+        Dep { name: "sf_storage", caps: [.Fs, .Clock, .Env] }
+    ]
+    ffi: .Some { value: Ffi {
+        symbols: ["sf_ff_*"]
+        linux: Link {
+            c_sources: ["c/sf_ffmpeg.c"]
+            include_dirs: ["c"]
+            c_flags: ["-std=c23", "-O3"]
+            libs: ["avformat", "avcodec", "avutil", "swscale", "swresample", "m", "pthread"]
+        }
+        macos: Link {
+            c_sources: ["c/sf_ffmpeg.c"]
+            include_dirs: ["c"]
+            c_flags: ["-std=c23", "-O3", "-I/opt/homebrew/include"]
+            libs: ["avformat", "avcodec", "avutil", "swscale", "swresample", "m"]
+            ld_flags: ["-L/opt/homebrew/lib", "-Wl,-rpath,/opt/homebrew/lib"]
+        }
+    } }
+}

@@ -1,0 +1,457 @@
+namespace sf_engine.media_math
+
+pub const DEFAULT_FRAME_CACHE_BYTES: u64 = 48 * 1024 * 1024
+pub const DEFAULT_FRAME_CACHE_ENTRIES: u64 = 96
+pub const DEFAULT_LOOK_AHEAD_FRAMES: u64 = 6
+pub const MAX_PREVIEW_LEAD_SECS: f64 = 1.15
+pub const PROTECTED_SLACK_SECS: f64 = 0.06
+pub const EPSILON: f64 = 1e-4
+pub const DEFAULT_FILMSTRIP_INTERVAL: f64 = 1.0
+pub const MAX_FILMSTRIP_FRAMES: u64 = 120
+pub const MIN_PEAK_BUCKETS: u64 = 64
+pub const MAX_PEAK_BUCKETS: u64 = 2000
+pub const PEAKS_PER_SECOND: f64 = 32.0
+
+priv fn fmax(a: f64, b: f64) -> f64 {
+    if a.is_nan() {
+        b
+    } else if b.is_nan() {
+        a
+    } else if a > b {
+        a
+    } else {
+        b
+    }
+}
+
+priv fn fmin(a: f64, b: f64) -> f64 {
+    if a.is_nan() {
+        b
+    } else if b.is_nan() {
+        a
+    } else if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+priv fn clamp_value(value: f64, lo: f64, hi: f64) -> f64 {
+    if value < lo {
+        lo
+    } else if value > hi {
+        hi
+    } else {
+        value
+    }
+}
+
+priv fn umax(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+priv fn umin(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+priv fn i64max(a: i64, b: i64) -> i64 {
+    if a > b { a } else { b }
+}
+
+priv fn f64_to_i64_sat(x: f64) -> i64 {
+    if x.is_nan() {
+        0
+    } else if x >= 9223372036854775807.0 {
+        9223372036854775807
+    } else if x <= -9223372036854775808.0 {
+        -9223372036854775808
+    } else {
+        x.to_i64()
+    }
+}
+
+priv fn u64_to_i64_sat(x: u64) -> i64 {
+    if x > 9223372036854775807 {
+        9223372036854775807
+    } else {
+        x.to_i64()
+    }
+}
+
+/// A decoded frame's span on the source timeline.
+@derive(Copy, std.Json)
+pub struct FrameSpan {
+    pub timestamp: f64,
+    pub duration: f64,
+}
+
+pub fn preview_lead_secs(fps: f64, look_ahead_frames: u64) -> f64 {
+    let step = if fps.is_finite() && fps > 0.0 {
+        1.0 / fps
+    } else {
+        1.0 / 30.0
+    }
+    fmin(step * look_ahead_frames.to_f64(), MAX_PREVIEW_LEAD_SECS)
+}
+
+pub fn protected_window(playhead: f64, lead_secs: f64) -> (f64, f64) {
+    if !playhead.is_finite() {
+        return (0.0, 0.0)
+    }
+    let lead = if lead_secs.is_finite() {
+        fmax(lead_secs, 0.0)
+    } else {
+        0.0
+    }
+    (fmax(playhead - PROTECTED_SLACK_SECS, 0.0), playhead + lead)
+}
+
+/// Approximate decoded size: YUV 4:2:0 is 1.5 bytes per pixel.
+pub fn estimate_frame_bytes(width: u64, height: u64) -> u64 {
+    let pixels = if width != 0 && height > std.u64.MAX / width {
+        std.u64.MAX
+    } else {
+        width * height
+    }
+    let scaled = if pixels > std.u64.MAX / 3 {
+        std.u64.MAX
+    } else {
+        pixels * 3 / 2
+    }
+    if scaled < 1 {
+        1
+    } else {
+        scaled
+    }
+}
+
+/// Cache key for an asset frame at a presentation timestamp (microsecond-rounded).
+pub fn frame_key(asset: str, timestamp: f64) -> str {
+    let safe = if timestamp.is_nan() || timestamp < 0.0 {
+        0.0
+    } else {
+        timestamp
+    }
+    let scaled = safe * 1e6
+    let micros = if scaled >= 9223372036854775807.0 {
+        9223372036854775807
+    } else {
+        scaled.round().to_i64()
+    }
+    "${asset}#${micros}"
+}
+
+/// Clamps a requested time into `[0, duration)`.
+pub fn clamp_time(time: f64, duration: f64) -> f64 {
+    if !time.is_finite() || duration.is_nan() || duration <= 0.0 {
+        return 0.0
+    }
+    let hi = fmax(duration - EPSILON, 0.0)
+    clamp_value(time, 0.0, hi)
+}
+
+/// Does the decoded frame cover `time`?
+pub fn frame_covers(frame: FrameSpan, time: f64) -> bool {
+    time >= frame.timestamp - EPSILON
+        && time < frame.timestamp + fmax(frame.duration, 0.0) + EPSILON
+}
+
+/// Snap a time to the start of a constant-frame-rate frame.
+pub fn frame_time_for(time: f64, fps: Option<f64>) -> f64 {
+    let rate = match fps {
+        .Some(value) if value.is_finite() && value > 0.0 => value,
+        _ => return fmax(time, 0.0),
+    }
+    let snapped = (time * rate + 1e-6).floor() / rate
+    if snapped < 0.0 {
+        0.0
+    } else {
+        snapped
+    }
+}
+
+/// Timestamps for look-ahead decoding, starting at the next frame boundary.
+pub fn plan_prefetch_times(from_time: f64, fps: f64, count: u64) -> Vec<f64> {
+    let times: Vec<f64> = []
+    if !fps.is_finite() || fps <= 0.0 || count == 0 {
+        return times
+    }
+    let safe_from = if from_time.is_nan() { 0.0 } else { fmax(from_time, 0.0) }
+    let first = (safe_from * fps + 1e-6).ceil() / fps
+    for i in 0..count {
+        let raw = first + i.to_f64() / fps
+        times.push((raw * 1e6).round() / 1e6)
+    }
+    times
+}
+
+/// Evenly spaced sample times inside `[0, duration)`, one per second by default.
+pub fn plan_filmstrip_times(
+    duration: f64,
+    count: Option<u64>,
+    interval: Option<f64>,
+) -> Vec<f64> {
+    let out: Vec<f64> = []
+    if duration.is_nan() || duration <= 0.0 {
+        out.push(0.0)
+        return out
+    }
+    let step_interval = match interval {
+        .Some(value) if value > 0.0 => value,
+        _ => DEFAULT_FILMSTRIP_INTERVAL,
+    }
+    let requested = match count {
+        .Some(value) if value > 0 => value,
+        _ => {
+            let raw = (duration / step_interval).ceil()
+            if !raw.is_finite() || raw >= MAX_FILMSTRIP_FRAMES.to_f64() {
+                MAX_FILMSTRIP_FRAMES
+            } else if raw < 1.0 {
+                1
+            } else {
+                raw.to_u64()
+            }
+        }
+    }
+    let total = umin(umax(requested, 1), MAX_FILMSTRIP_FRAMES)
+    let step = duration / total.to_f64()
+    for i in 0..total {
+        let raw = fmin((i.to_f64() + 0.5) * step, duration - 1e-4)
+        out.push((raw * 1e6).round() / 1e6)
+    }
+    out
+}
+
+/// Sensible bucket count for a timeline strip at ~32 peaks per second.
+pub fn default_peak_buckets(duration: f64) -> u64 {
+    if duration.is_nan() || duration <= 0.0 {
+        return MIN_PEAK_BUCKETS
+    }
+    let buckets = (duration * PEAKS_PER_SECOND).round()
+    if !buckets.is_finite() {
+        return MAX_PEAK_BUCKETS
+    }
+    if buckets <= MIN_PEAK_BUCKETS.to_f64() {
+        return MIN_PEAK_BUCKETS
+    }
+    if buckets >= MAX_PEAK_BUCKETS.to_f64() {
+        return MAX_PEAK_BUCKETS
+    }
+    buckets.to_u64()
+}
+
+/// A clamped waveform window.
+@derive(Copy, std.Json)
+pub struct PeakRange {
+    pub start: f64,
+    pub end: f64,
+    pub duration: f64,
+}
+
+/// Clamp a requested waveform window to the media duration.
+pub fn normalize_peak_range(duration: f64, start: f64, end: f64) -> PeakRange {
+    let safe = if duration.is_finite() && duration > 0.0 {
+        duration
+    } else {
+        0.0
+    }
+    let from = if start.is_finite() {
+        clamp_value(start, 0.0, safe)
+    } else {
+        0.0
+    }
+    let to = if end.is_finite() {
+        clamp_value(end, from, safe)
+    } else {
+        safe
+    }
+    PeakRange { start: from, end: to, duration: to - from }
+}
+
+/// Accumulates min/max pairs from decoded audio without holding the track in memory.
+pub struct PeakAccumulator {
+    start: f64,
+    end: f64,
+    sample_rate: u64,
+    buckets: u64,
+    mins: Vec<f32>,
+    maxes: Vec<f32>,
+}
+
+/// Creates an accumulator for a window.
+pub fn PeakAccumulator.new(start: f64, end: f64, sample_rate: u64, buckets: u64) -> PeakAccumulator {
+    let count = umax(buckets, 1)
+    let safe_end = if end.is_nan() { start } else { fmax(end, start) }
+    let safe_rate = umax(sample_rate, 1)
+    let mins: Vec<f32> = Vec.filled(count, 1.0)
+    let maxes: Vec<f32> = Vec.filled(count, -1.0)
+    PeakAccumulator {
+        start,
+        end: safe_end,
+        sample_rate: safe_rate,
+        buckets: count,
+        mins,
+        maxes,
+    }
+}
+
+/// Pushes interleaved frames for the given channels, starting at `timestamp`.
+pub fn PeakAccumulator.push_interleaved(
+    mut acc: PeakAccumulator,
+    samples: [f32],
+    channels: u64,
+    timestamp: f64,
+) {
+    if channels == 0 {
+        return
+    }
+    let span = acc.end - acc.start
+    if span.is_nan() || span <= 0.0 {
+        return
+    }
+    let rate = acc.sample_rate.to_f64()
+    let frame_count = samples.len() / channels
+    let inv: f32 = (1.0 / channels.to_f64()).to_f32()
+    for frame in 0..frame_count {
+        let time = timestamp + frame.to_f64() / rate
+        if time < acc.start || time >= acc.end {
+            continue
+        }
+        let scaled = (time - acc.start) * acc.buckets.to_f64() / span
+        let floored = scaled.floor()
+        let idx = if floored <= 0.0 {
+            0
+        } else if floored >= (acc.buckets - 1).to_f64() {
+            acc.buckets - 1
+        } else {
+            floored.to_u64()
+        }
+        let sum: f32 = 0.0
+        let base = frame * channels
+        for ch in 0..channels {
+            sum = sum + samples[base + ch]
+        }
+        let value = sum * inv
+        if value < acc.mins[idx] {
+            acc.mins[idx] = value
+        }
+        if value > acc.maxes[idx] {
+            acc.maxes[idx] = value
+        }
+    }
+}
+
+/// Returns interleaved min/max pairs. Empty buckets are silence (`0, 0`).
+pub fn PeakAccumulator.finish(acc: PeakAccumulator) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(acc.buckets * 2)
+    for i in 0..acc.buckets {
+        let lo = acc.mins[i]
+        let hi = acc.maxes[i]
+        if hi >= lo {
+            out.push(lo)
+            out.push(hi)
+        } else {
+            out.push(0.0)
+            out.push(0.0)
+        }
+    }
+    out
+}
+
+/// A clamped decode range and its frame bounds.
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct AudioRangePlan {
+    pub start: f64,
+    pub end: f64,
+    pub frame_start: u64,
+    pub frame_end: u64,
+    pub length: u64,
+}
+
+/// Plans a clamped decode range.
+pub fn plan_audio_range(
+    duration: f64,
+    sample_rate: f64,
+    start: Option<f64>,
+    end: Option<f64>,
+) -> AudioRangePlan {
+    let safe_duration = if duration.is_finite() { duration } else { 0.0 }
+    let safe_duration = fmax(safe_duration, 0.0)
+    let rate = if sample_rate.is_finite() { sample_rate } else { 0.0 }
+    let safe_rate = if rate > 0.0 { rate } else { 48000.0 }
+    let from = match start {
+        .Some(value) if value.is_finite() => clamp_value(value, 0.0, safe_duration),
+        _ => 0.0,
+    }
+    let to = match end {
+        .Some(value) if value.is_finite() => fmax(clamp_value(value, 0.0, safe_duration), from),
+        _ => fmax(safe_duration, from),
+    }
+    let frame_start = (from * safe_rate).floor().to_u64()
+    let frame_end = fmax((to * safe_rate).ceil(), frame_start.to_f64()).to_u64()
+    AudioRangePlan {
+        start: from,
+        end: to,
+        frame_start,
+        frame_end,
+        length: frame_end - frame_start,
+    }
+}
+
+/// Where a decoded chunk lands in a destination buffer.
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ChunkPlacement {
+    pub source_start: u64,
+    pub source_end: u64,
+    pub destination_start: u64,
+}
+
+/// Places a decoded chunk starting at `timestamp`; `None` when fully outside the destination.
+pub fn place_audio_chunk(
+    timestamp: f64,
+    frame_count: u64,
+    sample_rate: f64,
+    frame_start: u64,
+    frame_end: u64,
+) -> Option<ChunkPlacement> {
+    if !(sample_rate > 0.0)
+        || frame_count == 0
+        || frame_end <= frame_start
+        || !timestamp.is_finite()
+    {
+        return .None
+    }
+    let chunk_start = f64_to_i64_sat((timestamp * sample_rate).round())
+    let start_i = u64_to_i64_sat(frame_start)
+    let end_i = u64_to_i64_sat(frame_end)
+    let source_start = i64max(start_i - chunk_start, 0)
+    let remaining = i64max(end_i - chunk_start, 0)
+    let remaining_u = remaining.to_u64()
+    let clipped_end = umin(frame_count, remaining_u)
+    let source_end = u64_to_i64_sat(clipped_end)
+    if source_end <= source_start {
+        return .None
+    }
+    let destination = chunk_start + source_start - start_i
+    .Some(ChunkPlacement {
+        source_start: source_start.to_u64(),
+        source_end: source_end.to_u64(),
+        destination_start: destination.to_u64(),
+    })
+}
+
+/// Decoded PCM size in bytes, for budgeting before a full decode.
+pub fn estimate_audio_bytes(duration: f64, channels: f64, sample_rate: f64) -> u64 {
+    if !duration.is_finite() || !channels.is_finite() || !sample_rate.is_finite() {
+        return 0
+    }
+    let raw = (duration * channels * sample_rate * 4.0).ceil()
+    let scaled = fmax(raw, 0.0)
+    if scaled >= 18446744073709551616.0 {
+        std.u64.MAX
+    } else {
+        scaled.to_u64()
+    }
+}

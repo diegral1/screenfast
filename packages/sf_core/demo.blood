@@ -1,0 +1,146 @@
+namespace sf_core
+
+pub const DEMO_PROJECT_ID: str = "demo"
+
+priv fn default_factory_background() -> Background {
+    Background {
+        kind: BackgroundType.Gradient,
+        from: "#0e2a24",
+        to: "#070b12",
+        angle: 135.0,
+        url: .None,
+        blur: 0.0,
+        gradient: .None,
+        preset: .None,
+        asset_id: .None,
+        duration: .None,
+        padding: .None,
+        extra: Map.new(),
+    }
+}
+
+/// Builds an empty track. `position` is the 1-based number shown in the default name.
+pub fn create_track(kind: TrackKind, position: u64, id: Option<str>) -> Track {
+    let label = match kind {
+        .Video => "Video",
+        .Audio => "Audio",
+    }
+    let tid = match id {
+        .Some(v) => v.clone(),
+        .None => fresh_id_from(position ^ hash_str(label)),
+    }
+    Track {
+        id: tid,
+        kind,
+        name: "$label $position",
+        muted: false,
+        locked: false,
+        clips: [],
+        extra: Map.new(),
+    }
+}
+
+/// Creates a blank project stamped with the provided ISO-8601 timestamp.
+pub fn create_empty_project_at(name: str, now: str) -> Project {
+    let trimmed = name.trim()
+    let title = if trimmed.is_empty() { "Untitled project" } else { trimmed }
+    let project = Project.blank(fresh_id_from(hash_str(title) ^ hash_str(now)), title)
+    project.created_at = now.clone()
+    project.updated_at = now.clone()
+    project.background = default_factory_background()
+    project.tracks = [create_track(TrackKind.Video, 1, .None)]
+    project
+}
+
+/// Creates a blank project using the pure default timestamp.
+pub fn create_empty_project(name: str) -> Project {
+    create_empty_project_at(name, DEFAULT_TIMESTAMP)
+}
+
+priv fn demo_transform(x: f64, y: f64, width: f64, height: f64, radius: f64) -> Transform {
+    Transform {
+        x,
+        y,
+        width,
+        height,
+        scale: 1.0,
+        rotation: 0.0,
+        opacity: 1.0,
+        radius,
+    }
+}
+
+priv fn demo_track(id: str, kind: TrackKind, name: str, muted: bool, clips: Vec<Clip>) -> Track {
+    Track {
+        id: id.clone(),
+        kind,
+        name: name.clone(),
+        muted,
+        locked: false,
+        clips: clips.clone(),
+        extra: Map.new(),
+    }
+}
+
+priv fn demo_clip(id: str, name: str, kind: ClipKind, transform: Transform) -> Clip {
+    let effects = ClipEffects.default()
+    effects.cursor = kind == ClipKind.Screen
+    let c = Clip.default()
+    c.id = id.clone()
+    c.name = name.clone()
+    c.kind = kind
+    c.duration = 27.0
+    c.transform = transform
+    c.volume = 1.0
+    c.fade_in = 0.15
+    c.fade_out = 0.15
+    c.effects = effects
+    c
+}
+
+/// Creates the built-in 27-second 1080p60 demo project.
+pub fn create_demo_project() -> Project {
+    let webcam = demo_clip("clip-webcam", "Webcam", ClipKind.Webcam, demo_transform(1512.0, 672.0, 360.0, 360.0, 18.0))
+    webcam.mask = .Some(MaskStyle {
+        shape: MaskShape.Circle,
+        radius: .None,
+        feather: .Some(2.0),
+        border_width: .Some(3.0),
+        border_color: .Some("#ffffff"),
+        keyframes: .None,
+    })
+    webcam.shadow = .Some(Shadow {
+        opacity: .Some(0.45),
+        blur: .None,
+        offset_y: .None,
+    })
+
+    let screen = demo_clip("clip-screen", "Screen recording", ClipKind.Screen, demo_transform(0.0, 0.0, 1920.0, 1080.0, 0.0))
+    let mic = demo_clip("clip-mic", "Narration", ClipKind.Audio, demo_transform(0.0, 0.0, 0.0, 0.0, 18.0))
+
+    let project = Project.blank(DEMO_PROJECT_ID, "Demo — Ship faster")
+    project.created_at = DEFAULT_TIMESTAMP
+    project.updated_at = DEFAULT_TIMESTAMP
+    project.background = Background {
+        kind: BackgroundType.Gradient,
+        from: "#151513",
+        to: "#10100f",
+        angle: 135.0,
+        url: .None,
+        blur: 0.0,
+        gradient: .None,
+        preset: .None,
+        asset_id: .None,
+        duration: .None,
+        padding: .Some(0.0),
+        extra: Map.new(),
+    }
+    project.tracks = [
+        demo_track("track-webcam", TrackKind.Video, "Webcam", false, [webcam]),
+        demo_track("track-screen", TrackKind.Video, "Screen", false, [screen]),
+        demo_track("track-mic", TrackKind.Audio, "Microphone", false, [mic]),
+        demo_track("track-system", TrackKind.Audio, "System audio", true, []),
+    ]
+    project.zooms = .Some([])
+    project
+}

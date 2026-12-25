@@ -1,0 +1,650 @@
+namespace sf_engine.telemetry
+
+priv fn clamp01(v: f64) -> f64 {
+    if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+}
+
+priv fn clamp_f(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn max_f(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+priv fn f64_cmp(a: f64, b: f64) -> Ordering {
+    if a.is_nan() && b.is_nan() { Ordering.Equal }
+    else if a.is_nan() { Ordering.Greater }
+    else if b.is_nan() { Ordering.Less }
+    else if a < b { Ordering.Less }
+    else if a > b { Ordering.Greater }
+    else { Ordering.Equal }
+}
+
+@derive(Copy, Eq, Show)
+pub struct VisionSample {
+    pub t: f64 = 0.0,
+    pub x: f64 = 0.0,
+    pub y: f64 = 0.0,
+    pub confidence: f64 = 0.0,
+    pub shape: Option<sf_core.CursorShape> = .None,
+}
+
+@derive(Eq, Show)
+pub enum CompanionEvent {
+    Move { t: f64, x: f64, y: f64 },
+    Rel { t: f64, dx: f64, dy: f64 },
+    Down { t: f64, x: Option<f64>, y: Option<f64>, button: sf_core.MouseButton },
+    Up { t: f64, x: Option<f64>, y: Option<f64>, button: sf_core.MouseButton },
+    Wheel { t: f64, dx: f64, dy: f64, x: Option<f64>, y: Option<f64> },
+    Key { t: f64, key: str, code: str, modifiers: sf_core.KeyModifiers, down: bool },
+}
+
+pub fn CompanionEvent.time(e: CompanionEvent) -> f64 {
+    match e {
+        .Move { t, .. } => t,
+        .Rel { t, .. } => t,
+        .Down { t, .. } => t,
+        .Up { t, .. } => t,
+        .Wheel { t, .. } => t,
+        .Key { t, .. } => t,
+    }
+}
+
+@derive(Eq, Show)
+pub struct FusionOptions {
+    pub width: u32 = 0,
+    pub height: u32 = 0,
+    pub monitor: Option<MonitorGeometry> = .None,
+    pub pointer_scale: f64 = 1.0,
+    pub vision_gain: f64 = 0.45,
+    pub max_vision_gap: f64 = 0.3,
+    pub click_snap_window: f64 = 0.25,
+    pub move_hz: f64 = 120.0,
+    pub confidence_floor: f64 = 0.3,
+}
+
+pub fn FusionOptions.default() -> FusionOptions {
+    FusionOptions {
+        width: 0, height: 0, monitor: .None,
+        pointer_scale: 1.0, vision_gain: 0.45,
+        max_vision_gap: 0.3, click_snap_window: 0.25,
+        move_hz: 120.0, confidence_floor: 0.3,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct FusionStats {
+    pub moves: u64 = 0,
+    pub clicks: u64 = 0,
+    pub vision_samples: u64 = 0,
+    pub vision_clicks: u64 = 0,
+    pub relative_events: u64 = 0,
+    pub vision_coverage: f64 = 0.0,
+}
+
+pub fn FusionStats.default() -> FusionStats {
+    FusionStats { moves: 0, clicks: 0, vision_samples: 0, vision_clicks: 0, relative_events: 0, vision_coverage: 0.0 }
+}
+
+@derive(Eq, Show)
+pub struct FusionResult {
+    pub events: Vec<sf_core.TelemetryEvent>,
+    pub stats: FusionStats,
+}
+
+@derive(Copy, Eq, Show)
+pub struct AbsoluteSample {
+    pub t: f64 = 0.0,
+    pub x: f64 = 0.0,
+    pub y: f64 = 0.0,
+    pub confidence: f64 = 0.0,
+    pub shape: Option<sf_core.CursorShape> = .None,
+}
+
+pub fn absolute_point(x: f64, y: f64, opts: FusionOptions) -> Option<(f64, f64)> {
+    let monitor = match opts.monitor {
+        .Some(m) => m,
+        .None => if opts.width > 0 && opts.height > 0 {
+            MonitorGeometry { x: 0.0, y: 0.0, width: opts.width.to_f64(), height: opts.height.to_f64() }
+        } else {
+            return .None
+        },
+    }
+    match normalize_point(x, y, monitor) {
+        .Some(p) => .Some((p.x, p.y)),
+        .None => .None,
+    }
+}
+
+priv fn event_absolute_point(ev: CompanionEvent, opts: FusionOptions) -> Option<(f64, f64)> {
+    match ev {
+        .Move { x, y, .. } => absolute_point(x, y, opts),
+        .Down { x, y, .. } => match (x, y) { (.Some(px), .Some(py)) => absolute_point(px, py, opts), _ => .None },
+        .Up { x, y, .. } => match (x, y) { (.Some(px), .Some(py)) => absolute_point(px, py, opts), _ => .None },
+        .Wheel { x, y, .. } => match (x, y) { (.Some(px), .Some(py)) => absolute_point(px, py, opts), _ => .None },
+        _ => .None,
+    }
+}
+
+priv fn nearest_vision_idx(samples: Vec<VisionSample>, t: f64, window: f64) -> Option<u64> {
+    if samples.is_empty() { return .None }
+    let lo: u64 = 0
+    let hi: u64 = samples.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if samples[mid].t < t { lo = mid + 1 } else { hi = mid }
+    }
+    let best: Option<u64> = .None
+    let best_d = std.f64.INFINITY
+    if lo > 0 {
+        let bt = samples[lo - 1].t
+        let bl: u64 = 0
+        let bh: u64 = samples.len()
+        while bl < bh {
+            let mid = bl + (bh - bl) / 2
+            if samples[mid].t < bt { bl = mid + 1 } else { bh = mid }
+        }
+        let d = (samples[bl].t - t).abs()
+        if d <= window && d < best_d {
+            best = .Some(bl)
+            best_d = d
+        }
+    }
+    if lo < samples.len() {
+        let d = (samples[lo].t - t).abs()
+        if d <= window && d < best_d {
+            best = .Some(lo)
+            best_d = d
+        }
+    }
+    best
+}
+
+priv fn nearest_abs_idx(samples: Vec<AbsoluteSample>, t: f64, window: f64) -> Option<u64> {
+    if samples.is_empty() { return .None }
+    let lo: u64 = 0
+    let hi: u64 = samples.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if samples[mid].t < t { lo = mid + 1 } else { hi = mid }
+    }
+    let best: Option<u64> = .None
+    let best_d = std.f64.INFINITY
+    if lo > 0 {
+        let bt = samples[lo - 1].t
+        let bl: u64 = 0
+        let bh: u64 = samples.len()
+        while bl < bh {
+            let mid = bl + (bh - bl) / 2
+            if samples[mid].t < bt { bl = mid + 1 } else { bh = mid }
+        }
+        let d = (samples[bl].t - t).abs()
+        if d <= window && d < best_d {
+            best = .Some(bl)
+            best_d = d
+        }
+    }
+    if lo < samples.len() {
+        let d = (samples[lo].t - t).abs()
+        if d <= window && d < best_d {
+            best = .Some(lo)
+            best_d = d
+        }
+    }
+    best
+}
+
+@derive(Copy, Eq, Show)
+priv struct TimelineItem {
+    t: f64,
+    order: u64,
+    is_vision: bool,
+    idx: u64,
+}
+
+priv struct Fuser {
+    opts: FusionOptions,
+    outputs: Vec<sf_core.TelemetryEvent>,
+    stats: FusionStats,
+    x: f64,
+    y: f64,
+    vx: f64,
+    vy: f64,
+    last_t: f64,
+    last_emit: f64,
+    last_shape: Option<sf_core.CursorShape>,
+    initialized: bool,
+    emitted_initial: bool,
+    has_last_vision: bool,
+    last_vx: f64,
+    last_vy: f64,
+    last_pointer_t: Option<f64>,
+}
+
+priv fn Fuser.emit_move(mut f: Fuser, t: f64, force: bool) {
+    if !force && t - f.last_emit < 1.0 / max_f(f.opts.move_hz, 1.0) {
+        return
+    }
+    let mt = max_f(t, 0.0)
+    f.outputs.push(sf_core.TelemetryEvent.Move { t: mt, x: clamp01(f.x), y: clamp01(f.y) })
+    f.last_emit = t
+    f.stats.moves += 1
+}
+
+priv fn Fuser.emit_cursor(mut f: Fuser, t: f64, shape: sf_core.CursorShape) {
+    if f.last_shape == .Some(shape) { return }
+    f.last_shape = .Some(shape)
+    f.outputs.push(sf_core.TelemetryEvent.Cursor { t: max_f(t, 0.0), shape })
+}
+
+priv fn Fuser.predict(mut f: Fuser, t: f64) {
+    let dt = clamp_f(t - f.last_t, 0.0, 0.2)
+    if dt == 0.0 { return }
+    f.x = clamp01(f.x + f.vx * dt * 0.92)
+    f.y = clamp01(f.y + f.vy * dt * 0.92)
+    f.vx = f.vx * 0.92
+    f.vy = f.vy * 0.92
+    f.last_t = t
+}
+
+priv fn Fuser.measure(mut f: Fuser, s: VisionSample, t: f64, dt: f64) {
+    f.predict(t)
+    let ex = s.x - f.x
+    let ey = s.y - f.y
+    let vision_moved = f.has_last_vision && (s.x - f.last_vx).hypot(s.y - f.last_vy) > 0.005
+    let ptr_gap = match f.last_pointer_t { .Some(lp) => t - lp > 0.5, .None => true }
+    let resync = s.confidence >= 0.8 && ex.hypot(ey) > 0.02 && (vision_moved || ptr_gap)
+    f.has_last_vision = true
+    f.last_vx = s.x
+    f.last_vy = s.y
+    if resync {
+        f.x = clamp01(s.x)
+        f.y = clamp01(s.y)
+        f.vx = 0.0
+        f.vy = 0.0
+        f.last_t = t
+        f.emit_move(t, true)
+        return
+    }
+    let alpha = clamp_f(f.opts.vision_gain * (0.5 + 0.5 * s.confidence), 0.0, 0.9)
+    f.x = clamp01(f.x + ex * alpha)
+    f.y = clamp01(f.y + ey * alpha)
+    f.vx = f.vx * 0.6 + (ex / dt) * 0.4 * alpha
+    f.vy = f.vy * 0.6 + (ey / dt) * 0.4 * alpha
+    f.last_t = t
+}
+
+priv fn events_sorted(evs: Vec<sf_core.TelemetryEvent>) -> bool {
+    if evs.len() < 2 { return true }
+    for i in 1..evs.len() {
+        if evs[i - 1].time() > evs[i].time() { return false }
+    }
+    true
+}
+
+pub fn fuse_track(inputs: Vec<CompanionEvent>, vision: Vec<VisionSample>, options: FusionOptions) -> FusionResult {
+    let floor = options.confidence_floor
+    let usable: Vec<VisionSample> = Vec.with_capacity(vision.len())
+    let v_sorted = true
+    for s in vision {
+        if s.t.is_finite() && s.x.is_finite() && s.y.is_finite() && s.confidence >= floor {
+            if !usable.is_empty() && usable[usable.len() - 1].t > s.t { v_sorted = false }
+            usable.push(s)
+        }
+    }
+    if !v_sorted {
+        usable.sort_by { (a: VisionSample, b: VisionSample) -> Ordering => f64_cmp(a.t, b.t) }
+    }
+
+    let items: Vec<TimelineItem> = Vec.with_capacity(inputs.len() + usable.len())
+    for i in 0..inputs.len() {
+        let t = inputs[i].time()
+        if t.is_finite() {
+            items.push(TimelineItem { t, order: i, is_vision: false, idx: i })
+        }
+    }
+    for i in 0..usable.len() {
+        let t = usable[i].t
+        if t.is_finite() {
+            items.push(TimelineItem { t, order: inputs.len() + i, is_vision: true, idx: i })
+        }
+    }
+    items.sort_by { (a: TimelineItem, b: TimelineItem) -> Ordering =>
+        let tc = f64_cmp(a.t, b.t)
+        if tc != Ordering.Equal { tc }
+        else if a.order < b.order { Ordering.Less }
+        else if a.order > b.order { Ordering.Greater }
+        else { Ordering.Equal }
+    }
+
+    let f = Fuser {
+        opts: options.clone(),
+        outputs: Vec.with_capacity(inputs.len() + usable.len()),
+        stats: FusionStats { moves: 0, clicks: 0, vision_samples: usable.len(), vision_clicks: 0, relative_events: 0, vision_coverage: 0.0 },
+        x: 0.5, y: 0.5, vx: 0.0, vy: 0.0,
+        last_t: 0.0, last_emit: std.f64.NEG_INFINITY,
+        last_shape: .None, initialized: false, emitted_initial: false,
+        has_last_vision: false, last_vx: 0.0, last_vy: 0.0, last_pointer_t: .None,
+    }
+
+    for inp in inputs {
+        if event_absolute_point(inp, options) is .Some((ix, iy)) {
+            f.x = ix
+            f.y = iy
+            f.initialized = true
+            break
+        }
+    }
+    if !f.initialized && !usable.is_empty() {
+        f.x = usable[0].x
+        f.y = usable[0].y
+        f.initialized = true
+    }
+
+    for item in items {
+        let dt = clamp_f(item.t - f.last_t, 1e-3, 0.2)
+        if !f.emitted_initial && f.initialized {
+            f.emit_move(0.0, true)
+            f.emitted_initial = true
+        }
+        if item.is_vision {
+            let s = usable[item.idx]
+            f.measure(s, s.t, dt)
+            if s.shape is .Some(sh) { f.emit_cursor(s.t, sh) }
+            f.emit_move(s.t, false)
+            continue
+        }
+        let inp = inputs[item.idx]
+        if !(inp is .Key { .. }) {
+            f.last_pointer_t = .Some(inp.time())
+        }
+        f.predict(inp.time())
+        match inp {
+            .Key { t, key, code, modifiers, down } => {
+                f.outputs.push(sf_core.TelemetryEvent.Key { t: max_f(t, 0.0), key: key.clone(), code: code.clone(), modifiers, down })
+            }
+            .Move { t, .. } => {
+                if event_absolute_point(inp, f.opts) is .Some((mx, my)) {
+                    f.x = mx
+                    f.y = my
+                    f.vx = 0.0
+                    f.vy = 0.0
+                    f.emit_move(t, true)
+                }
+            }
+            .Rel { t, dx, dy } => {
+                f.stats.relative_events += 1
+                let ndx = dx * f.opts.pointer_scale / max_f(f.opts.width.to_f64(), 1.0)
+                let ndy = dy * f.opts.pointer_scale / max_f(f.opts.height.to_f64(), 1.0)
+                f.x = clamp01(f.x + ndx)
+                f.y = clamp01(f.y + ndy)
+                f.vx = f.vx * 0.7 + (ndx / dt) * 0.3
+                f.vy = f.vy * 0.7 + (ndy / dt) * 0.3
+                f.last_t = t
+                f.emit_move(t, false)
+            }
+            .Down { t, x, y, button } => {
+                f.stats.clicks += 1
+                let pt = if x.is_some() && y.is_some() {
+                    event_absolute_point(inp, f.opts)
+                } else {
+                    if nearest_vision_idx(usable, t, f.opts.click_snap_window) is .Some(vi) {
+                        let vs = usable[vi]
+                        if (t - vs.t).abs() <= f.opts.max_vision_gap {
+                            let w = clamp_f(0.55 + 0.45 * vs.confidence, 0.0, 0.9)
+                            f.x = clamp01(f.x + (vs.x - f.x) * w)
+                            f.y = clamp01(f.y + (vs.y - f.y) * w)
+                            f.stats.vision_clicks += 1
+                        }
+                    }
+                    Option.Some((f.x, f.y))
+                }
+                if pt is .Some((px, py)) {
+                    f.outputs.push(sf_core.TelemetryEvent.Down { t: max_f(t, 0.0), x: clamp01(px), y: clamp01(py), button })
+                }
+            }
+            .Up { t, x, y, button } => {
+                f.stats.clicks += 1
+                let pt = if x.is_some() && y.is_some() {
+                    event_absolute_point(inp, f.opts)
+                } else {
+                    if nearest_vision_idx(usable, t, f.opts.click_snap_window) is .Some(vi) {
+                        let vs = usable[vi]
+                        if (t - vs.t).abs() <= f.opts.max_vision_gap {
+                            let w = clamp_f(0.55 + 0.45 * vs.confidence, 0.0, 0.9)
+                            f.x = clamp01(f.x + (vs.x - f.x) * w)
+                            f.y = clamp01(f.y + (vs.y - f.y) * w)
+                            f.stats.vision_clicks += 1
+                        }
+                    }
+                    Option.Some((f.x, f.y))
+                }
+                if pt is .Some((px, py)) {
+                    f.outputs.push(sf_core.TelemetryEvent.Up { t: max_f(t, 0.0), x: clamp01(px), y: clamp01(py), button })
+                }
+            }
+            .Wheel { t, dx, dy, x, y } => {
+                let pt = if x.is_some() && y.is_some() {
+                    event_absolute_point(inp, f.opts)
+                } else {
+                    Option.Some((f.x, f.y))
+                }
+                if pt is .Some((px, py)) {
+                    f.outputs.push(sf_core.TelemetryEvent.Wheel { t: max_f(t, 0.0), x: clamp01(px), y: clamp01(py), dx, dy })
+                }
+            }
+        }
+    }
+    if f.stats.clicks > 0 {
+        f.stats.vision_coverage = f.stats.vision_clicks.to_f64() / f.stats.clicks.to_f64()
+    }
+    if !events_sorted(f.outputs) {
+        f.outputs.sort_by { (a: sf_core.TelemetryEvent, b: sf_core.TelemetryEvent) -> Ordering => f64_cmp(a.time(), b.time()) }
+    }
+    FusionResult { events: f.outputs, stats: f.stats }
+}
+
+@derive(Copy, Eq, Show)
+priv struct PtrSample {
+    t: f64,
+    x: f64,
+    y: f64,
+}
+
+pub fn reanchor_track(track: sf_core.TelemetryTrack, samples: Vec<AbsoluteSample>) -> sf_core.TelemetryTrack {
+    let usable: Vec<AbsoluteSample> = Vec.with_capacity(samples.len())
+    let s_sorted = true
+    for s in samples {
+        if s.t.is_finite() && s.x.is_finite() && s.y.is_finite() && s.confidence >= 0.3 {
+            let cs = AbsoluteSample { t: s.t, x: s.x, y: s.y, confidence: clamp01(s.confidence), shape: s.shape }
+            if !usable.is_empty() && usable[usable.len() - 1].t > cs.t { s_sorted = false }
+            usable.push(cs)
+        }
+    }
+    if usable.is_empty() { return track.clone() }
+    if !s_sorted {
+        usable.sort_by { (a: AbsoluteSample, b: AbsoluteSample) -> Ordering => f64_cmp(a.t, b.t) }
+    }
+
+    let pointer: Vec<PtrSample> = []
+    let p_sorted = true
+    for ev in track.events {
+        match ev {
+            .Move { t, x, y } => {
+                if !pointer.is_empty() && pointer[pointer.len() - 1].t > t { p_sorted = false }
+                pointer.push(PtrSample { t, x, y })
+            }
+            .Down { t, x, y, .. } => {
+                if !pointer.is_empty() && pointer[pointer.len() - 1].t > t { p_sorted = false }
+                pointer.push(PtrSample { t, x, y })
+            }
+            .Up { t, x, y, .. } => {
+                if !pointer.is_empty() && pointer[pointer.len() - 1].t > t { p_sorted = false }
+                pointer.push(PtrSample { t, x, y })
+            }
+            .Wheel { t, x, y, .. } => {
+                if !pointer.is_empty() && pointer[pointer.len() - 1].t > t { p_sorted = false }
+                pointer.push(PtrSample { t, x, y })
+            }
+            _ => (),
+        }
+    }
+    if pointer.is_empty() { return track.clone() }
+    if !p_sorted {
+        pointer.sort_by { (a: PtrSample, b: PtrSample) -> Ordering => f64_cmp(a.t, b.t) }
+    }
+
+    let offsets: Vec<(f64, f64)> = Vec.with_capacity(usable.len())
+    let resyncs: Vec<bool> = Vec.with_capacity(usable.len())
+    for i in 0..usable.len() {
+        let s = usable[i]
+        let lo: u64 = 0
+        let hi: u64 = pointer.len()
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if pointer[mid].t <= s.t { lo = mid + 1 } else { hi = mid }
+        }
+        let dead = pointer[if lo > 0 { lo - 1 } else { 0 }]
+        let rx = s.x - dead.x
+        let ry = s.y - dead.y
+        let v_motion = if i > 0 {
+            (s.x - usable[i - 1].x).hypot(s.y - usable[i - 1].y)
+        } else {
+            0.0
+        }
+        let p_gap = if lo == 0 { std.f64.INFINITY } else { s.t - pointer[lo - 1].t }
+        let resync = s.confidence >= 0.8 && rx.hypot(ry) > 0.02 && (v_motion > 0.005 || p_gap > 0.5)
+        resyncs.push(resync)
+        if !offsets.is_empty() && !resync {
+            let cur = offsets[offsets.len() - 1]
+            let g = clamp_f(0.55 + 0.45 * s.confidence, 0.0, 0.95)
+            offsets.push((cur.0 + (rx - cur.0) * g, cur.1 + (ry - cur.1) * g))
+        } else {
+            offsets.push((rx, ry))
+        }
+    }
+
+    let anchored = track.clone()
+    for i in 0..anchored.events.len() {
+        let ev = anchored.events[i].clone()
+        match ev {
+            .Move { t, x, y } => {
+                let lo: u64 = 0
+                let hi: u64 = usable.len()
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2
+                    if usable[mid].t <= t { lo = mid + 1 } else { hi = mid }
+                }
+                let off = offsets[if lo > 0 { lo - 1 } else { 0 }]
+                anchored.events[i] = sf_core.TelemetryEvent.Move { t, x: clamp01(x + off.0), y: clamp01(y + off.1) }
+            }
+            .Wheel { t, x, y, dx, dy } => {
+                let lo: u64 = 0
+                let hi: u64 = usable.len()
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2
+                    if usable[mid].t <= t { lo = mid + 1 } else { hi = mid }
+                }
+                let off = offsets[if lo > 0 { lo - 1 } else { 0 }]
+                anchored.events[i] = sf_core.TelemetryEvent.Wheel { t, x: clamp01(x + off.0), y: clamp01(y + off.1), dx, dy }
+            }
+            .Down { t, x, y, button } => {
+                let lo: u64 = 0
+                let hi: u64 = usable.len()
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2
+                    if usable[mid].t <= t { lo = mid + 1 } else { hi = mid }
+                }
+                let off = offsets[if lo > 0 { lo - 1 } else { 0 }]
+                let sx = clamp01(x + off.0)
+                let sy = clamp01(y + off.1)
+                if nearest_abs_idx(usable, t, 0.25) is .Some(ai) {
+                    let s = usable[ai]
+                    let w = clamp_f(0.55 + 0.45 * s.confidence, 0.0, 0.95)
+                    sx = clamp01(sx + (s.x - sx) * w)
+                    sy = clamp01(sy + (s.y - sy) * w)
+                }
+                anchored.events[i] = sf_core.TelemetryEvent.Down { t, x: sx, y: sy, button }
+            }
+            .Up { t, x, y, button } => {
+                let lo: u64 = 0
+                let hi: u64 = usable.len()
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2
+                    if usable[mid].t <= t { lo = mid + 1 } else { hi = mid }
+                }
+                let off = offsets[if lo > 0 { lo - 1 } else { 0 }]
+                let sx = clamp01(x + off.0)
+                let sy = clamp01(y + off.1)
+                if nearest_abs_idx(usable, t, 0.25) is .Some(ai) {
+                    let s = usable[ai]
+                    let w = clamp_f(0.55 + 0.45 * s.confidence, 0.0, 0.95)
+                    sx = clamp01(sx + (s.x - sx) * w)
+                    sy = clamp01(sy + (s.y - sy) * w)
+                }
+                anchored.events[i] = sf_core.TelemetryEvent.Up { t, x: sx, y: sy, button }
+            }
+            _ => (),
+        }
+    }
+
+    let moves: Vec<PtrSample> = []
+    let cursor_times: Vec<f64> = []
+    for ev in anchored.events {
+        match ev {
+            .Move { t, x, y } => moves.push(PtrSample { t, x, y }),
+            .Cursor { t, .. } => cursor_times.push(t),
+            _ => (),
+        }
+    }
+    moves.sort_by { (a: PtrSample, b: PtrSample) -> Ordering => f64_cmp(a.t, b.t) }
+    cursor_times.sort_by { (a: f64, b: f64) -> Ordering => f64_cmp(a, b) }
+
+    let inserted: Vec<sf_core.TelemetryEvent> = []
+    for i in 0..usable.len() {
+        if !resyncs[i] { continue }
+        let s = usable[i]
+        let lo: u64 = 0
+        let hi: u64 = moves.len()
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if moves[mid].t < s.t - 1e-6 { lo = mid + 1 } else { hi = mid }
+        }
+        let found = false
+        let j = lo
+        while j < moves.len() && moves[j].t <= s.t + 1e-6 {
+            if (moves[j].t - s.t).abs() < 1e-6 && (moves[j].x - s.x).hypot(moves[j].y - s.y) < 0.005 {
+                found = true
+                break
+            }
+            j += 1
+        }
+        if !found {
+            inserted.push(sf_core.TelemetryEvent.Move { t: max_f(s.t, 0.0), x: clamp01(s.x), y: clamp01(s.y) })
+        }
+    }
+    let last_sh: Option<sf_core.CursorShape> = .None
+    for s in usable {
+        let .Some(sh) = s.shape else { continue }
+        if last_sh == .Some(sh) { continue }
+        last_sh = .Some(sh)
+        let lo: u64 = 0
+        let hi: u64 = cursor_times.len()
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if cursor_times[mid] <= s.t - 0.25 { lo = mid + 1 } else { hi = mid }
+        }
+        let has_near = lo < cursor_times.len() && (cursor_times[lo] - s.t).abs() < 0.25
+        if !has_near {
+            inserted.push(sf_core.TelemetryEvent.Cursor { t: max_f(s.t, 0.0), shape: sh })
+        }
+    }
+    if !inserted.is_empty() {
+        for ev in move inserted { anchored.events.push(ev) }
+        if !events_sorted(anchored.events) {
+            anchored.events.sort_by { (a: sf_core.TelemetryEvent, b: sf_core.TelemetryEvent) -> Ordering => f64_cmp(a.time(), b.time()) }
+        }
+    }
+    anchored
+}

@@ -1,0 +1,132 @@
+namespace sf_storage
+
+/// A project bundle folder on disk. Saves never write `project.json` in place (temp + rename).
+@derive(Eq, Show)
+pub struct Bundle {
+    pub bundle_paths: BundlePaths,
+}
+
+priv fn invalid_project(message: str) -> StorageError {
+    StorageError.InvalidProject { message: message.clone() }
+}
+
+/// Creates a new bundle at `root`; fails with `AlreadyExists` instead of overwriting.
+pub fn Bundle.create(root: str, project: sf_core.Project) -> Bundle needs { std.sys.Fs } fails { StorageError } {
+    let bundle = Bundle { bundle_paths: BundlePaths.new(root) }
+    if std.sys.Fs.exists(bundle.bundle_paths.project_json()) catch { err => fail StorageError.io(root, err) } {
+        fail StorageError.AlreadyExists { path: bundle.bundle_paths.root() }
+    }
+    bundle.bundle_paths.ensure_layout()?
+    bundle.save(project)?
+    bundle
+}
+
+/// Opens an existing bundle, sweeping temp files left by an interrupted save.
+pub fn Bundle.open(root: str) -> Bundle needs { std.sys.Fs } fails { StorageError } {
+    let bundle = Bundle { bundle_paths: BundlePaths.new(root) }
+    let project_file = bundle.bundle_paths.project_json()
+    let exists = std.sys.Fs.exists(project_file) catch { err => fail StorageError.io(project_file, err) }
+    if !exists {
+        fail StorageError.NotFound { path: project_file }
+    }
+    bundle.bundle_paths.ensure_layout()?
+    let _ = recover_stale_temps(bundle.bundle_paths.root())?
+    let _ = recover_stale_temps(bundle.bundle_paths.media_dir())?
+    let _ = recover_stale_temps(bundle.bundle_paths.telemetry_dir())?
+    bundle
+}
+
+/// Bundle paths.
+pub fn Bundle.paths(b: Bundle) -> BundlePaths {
+    b.bundle_paths.clone()
+}
+
+/// Bundle root folder.
+pub fn Bundle.root(b: Bundle) -> str {
+    b.bundle_paths.root()
+}
+
+/// True when the bundle folder holds a `project.json` file.
+pub fn Bundle.exists(root: str) -> bool needs { std.sys.Fs } {
+    let project_file = std.path.join(root, "project.json")
+    is_regular_file(project_file) ?? false
+}
+
+/// Writes the project atomically as pretty-printed JSON.
+pub fn Bundle.save(b: Bundle, project: sf_core.Project) needs { std.sys.Fs } fails { StorageError } {
+    b.bundle_paths.ensure_layout()?
+    let compact = sf_core.encode_project_json(project)
+    let pretty = try {
+        std.json.format_pretty(compact)?
+    } catch {
+        std.json.Bad { .. } => compact,
+    }
+    let out = pretty
+    out.push("\n")
+    write_atomic_text(b.bundle_paths.project_json(), out)?
+}
+
+/// Reads, validates, and migrates `project.json` to `sf_core.PROJECT_VERSION`.
+pub fn Bundle.load(b: Bundle) -> sf_core.Project needs { std.sys.Fs } fails { StorageError } {
+    let text = read_text(b.bundle_paths.project_json())?
+    let parsed = try {
+        std.json.Value.parse(text)?
+    } catch {
+        _ => fail invalid_project("it is not valid JSON"),
+    }
+    match sf_core.project_version(parsed) {
+        .Some(v) if v > sf_core.PROJECT_VERSION => {
+            fail invalid_project("it was saved by a newer version of ezdit (format $v); update ezdit to open it")
+        }
+        .None => fail invalid_project("its format version is invalid"),
+        .Some(_) => (),
+    }
+    try {
+        sf_core.migrate_project(parsed)?
+    } catch {
+        err => fail invalid_project(err.message()),
+    }
+}
+
+/// Copies or links one media file into the bundle.
+pub fn Bundle.import_media(b: Bundle, source: str, asset: str, copy: bool) -> ImportOutcome needs { std.sys.Fs } fails { StorageError } {
+    if !is_regular_file(source)? {
+        fail StorageError.NotFound { path: source.clone() }
+    }
+    if copy {
+        let dest = copy_into_media(b.bundle_paths, source, asset)?
+        ImportOutcome.Copied(dest)
+    } else {
+        let absolute = std.sys.Fs.resolve(source) ?? source.clone()
+        ImportOutcome.Linked(absolute)
+    }
+}
+
+/// Removes a bundle folder after confirming it holds a project document.
+pub fn delete_bundle(root: str) needs { std.sys.Fs } fails { StorageError } {
+    if !Bundle.exists(root) {
+        fail StorageError.NotFound { path: root.clone() }
+    }
+    try {
+        std.sys.Fs.remove_tree(root)?
+    } catch {
+        err => fail StorageError.io(root, err),
+    }
+}
+
+/// Copies `source` atomically into `paths.media_dir()` under `asset.<ext>`.
+pub fn copy_into_media(paths: BundlePaths, source: str, asset: str) -> str needs { std.sys.Fs } fails { StorageError } {
+    let destination = paths.media_path(asset, extension_of(source))
+    let _ = copy_atomic(source, destination)?
+    destination
+}
+
+/// Extracts a lowercased file extension, defaulting to `"bin"` when absent or empty.
+pub fn extension_of(path: str) -> str {
+    let ext = std.path.extension_in(std.path.host_flavor(), path) ?? ""
+    if ext.is_empty() {
+        "bin"
+    } else {
+        std.text.ascii_lower_str(ext)
+    }
+}

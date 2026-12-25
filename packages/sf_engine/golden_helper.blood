@@ -1,0 +1,172 @@
+namespace sf_engine.golden
+/// Reads a golden fixture JSON document from `fixtures/golden/<name>.json`.
+pub fn load_fixture(name: str) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let text = std.sys.Fs.read_text("fixtures/golden/${name}.json")?
+    std.json.Value.parse(text)?
+}
+/// Finds the named case object inside a fixture array.
+pub fn find_case(fixture: std.json.Value, name: str) -> Option<std.json.Value> {
+    if !fixture.is_array() {
+        return .None
+    }
+    for i in 0..fixture.len() {
+        let .Some(entry) = fixture.at_view(i) else { continue }
+        let .Some(found) = entry.get_view("name") else { continue }
+        if found.as_str_view() is .Some(label) && label == name {
+            return .Some(entry.to_owned())
+        }
+    }
+    .None
+}
+/// Reads an object field from a JSON value, cloning it for the caller.
+pub fn field(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    if value.get_view(key) is .Some(found) {
+        .Some(found.to_owned())
+    } else {
+        .None
+    }
+}
+/// Reads an array element from a JSON value, cloning it for the caller.
+pub fn at(value: std.json.Value, index: u64) -> Option<std.json.Value> {
+    if value.at_view(index) is .Some(found) {
+        .Some(found.to_owned())
+    } else {
+        .None
+    }
+}
+/// Encodes any `std.Json` value and parses it back as a dynamic JSON value.
+pub fn to_json_value<T: std.Json>(x: T) -> std.json.Value {
+    let text = std.json.encode(x)
+    std.json.Value.parse(text) ?? std.json.Value.Null
+}
+/// Absolute float tolerance used by every golden comparison.
+pub const FLOAT_TOLERANCE: f64 = 1e-6
+pub fn approx_eq(got: f64, want: f64) -> bool {
+    (got - want).abs() <= FLOAT_TOLERANCE
+}
+fn find_key(keys: [str], key: str) -> Option<u64> {
+    for i in 0..keys.len() {
+        if keys[i] == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+/// Compares JSON values: objects key-order-insensitively, arrays in order,
+/// numbers with `FLOAT_TOLERANCE`, and missing object keys as `null`.
+pub fn json_diff(got: std.json.Value, want: std.json.Value, path: str) -> Option<str> {
+    match got {
+        .Null => match want {
+            .Null => .None
+            _ => .Some("${path}: expected ${want}, got null"),
+        },
+        .Bool { value: g } => match want {
+            .Bool { value: w } => if g == w { .None } else { .Some("${path}: expected ${w}, got ${g}") },
+            _ => .Some("${path}: expected ${want}, got ${g}"),
+        },
+        .Number { value: gn } => match want {
+            .Number { value: wn } => {
+                let g = std.num.parse_f64(gn.text) ?? 0.0
+                let w = std.num.parse_f64(wn.text) ?? 0.0
+                if approx_eq(g, w) {
+                    .None
+                } else {
+                    .Some("${path}: expected ${w}, got ${g}")
+                }
+            }
+            _ => .Some("${path}: expected ${want}, got ${gn.text}"),
+        },
+        .Str { value: g } => match want {
+            .Str { value: w } => if g == w { .None } else { .Some("${path}: expected \"${w}\", got \"${g}\"") },
+            _ => .Some("${path}: expected ${want}, got \"${g}\""),
+        },
+        .List { items: gi } => match want {
+            .List { items: wi } => {
+                let gs = gi.view_of()
+                let ws = wi.view_of()
+                if gs.len() != ws.len() {
+                    return .Some("${path}: expected ${ws.len()} items, got ${gs.len()}")
+                }
+                for i in 0..gs.len() {
+                    let diff = json_diff(gs[i], ws[i], "${path}[${i}]")
+                    if diff is .Some(message) {
+                        return .Some(message)
+                    }
+                }
+                .None
+            }
+            _ => .Some("${path}: expected ${want}, got an array"),
+        },
+        .Object { keys: gk, values: gv } => match want {
+            .Object { keys: wk, values: wv } => {
+                let gks = gk.view_of()
+                let gvs = gv.view_of()
+                let wks = wk.view_of()
+                let wvs = wv.view_of()
+                for i in 0..gks.len() {
+                    let key = gks[i]
+                    if find_key(wks, key) is .Some(j) {
+                        let diff = json_diff(gvs[i], wvs[j], "${path}.${key}")
+                        if diff is .Some(message) {
+                            return .Some(message)
+                        }
+                    } else {
+                        let diff = json_diff(gvs[i], std.json.Value.Null, "${path}.${key}")
+                        if diff is .Some(message) {
+                            return .Some(message)
+                        }
+                    }
+                }
+                for j in 0..wks.len() {
+                    let key = wks[j]
+                    if find_key(gks, key) is .None {
+                        let diff = json_diff(std.json.Value.Null, wvs[j], "${path}.${key}")
+                        if diff is .Some(message) {
+                            return .Some(message)
+                        }
+                    }
+                }
+                .None
+            }
+            _ => .Some("${path}: expected ${want}, got an object"),
+        },
+    }
+}
+pub fn json_matches(got: std.json.Value, want: std.json.Value) -> bool {
+    json_diff(got, want, "$").is_none()
+}
+/// Fails the current test with the first JSON difference.
+pub fn check_json(label: str, got: std.json.Value, want: std.json.Value) needs { std.test.Asserts } {
+    let diff = json_diff(got, want, label)
+    if diff is .Some(message) {
+        std.test.fail_msg(message)
+    }
+}
+/// Parses JSON text, yielding `null` when the text is not valid JSON.
+pub fn parse_json(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? std.json.Value.Null
+}
+/// Reads an object field, yielding `null` when absent.
+pub fn field_or(value: std.json.Value, key: str) -> std.json.Value {
+    field(value, key) ?? std.json.Value.Null
+}
+/// Reads an array element, yielding `null` when out of bounds.
+pub fn at_or(value: std.json.Value, index: u64) -> std.json.Value {
+    at(value, index) ?? std.json.Value.Null
+}
+/// Reads a JSON number with a fallback.
+pub fn number(value: std.json.Value, fallback: f64) -> f64 {
+    value.as_f64() ?? fallback
+}
+/// Reads a JSON unsigned integer with a fallback.
+pub fn unsigned(value: std.json.Value, fallback: u64) -> u64 {
+    value.as_u64() ?? fallback
+}
+/// Reads a JSON string with a fallback.
+pub fn text(value: std.json.Value, fallback: str) -> str {
+    value.as_str() ?? fallback
+}
+/// Reads a JSON boolean with a fallback.
+pub fn boolean(value: std.json.Value, fallback: bool) -> bool {
+    value.as_bool() ?? fallback
+}

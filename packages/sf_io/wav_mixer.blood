@@ -1,0 +1,244 @@
+namespace sf_io.audio
+
+pub const WAV_FORMAT_PCM: u16 = 1u16; pub const WAV_FORMAT_FLOAT: u16 = 3u16
+pub const RT_MAX_SEGMENTS: u64 = 16u64; pub const RT_SEGMENT_FRAMES: u64 = 512u64
+
+/// Canonical RIFF/WAVE header info. `data_offset` is the byte index of the first sample.
+@derive(Copy, Eq, Show)
+pub struct WavHeader {
+    pub format: u16, pub channels: u16, pub sample_rate: u32, pub bits_per_sample: u16,
+    pub block_align: u16, pub data_offset: u64, pub data_bytes: u64, pub frames: u64,
+}
+
+fn write_header(mut out: Vec<u8>, format: u16, channels: u16, rate: u32, bits: u16, data_bytes: u32, fmt18: bool) {
+    let block: u32 = channels.to_u32() * (bits.to_u32() / 8u32)
+    let fmt_len: u32 = if fmt18 { 18u32 } else { 16u32 }
+    out.push_bytes(b"RIFF"); out.push_u32_le(20u32 + fmt_len + data_bytes); out.push_bytes(b"WAVE")
+    out.push_bytes(b"fmt "); out.push_u32_le(fmt_len); out.push_u16_le(format); out.push_u16_le(channels)
+    out.push_u32_le(rate); out.push_u32_le(rate * block); out.push_u16_le(block.to_u16()); out.push_u16_le(bits)
+    if fmt18 { out.push_u16_le(0u16) }
+    out.push_bytes(b"data"); out.push_u32_le(data_bytes)
+}
+
+/// Encode interleaved f32 samples as IEEE-float WAV (tag 3, 18-byte fmt chunk, 46-byte header).
+pub fn encode_wav_f32(sample_rate: u32, channels: u16, samples: [f32]) -> Vec<u8> {
+    let n: u64 = samples.len(); let block: u64 = channels.to_u64() * 8u64
+    if channels == 0u16 || sample_rate == 0u32 || n % channels.to_u64() != 0u64 { return Vec.new() }
+    if block > 65535u64 || sample_rate.to_u64() * block > 4_294_967_295u64 || n > 1_073_741_814u64 { return Vec.new() }
+    let data_bytes: u32 = (n * 4u64).to_u32(); let out: Vec<u8> = Vec.with_capacity(46u64 + data_bytes.to_u64())
+    write_header(mut out, WAV_FORMAT_FLOAT, channels, sample_rate, 32u16, data_bytes, true)
+    let i: u64 = 0u64
+    while i < n { out.push_u32_le(samples[i].to_bits()); i = i + 1u64 }
+    out
+}
+
+/// Encode interleaved f32 samples (nominally -1..1) as 16-bit PCM WAV (tag 1, 44-byte header).
+pub fn encode_wav_pcm16(sample_rate: u32, channels: u16, samples: [f32]) -> Vec<u8> {
+    let n: u64 = samples.len(); let block: u64 = channels.to_u64() * 4u64
+    if channels == 0u16 || sample_rate == 0u32 || n % channels.to_u64() != 0u64 { return Vec.new() }
+    if block > 65535u64 || sample_rate.to_u64() * block > 4_294_967_295u64 || n > 2_147_483_629u64 { return Vec.new() }
+    let data_bytes: u32 = (n * 2u64).to_u32(); let out: Vec<u8> = Vec.with_capacity(44u64 + data_bytes.to_u64())
+    write_header(mut out, WAV_FORMAT_PCM, channels, sample_rate, 16u16, data_bytes, false)
+    let i: u64 = 0u64
+    while i < n { out.push_u16_le(quantize_pcm16(samples[i]).to_u16()); i = i + 1u64 }
+    out
+}
+
+@inline
+fn quantize_pcm16(x: f32) -> i16 {
+    let s: f32 = if x > 1.0f32 { 1.0f32 } else if x < -1.0f32 { -1.0f32 } else { x }
+    (if s >= 0.0f32 { s * 32767.0f32 } else { s * 32768.0f32 }).round().to_i16()
+}
+
+fn tag_eq(b: [u8], at: u64, tag: [u8; 4]) -> bool { b[at] == tag[0] && b[at + 1u64] == tag[1] && b[at + 2u64] == tag[2] && b[at + 3u64] == tag[3] }
+fn read_u16_le(b: [u8], at: u64) -> u16 { b[at].to_u16() | (b[at + 1u64].to_u16() << 8) }
+fn read_u32_le(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1u64].to_u32() << 8) | (b[at + 2u64].to_u32() << 16) | (b[at + 3u64].to_u32() << 24)
+}
+
+/// Validate a canonical RIFF/WAVE file and locate its PCM16 or float32 `data` chunk.
+pub fn decode_wav_header(bytes: [u8]) -> Option<WavHeader> {
+    if bytes.len() < 12u64 || !tag_eq(bytes, 0u64, b"RIFF") || !tag_eq(bytes, 8u64, b"WAVE") { return .None }
+    let riff_end: u64 = 8u64 + read_u32_le(bytes, 4u64).to_u64()
+    if riff_end < 12u64 || riff_end > bytes.len() { return .None }
+    let pos: u64 = 12u64; let have_fmt: bool = false
+    let format: u16 = 0u16; let channels: u16 = 0u16; let rate: u32 = 0u32; let block_align: u16 = 0u16; let bits: u16 = 0u16
+    while pos + 8u64 <= riff_end {
+        let size: u64 = read_u32_le(bytes, pos + 4u64).to_u64(); let body: u64 = pos + 8u64
+        if body + size > riff_end { return .None }
+        if tag_eq(bytes, pos, b"fmt ") {
+            if size < 16u64 { return .None }
+            format = read_u16_le(bytes, body); channels = read_u16_le(bytes, body + 2u64)
+            rate = read_u32_le(bytes, body + 4u64); let byte_rate: u32 = read_u32_le(bytes, body + 8u64)
+            block_align = read_u16_le(bytes, body + 12u64); bits = read_u16_le(bytes, body + 14u64)
+            let ok_kind: bool = (format == WAV_FORMAT_PCM && bits == 16u16) || (format == WAV_FORMAT_FLOAT && bits == 32u16)
+            let want_block: u64 = channels.to_u64() * (bits.to_u64() / 8u64)
+            if !ok_kind || channels == 0u16 || rate == 0u32 || block_align.to_u64() != want_block { return .None }
+            if want_block > 65535u64 || rate.to_u64() * want_block > 4_294_967_295u64 || byte_rate != rate * block_align.to_u32() { return .None }
+            have_fmt = true
+        } else if tag_eq(bytes, pos, b"data") {
+            if !have_fmt || size % block_align.to_u64() != 0u64 { return .None }
+            return .Some(WavHeader { format: format, channels: channels, sample_rate: rate, bits_per_sample: bits, block_align: block_align, data_offset: body, data_bytes: size, frames: size / block_align.to_u64() })
+        }
+        pos = body + size + (size & 1u64)
+    }
+    .None
+}
+
+/// Decode a float32 WAV payload into interleaved f32 samples.
+pub fn decode_wav_f32(bytes: [u8]) -> Option<(WavHeader, Vec<f32>)> {
+    let h: WavHeader = decode_wav_header(bytes)?
+    if h.format != WAV_FORMAT_FLOAT { return .None }
+    let count: u64 = h.data_bytes / 4u64; let out: Vec<f32> = Vec.with_capacity(count); let i: u64 = 0u64
+    while i < count { out.push(std.f32.from_bits(read_u32_le(bytes, h.data_offset + i * 4u64))); i = i + 1u64 }
+    .Some((h, out))
+}
+
+/// Decode a PCM16 WAV payload into interleaved f32 samples in -1..1.
+pub fn decode_wav_pcm16(bytes: [u8]) -> Option<(WavHeader, Vec<f32>)> {
+    let h: WavHeader = decode_wav_header(bytes)?
+    if h.format != WAV_FORMAT_PCM || h.bits_per_sample != 16u16 { return .None }
+    let count: u64 = h.data_bytes / 2u64; let out: Vec<f32> = Vec.with_capacity(count); let i: u64 = 0u64
+    while i < count { out.push(read_u16_le(bytes, h.data_offset + i * 2u64).to_i16().to_f32() / 32768.0f32); i = i + 1u64 }
+    .Some((h, out))
+}
+
+struct RtSlot {
+    active: bool, looped: bool, ramp_pending: bool, start_frame: u64, frames: u64, fade_in: u64, fade_out: u64, ramp_left: u64, ramp_ms: u32,
+    gain_l: f32, gain_r: f32, target_l: f32, target_r: f32, step_l: f32, step_r: f32, audio: [f32; 1024],
+}
+
+fn RtSlot.new() -> RtSlot {
+    RtSlot {
+        active: false, looped: false, ramp_pending: false, start_frame: 0u64, frames: 0u64, fade_in: 0u64, fade_out: 0u64, ramp_left: 0u64, ramp_ms: 0u32,
+        gain_l: 1.0f32, gain_r: 1.0f32, target_l: 1.0f32, target_r: 1.0f32, step_l: 0.0f32, step_r: 0.0f32, audio: [0.0f32; 1024],
+    }
+}
+
+/// Fixed-capacity stereo mixer: every voice buffer lives inline, so the audio path never allocates.
+pub struct RtMixer {
+    pub master: f32,
+    slots: [RtSlot; 16],
+}
+
+pub fn RtMixer.new() -> RtMixer {
+    RtMixer { master: 1.0f32, slots: [RtSlot.new(), RtSlot.new(), RtSlot.new(), RtSlot.new(), RtSlot.new(), RtSlot.new(), RtSlot.new(), RtSlot.new(),
+        RtSlot.new(), RtSlot.new(), RtSlot.new(), RtSlot.new(), RtSlot.new(), RtSlot.new(), RtSlot.new(), RtSlot.new()] }
+}
+
+/// Load an interleaved stereo one-shot into `slot`, audible from absolute timeline frame `start_frame`.
+pub fn RtMixer.start(mut m: RtMixer, slot: u64, start_frame: u64, stereo: [f32], gl: f32, gr: f32, fi: u32, fo: u32) -> bool {
+    m.load(slot, start_frame, stereo, gl, gr, fi, fo, false)
+}
+
+/// Load an interleaved stereo clip that loops from timeline frame 0 (fades repeat each cycle).
+pub fn RtMixer.start_loop(mut m: RtMixer, slot: u64, stereo: [f32], gl: f32, gr: f32, fi: u32, fo: u32) -> bool {
+    m.load(slot, 0u64, stereo, gl, gr, fi, fo, true)
+}
+
+fn RtMixer.load(mut m: RtMixer, slot: u64, start_frame: u64, stereo: [f32], gl: f32, gr: f32, fi: u32, fo: u32, looped: bool) -> bool {
+    if slot >= RT_MAX_SEGMENTS { return false }
+    let avail: u64 = stereo.len() / 2u64
+    let frames: u64 = if avail > RT_SEGMENT_FRAMES { RT_SEGMENT_FRAMES } else { avail }
+    if frames == 0u64 { return false }
+    let fin: u64 = if fi.to_u64() > frames { frames } else { fi.to_u64() }; let fout: u64 = if fo.to_u64() > frames { frames } else { fo.to_u64() }
+    m.slots[slot] = RtSlot {
+        active: true, looped: looped, ramp_pending: false, start_frame: start_frame, frames: frames, fade_in: fin, fade_out: fout, ramp_left: 0u64, ramp_ms: 0u32,
+        gain_l: gl, gain_r: gr, target_l: gl, target_r: gr, step_l: 0.0f32, step_r: 0.0f32, audio: [0.0f32; 1024],
+    }
+    let i: u64 = 0u64
+    while i < frames * 2u64 { m.slots[slot].audio[i] = stereo[i]; i = i + 1u64 }
+    true
+}
+
+/// Ramp a slot's stereo gain linearly to the target over `ms` milliseconds (resolved at mix time).
+pub fn RtMixer.ramp_gain(mut m: RtMixer, slot: u64, gl: f32, gr: f32, ms: u32) -> bool {
+    if slot >= RT_MAX_SEGMENTS || !m.slots[slot].active { return false }
+    m.slots[slot].target_l = gl; m.slots[slot].target_r = gr
+    if ms == 0u32 { m.slots[slot].gain_l = gl; m.slots[slot].gain_r = gr; m.slots[slot].ramp_left = 0u64; m.slots[slot].ramp_pending = false }
+    else { m.slots[slot].ramp_ms = ms; m.slots[slot].ramp_pending = true }
+    true
+}
+
+pub fn RtMixer.stop(mut m: RtMixer, slot: u64) -> bool {
+    if slot >= RT_MAX_SEGMENTS { return false }
+    m.slots[slot].active = false; true
+}
+
+fn RtMixer.mix_slot(mut m: RtMixer, mut out: [f32], s: u64, start_frame: u64, block_end: u64, total: u64) {
+    if !m.slots[s].active { return }
+    let seg_start: u64 = m.slots[s].start_frame; let seg_frames: u64 = m.slots[s].frames; let looped: bool = m.slots[s].looped
+    if block_end <= seg_start || (!looped && start_frame >= seg_start + seg_frames) { return }
+    let first: u64 = if seg_start > start_frame { seg_start - start_frame } else { 0u64 }
+    let pos: u64 = if start_frame > seg_start { start_frame - seg_start } else { 0u64 }
+    if looped { pos = pos % seg_frames }
+    let room: u64 = total - first; let count: u64 = if looped || seg_frames - pos >= room { room } else { seg_frames - pos }
+    let fade_in: u64 = m.slots[s].fade_in; let fade_out: u64 = m.slots[s].fade_out; let g_l: f32 = m.slots[s].gain_l; let g_r: f32 = m.slots[s].gain_r
+    let step_l: f32 = m.slots[s].step_l; let step_r: f32 = m.slots[s].step_r; let target_l: f32 = m.slots[s].target_l; let target_r: f32 = m.slots[s].target_r
+    let ramp_left: u64 = m.slots[s].ramp_left; let k: u64 = 0u64
+    while k < count {
+        if looped && pos >= seg_frames { pos = 0u64 }
+        let f: f32 = 1.0f32
+        if pos < fade_in { f = std.f32.sqrt(pos.to_f32() / fade_in.to_f32()) }
+        if fade_out > 0u64 {
+            let tail: u64 = seg_frames - 1u64 - pos
+            if tail < fade_out { let fo: f32 = std.f32.sqrt(tail.to_f32() / fade_out.to_f32()); if fo < f { f = fo } }
+        }
+        let o: u64 = (first + k) * 2u64; let a: u64 = pos * 2u64
+        out[o] = out[o] + m.slots[s].audio[a] * g_l * f; out[o + 1u64] = out[o + 1u64] + m.slots[s].audio[a + 1u64] * g_r * f
+        if ramp_left > 0u64 {
+            ramp_left = ramp_left - 1u64
+            if ramp_left == 0u64 { g_l = target_l; g_r = target_r } else { g_l = g_l + step_l; g_r = g_r + step_r }
+        }
+        pos = pos + 1u64; k = k + 1u64
+    }
+    m.slots[s].gain_l = g_l; m.slots[s].gain_r = g_r; m.slots[s].ramp_left = ramp_left
+    if !looped && pos >= seg_frames { m.slots[s].active = false }
+}
+
+/// Replace `out` with the stereo mix for timeline frames `[start_frame, start_frame + out.len()/2)`.
+/// Performs no heap allocation; `out` holds interleaved L,R f32 samples.
+pub fn RtMixer.mix_block(mut m: RtMixer, mut out: [f32], start_frame: u64, sample_rate: u32) {
+    let n: u64 = out.len(); let total: u64 = n / 2u64; let z: u64 = 0u64
+    while z < n { out[z] = 0.0f32; z = z + 1u64 }
+    if total == 0u64 { return }
+    let block_end: u64 = start_frame + total; let s: u64 = 0u64
+    while s < RT_MAX_SEGMENTS {
+        if m.slots[s].active && m.slots[s].ramp_pending {
+            let rate: u64 = if sample_rate == 0u32 { 1000u64 } else { sample_rate.to_u64() }
+            let rf0: u64 = (rate * m.slots[s].ramp_ms.to_u64() + 999u64) / 1000u64; let rf: u64 = if rf0 == 0u64 { 1u64 } else { rf0 }
+            m.slots[s].step_l = (m.slots[s].target_l - m.slots[s].gain_l) / rf.to_f32()
+            m.slots[s].step_r = (m.slots[s].target_r - m.slots[s].gain_r) / rf.to_f32()
+            m.slots[s].ramp_left = rf; m.slots[s].ramp_pending = false
+        }
+        s = s + 1u64
+    }
+    s = 0u64
+    while s < RT_MAX_SEGMENTS { m.mix_slot(mut out, s, start_frame, block_end, total); s = s + 1u64 }
+    let master: f32 = m.master; z = 0u64
+    while z < n { out[z] = soft_clip(out[z] * master); z = z + 1u64 }
+}
+
+@inline
+fn soft_clip(x: f32) -> f32 {
+    let a: f32 = std.f32.abs(x)
+    if a <= 0.5f32 { return x }
+    if a >= 1.5f32 { return if x < 0.0f32 { -1.0f32 } else { 1.0f32 } }
+    let y: f32 = a - 0.5f32; let s: f32 = 0.5f32 + y - 0.5f32 * y * y
+    if x < 0.0f32 { -s } else { s }
+}
+
+/// 16 looping stereo voices -> one 256-frame (512-sample) stereo block per iteration.
+pub fn bench_rt_mix_256f(mut b: std.perf.Bencher) -> u64 {
+    let m: RtMixer = RtMixer.new(); let clip: Vec<f32> = Vec.with_capacity(RT_SEGMENT_FRAMES * 2u64); let i: u64 = 0u64
+    while i < RT_SEGMENT_FRAMES {
+        let t: f32 = i.to_f32()
+        clip.push(std.f32.sin(t * 0.031f32) * 0.12f32); clip.push(std.f32.cos(t * 0.047f32) * 0.10f32); i = i + 1u64
+    }
+    let s: u64 = 0u64
+    while s < RT_MAX_SEGMENTS { if !m.start_loop(s, clip, 0.5f32, 0.45f32, 0u32, 0u32) { return 0u64 }; s = s + 1u64 }
+    let out: [f32; 512] = [0.0f32; 512]; let frame: u64 = 0u64; let acc: u64 = 0u64
+    b.set_bytes_per_iter(2_048u64)
+    while b.step() { m.mix_block(mut out, frame, 48_000u32); acc = acc.wrapping_add(out[0u64].to_bits().to_u64()); frame = frame + 256u64 }
+    acc
+}

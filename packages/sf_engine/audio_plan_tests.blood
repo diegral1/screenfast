@@ -1,0 +1,693 @@
+namespace sf_engine.audio_plan
+
+// -- private JSON / fixture helpers -----------------------------------------------------------
+
+priv const AUDGOLD_TOL: f64 = 1e-6
+
+priv fn audgold_load(name: str) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let text = std.sys.Fs.read_text("fixtures/golden/${name}.json")?
+    std.json.Value.parse(text)?
+}
+
+priv fn audgold_find(fixture: std.json.Value, name: str) -> Option<std.json.Value> {
+    if !fixture.is_array() {
+        return .None
+    }
+    for i in 0..fixture.len() {
+        let .Some(entry) = fixture.at_view(i) else { continue }
+        let .Some(found) = entry.get_view("name") else { continue }
+        if found.as_str_view() is .Some(label) && label == name {
+            return .Some(entry.to_owned())
+        }
+    }
+    .None
+}
+
+priv fn audgold_case(fixture: std.json.Value, name: str) -> std.json.Value needs { std.test.Asserts } {
+    match audgold_find(fixture, name) {
+        .Some(c) => c,
+        .None => {
+            std.test.fail_msg("missing golden case: ${name}")
+            std.json.Value.Null
+        }
+    }
+}
+
+priv fn audgold_fld(v: std.json.Value, key: str) -> std.json.Value {
+    match v.get_view(key) {
+        .Some(found) => found.to_owned(),
+        .None => std.json.Value.Null,
+    }
+}
+
+priv fn audgold_at(v: std.json.Value, i: u64) -> std.json.Value {
+    match v.at_view(i) {
+        .Some(found) => found.to_owned(),
+        .None => std.json.Value.Null,
+    }
+}
+
+priv fn audgold_text(v: std.json.Value, fallback: str) -> str {
+    v.as_str() ?? fallback
+}
+
+priv fn audgold_number(v: std.json.Value, fallback: f64) -> f64 {
+    if v.is_null() { fallback } else { v.as_f64() ?? fallback }
+}
+
+priv fn audgold_find_key(keys: [str], key: str) -> Option<u64> {
+    for i in 0..keys.len() {
+        if keys[i] == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn audgold_diff(got: std.json.Value, want: std.json.Value, path: str) -> Option<str> {
+    match got {
+        .Null => match want {
+            .Null => .None
+            _ => .Some("${path}: expected ${want}, got null"),
+        },
+        .Bool { value: g } => match want {
+            .Bool { value: w } => if g == w { .None } else { .Some("${path}: expected ${w}, got ${g}") },
+            _ => .Some("${path}: expected ${want}, got ${g}"),
+        },
+        .Number { value: gn } => match want {
+            .Number { value: wn } => {
+                let g = std.num.parse_f64(gn.text) ?? 0.0
+                let w = std.num.parse_f64(wn.text) ?? 0.0
+                if (g - w).abs() <= AUDGOLD_TOL {
+                    .None
+                } else {
+                    .Some("${path}: expected ${w}, got ${g}")
+                }
+            }
+            _ => .Some("${path}: expected ${want}, got ${gn.text}"),
+        },
+        .Str { value: g } => match want {
+            .Str { value: w } => if g == w { .None } else { .Some("${path}: expected \"${w}\", got \"${g}\"") },
+            _ => .Some("${path}: expected ${want}, got \"${g}\""),
+        },
+        .List { items: gi } => match want {
+            .List { items: wi } => {
+                let gs = gi.view_of()
+                let ws = wi.view_of()
+                if gs.len() != ws.len() {
+                    return .Some("${path}: expected ${ws.len()} items, got ${gs.len()}")
+                }
+                for i in 0..gs.len() {
+                    let diff = audgold_diff(gs[i], ws[i], "${path}[${i}]")
+                    if diff is .Some(message) {
+                        return .Some(message)
+                    }
+                }
+                .None
+            }
+            _ => .Some("${path}: expected ${want}, got an array"),
+        },
+        .Object { keys: gk, values: gv } => match want {
+            .Object { keys: wk, values: wv } => {
+                let gks = gk.view_of()
+                let gvs = gv.view_of()
+                let wks = wk.view_of()
+                let wvs = wv.view_of()
+                for i in 0..wks.len() {
+                    let key = wks[i]
+                    match audgold_find_key(gks, key) {
+                        .Some(j) => {
+                            let diff = audgold_diff(gvs[j], wvs[i], "${path}.${key}")
+                            if diff is .Some(message) {
+                                return .Some(message)
+                            }
+                        }
+                        .None => return .Some("${path}.${key}: missing"),
+                    }
+                }
+                for i in 0..gks.len() {
+                    let key = gks[i]
+                    if audgold_find_key(wks, key).is_none() {
+                        return .Some("${path}.${key}: unexpected ${gvs[i]}")
+                    }
+                }
+                .None
+            }
+            _ => .Some("${path}: expected ${want}, got an object"),
+        },
+    }
+}
+
+priv fn audgold_check(label: str, got: std.json.Value, want: std.json.Value) needs { std.test.Asserts } {
+    let diff = audgold_diff(got, want, label)
+    if diff is .Some(message) {
+        std.test.fail_msg(message)
+    }
+}
+
+priv fn audgold_to_json<T: std.Json>(x: T) -> std.json.Value {
+    std.json.Value.parse(std.json.encode(x)) ?? std.json.Value.Null
+}
+
+priv fn audgold_obj(keys: Vec<str>, values: Vec<std.json.Value>) -> std.json.Value {
+    let b: std.json.ObjectBuilder = std.json.ObjectBuilder {
+        keys: std.buf.new(),
+        values: std.buf.new(),
+    }
+    for i in 0..keys.len() {
+        b.push(keys[i].clone(), values[i].clone())
+    }
+    b.finish()
+}
+
+priv fn audgold_list(values: Vec<std.json.Value>) -> std.json.Value {
+    let parts: Vec<str> = []
+    for v in values {
+        parts.push(v.encode())
+    }
+    std.json.Value.parse("[${std.text.join(parts, ",")}]") ?? std.json.Value.Null
+}
+
+priv fn audgold_str(text: str) -> std.json.Value {
+    std.json.Value.Str { value: text.clone() }
+}
+
+priv fn audgold_opt_clip(c: Option<PlannedAudioClip>) -> std.json.Value {
+    match c {
+        .Some(v) => audgold_to_json(v),
+        .None => std.json.Value.Null,
+    }
+}
+
+priv fn audgold_range_opt(r: Option<(f64, f64)>) -> std.json.Value {
+    match r {
+        .Some(v) => audgold_obj(
+            ["start", "end"],
+            [std.json.Value.from_f64(v.0), std.json.Value.from_f64(v.1)],
+        ),
+        .None => std.json.Value.Null,
+    }
+}
+
+// -- project / audio builders -----------------------------------------------------------------
+
+priv fn audgold_clip(id: str, kind: sf_core.ClipKind) -> sf_core.Clip {
+    let clip = sf_core.Clip.default()
+    clip.id = id.clone()
+    clip.name = id.clone()
+    clip.kind = kind
+    clip.start = 0.0
+    clip.duration = 2.0
+    clip.source_in = 0.0
+    clip.media_id = .Some("asset-${id}")
+    clip
+}
+
+priv fn audgold_placed(
+    id: str,
+    kind: sf_core.ClipKind,
+    asset: str,
+    start: f64,
+    duration: f64,
+    source_in: f64,
+) -> sf_core.Clip {
+    let clip = audgold_clip(id, kind)
+    clip.media_id = .Some(asset.clone())
+    clip.start = start
+    clip.duration = duration
+    clip.source_in = source_in
+    clip
+}
+
+priv fn audgold_track(id: str, kind: sf_core.TrackKind, clips: Vec<sf_core.Clip>) -> sf_core.Track {
+    let track = sf_core.Track.default()
+    track.id = id.clone()
+    track.kind = kind
+    track.name = id.clone()
+    track.clips = clips.clone()
+    track
+}
+
+priv fn audgold_project(tracks: Vec<sf_core.Track>) -> sf_core.Project {
+    let project = sf_core.Project.blank("project", "Project")
+    project.tracks = tracks.clone()
+    project
+}
+
+priv fn audgold_audio_project() -> sf_core.Project {
+    let still = audgold_placed("still", sf_core.ClipKind.Image, "asset-still", 4.0, 1.0, 0.0)
+    still.media_id = .None
+    let narration = audgold_placed("narration", sf_core.ClipKind.Audio, "asset-narration", 2.0, 8.0, 1.0)
+    narration.fade_in = 0.5
+    narration.fade_out = 0.5
+    let muted = audgold_placed("muted", sf_core.ClipKind.Audio, "asset-muted", 10.0, 1.0, 0.0)
+    muted.muted = true
+    let audio_track = audgold_track("audio", sf_core.TrackKind.Audio, [narration, muted])
+    audio_track.extra.insert("volume", std.json.Value.from_f64(0.5))
+    let muted_track = audgold_track(
+        "muted-track",
+        sf_core.TrackKind.Audio,
+        [audgold_clip("ignored", sf_core.ClipKind.Audio)],
+    )
+    muted_track.muted = true
+    let solo_clip = audgold_placed("solo-clip", sf_core.ClipKind.Audio, "asset-solo-clip", 0.0, 2.0, 0.0)
+    let solo = audgold_track("solo", sf_core.TrackKind.Audio, [solo_clip])
+    solo.extra.insert("solo", std.json.Value.Bool { value: true })
+    let screen = audgold_placed("screen", sf_core.ClipKind.Screen, "asset-screen", 0.0, 4.0, 0.0)
+    audgold_project([
+        audgold_track("video", sf_core.TrackKind.Video, [screen, still]),
+        audio_track,
+        muted_track,
+        solo,
+    ])
+}
+
+priv fn audgold_placement() -> AudioPlacement {
+    let clip = audgold_placed("clip", sf_core.ClipKind.Audio, "asset", 0.0, 1.0, 0.0)
+    let project = audgold_project([audgold_track("track", sf_core.TrackKind.Audio, [clip])])
+    let placements = collect_audio_placements(project, .None)
+    placements[0].clone()
+}
+
+priv fn audgold_pcm(channels: Vec<Vec<f32>>, sample_rate: f64, start: f64) -> PcmWindow {
+    PcmWindow { channels: channels.clone(), sample_rate, start }
+}
+
+priv fn audgold_decoded(value: f32, duration: f64, sample_rate: f64, channels: u64) -> DecodedAudio {
+    let frames = (duration * sample_rate).ceil().to_u64()
+    let rows: Vec<Vec<f32>> = []
+    for _ in 0..channels {
+        let row: Vec<f32> = []
+        for _ in 0..frames {
+            row.push(value)
+        }
+        rows.push(row)
+    }
+    DecodedAudio { sample_rate, channels: rows }
+}
+
+priv fn audgold_zeros(rows: u64, frames: u64) -> Vec<Vec<f32>> {
+    let out: Vec<Vec<f32>> = []
+    for _ in 0..rows {
+        let row: Vec<f32> = []
+        for _ in 0..frames {
+            row.push(0.0)
+        }
+        out.push(row)
+    }
+    out
+}
+
+priv fn audgold_summary_chunk(chunk: AudioChunk) -> std.json.Value {
+    let channel_rows: Vec<std.json.Value> = []
+    for channel in chunk.channels {
+        let len = channel.len()
+        let first_n = if len < 4 { len } else { 4 }
+        let first: Vec<std.json.Value> = []
+        for i in 0..first_n {
+            first.push(std.json.Value.from_f64(channel[i].to_f64()))
+        }
+        let start = if len > 4 { len - 4 } else { 0 }
+        let last: Vec<std.json.Value> = []
+        for i in start..len {
+            last.push(std.json.Value.from_f64(channel[i].to_f64()))
+        }
+        let lo = std.f64.INFINITY
+        let hi = std.f64.NEG_INFINITY
+        for v in channel {
+            let f = v.to_f64()
+            lo = std.f64.min(lo, f)
+            hi = std.f64.max(hi, f)
+        }
+        channel_rows.push(audgold_obj(
+            ["length", "first", "last", "min", "max"],
+            [
+                std.json.Value.from_u64(len),
+                audgold_list(first),
+                audgold_list(last),
+                std.json.Value.from_f64(lo),
+                std.json.Value.from_f64(hi),
+            ],
+        ))
+    }
+    audgold_obj(
+        [
+            "index", "startFrame", "endFrame", "frames",
+            "timestamp", "duration", "sampleRate", "channels",
+        ],
+        [
+            std.json.Value.from_u64(chunk.index.to_u64()),
+            std.json.Value.from_u64(chunk.start_frame),
+            std.json.Value.from_u64(chunk.end_frame),
+            std.json.Value.from_u64(chunk.frames),
+            std.json.Value.from_f64(chunk.timestamp),
+            std.json.Value.from_f64(chunk.duration),
+            std.json.Value.from_u64(chunk.sample_rate.to_u64()),
+            audgold_list(channel_rows),
+        ],
+    )
+}
+
+priv fn audgold_run_mix(
+    mut out: Vec<Vec<f32>>,
+    placement: AudioPlacement,
+    source: PcmWindow,
+    out_start_frame: f64,
+    sample_rate: f64,
+    timeline_start: f64,
+    master_gain: Option<f64>,
+) -> std.json.Value {
+    mix_audio_window(mut out, MixWindowOptions {
+        out_start_frame,
+        sample_rate,
+        timeline_start,
+        placement: placement.clone(),
+        source: source.clone(),
+        master_gain,
+    })
+    let rows: Vec<Vec<f64>> = []
+    for row in out {
+        let converted: Vec<f64> = []
+        for v in row {
+            converted.push(v.to_f64())
+        }
+        rows.push(converted)
+    }
+    audgold_to_json(rows)
+}
+
+priv fn audgold_collect_chunks(project: sf_core.Project) -> Vec<std.json.Value> needs { std.test.Asserts } {
+    let settings = MixdownSettings {
+        range: .None,
+        sample_rate: .Some(8000.0),
+        channels: .Some(2),
+        chunk_seconds: .Some(0.25),
+        decode_seconds: .Some(0.5),
+        master_volume: .Some(0.5),
+    }
+    let chunks: Vec<std.json.Value> = []
+    let report = render_mixdown_chunks(
+        project,
+        settings,
+        { _asset, _start, _end => .Ok(.Some(audgold_decoded(1.0, 1.0, 8000.0, 2))) },
+        { chunk => chunks.push(audgold_summary_chunk(chunk)) },
+    )
+    assert report.chunks.to_u64() == chunks.len()
+    chunks
+}
+
+priv fn audgold_contains(values: Vec<str>, want: str) -> bool {
+    for v in values {
+        if v == want {
+            return true
+        }
+    }
+    false
+}
+
+// -- golden tests -----------------------------------------------------------------------------
+
+test "audio envelope golden cases" {
+    provide { std.sys.Host } {
+        let fixture = audgold_load("audio-envelope")?
+        assert fixture.len() == 3
+        let project = audgold_audio_project()
+        let c_place = audgold_case(fixture, "placements")
+        let placements = collect_audio_placements(project, .None)
+        let range = normalize_audio_range(project, .None)
+        let explicit = normalize_audio_range(project, .Some(AudioRange { start: 3.0, end: 4.0 }))
+        let ids: Vec<str> = []
+        for p in placements {
+            ids.push(p.clip_id.clone())
+        }
+        audgold_check(
+            "placements",
+            audgold_obj(
+                ["placements", "ids", "range", "rangeExplicit"],
+                [
+                    audgold_to_json(placements),
+                    audgold_to_json(ids),
+                    audgold_obj(
+                        ["start", "end"],
+                        [std.json.Value.from_f64(range.start), std.json.Value.from_f64(range.end)],
+                    ),
+                    audgold_obj(
+                        ["start", "end"],
+                        [std.json.Value.from_f64(explicit.start), std.json.Value.from_f64(explicit.end)],
+                    ),
+                ],
+            ),
+            audgold_fld(c_place, "output"),
+        )
+
+        let c_cross = audgold_case(fixture, "crossfade")
+        let previous = audgold_clip("a", sf_core.ClipKind.Audio)
+        let next = audgold_clip("b", sf_core.ClipKind.Audio)
+        next.start = 1.5
+        next.crossfade = .Some(0.5)
+        let touching = next.clone()
+        touching.start = 2.0
+        touching.crossfade = .None
+        audgold_check(
+            "crossfade",
+            audgold_obj(
+                ["explicit", "touching"],
+                [
+                    std.json.Value.from_f64(audio_crossfade_seconds(previous, next)),
+                    std.json.Value.from_f64(audio_crossfade_seconds(previous, touching)),
+                ],
+            ),
+            audgold_fld(c_cross, "output"),
+        )
+
+        let c_gain = audgold_case(fixture, "gain")
+        let faded = audgold_placement()
+        faded.fade_in = 0.5
+        faded.fade_out = 0.5
+        let times: Vec<f64> = [0.0, 0.25, 0.5, 1.0]
+        let gains: Vec<f64> = []
+        for t in times {
+            gains.push(clip_gain_at(faded, t))
+        }
+        let ranged = audgold_placement()
+        ranged.end = 2.0
+        ranged.source_in = 1.0
+        audgold_check(
+            "gain",
+            audgold_obj(
+                ["gains", "sourceRange", "outside"],
+                [
+                    audgold_to_json(gains),
+                    audgold_range_opt(placement_source_range(ranged, 0.5, 1.5)),
+                    audgold_range_opt(placement_source_range(ranged, 3.0, 4.0)),
+                ],
+            ),
+            audgold_fld(c_gain, "output"),
+        )
+    }
+}
+
+test "audio schedule golden cases" {
+    provide { std.sys.Host } {
+        let fixture = audgold_load("audio-schedule")?
+        assert fixture.len() == 3
+        let project = audgold_audio_project()
+
+        let c_window = audgold_case(fixture, "window")
+        let plan = plan_audio_window(project, 4.0, 2.0)
+        let segment = plan_audio_segment(project, "narration", 4.0, 6.0)
+        let export_plans: Vec<AudioPlan> = [
+            plan_audio_window(project, 0.0, 0.5),
+            plan_audio_window(project, 30.0, 0.5),
+        ]
+        audgold_check(
+            "window",
+            audgold_obj(
+                ["plan", "segment", "exportRange"],
+                [
+                    audgold_to_json(plan),
+                    audgold_opt_clip(segment),
+                    audgold_to_json(export_plans),
+                ],
+            ),
+            audgold_fld(c_window, "output"),
+        )
+
+        let c_keys = audgold_case(fixture, "keys")
+        let loud = project.tracks[1].clone()
+        loud.extra.insert("volume", std.json.Value.from_f64(9.0))
+        let track_volumes: Vec<f64> = [
+            track_volume(.Some(project.tracks[1].clone())),
+            track_volume(.None),
+            track_volume(.Some(loud)),
+        ]
+        let soloed: Vec<bool> = []
+        for track in project.tracks {
+            soloed.push(track_soloed(track))
+        }
+        audgold_check(
+            "keys",
+            audgold_obj(
+                [
+                    "structure", "audibility", "gain",
+                    "trackVolume", "soloed",
+                ],
+                [
+                    audgold_str(audio_structure_key(project)),
+                    audgold_str(audio_audibility_key(project)),
+                    audgold_str(audio_gain_key(project)),
+                    audgold_to_json(track_volumes),
+                    audgold_to_json(soloed),
+                ],
+            ),
+            audgold_fld(c_keys, "output"),
+        )
+
+        let c_env = audgold_case(fixture, "envelope")
+        let placements = collect_audio_placements(project, .None)
+        let envelope: Vec<GainPoint> = if placements.len() > 0 {
+            build_clip_envelope(placements[0].clone(), 0.0, 2.0, std.f64.NAN)
+        } else {
+            []
+        }
+        let sample_times: Vec<f64> = [0.0, 0.25, 0.5, 1.0, 1.5, 2.0]
+        let sampled: Vec<f64> = []
+        for t in sample_times {
+            sampled.push(sample_gain_envelope(envelope, t))
+        }
+        audgold_check(
+            "envelope",
+            audgold_obj(
+                ["envelope", "sampled"],
+                [audgold_to_json(envelope), audgold_to_json(sampled)],
+            ),
+            audgold_fld(c_env, "output"),
+        )
+    }
+}
+
+test "audio mix golden cases" {
+    provide { std.sys.Host } {
+        let fixture = audgold_load("audio-mix")?
+        assert fixture.len() == 3
+
+        let c_windows = audgold_case(fixture, "windows")
+        let windows = plan_audio_windows(10.0, 8.0, 4.0)
+        let empty = plan_audio_windows(0.0, 48000.0, 24000.0)
+        audgold_check(
+            "windows",
+            audgold_obj(
+                ["windows", "empty"],
+                [audgold_to_json(windows), audgold_to_json(empty)],
+            ),
+            audgold_fld(c_windows, "output"),
+        )
+
+        let c_mix = audgold_case(fixture, "mixAudioWindow")
+        let quiet = audgold_placement()
+        quiet.volume = 0.5
+        let later = audgold_placement()
+        later.start = 10.0
+        later.end = 12.0
+        later.source_in = 20.0
+
+        let mono_src_channel: Vec<f32> = [1.0, 1.0, 1.0, 1.0]
+        let mono_out = audgold_zeros(2, 4)
+        let mono = audgold_run_mix(
+            mut mono_out,
+            quiet,
+            audgold_pcm([mono_src_channel], 4.0, 0.0),
+            0.0, 4.0, 0.0, .None,
+        )
+        let resampled_channel: Vec<f32> = [0.0, 1.0]
+        let resampled_out = audgold_zeros(1, 4)
+        let resampled = audgold_run_mix(
+            mut resampled_out,
+            audgold_placement(),
+            audgold_pcm([resampled_channel], 2.0, 0.0),
+            0.0, 4.0, 0.0, .None,
+        )
+        let later_channel: Vec<f32> = [0.0, 0.0, 0.0, 1.0]
+        let later_out_buf = audgold_zeros(1, 2)
+        let later_out = audgold_run_mix(
+            mut later_out_buf,
+            later,
+            audgold_pcm([later_channel], 2.0, 20.0),
+            2.0, 2.0, 10.0, .None,
+        )
+        let master_channel: Vec<f32> = [1.0, 1.0]
+        let master_out = audgold_zeros(1, 2)
+        let master = audgold_run_mix(
+            mut master_out,
+            quiet,
+            audgold_pcm([master_channel], 2.0, 0.0),
+            0.0, 2.0, 0.0, .Some(0.5),
+        )
+        audgold_check(
+            "mixAudioWindow",
+            audgold_obj(
+                ["mono", "resampled", "later", "master"],
+                [mono, resampled, later_out, master],
+            ),
+            audgold_fld(c_mix, "output"),
+        )
+
+        let c_frames = audgold_case(fixture, "frames")
+        let durations: Vec<f64> = [1.0, 0.73, 0.0]
+        let frame_counts: Vec<u64> = []
+        for d in durations {
+            frame_counts.push(audio_frame_count(d, 48000.0))
+        }
+        let norm_frames: Vec<u64> = [
+            normalize_chunk_frames(0.0, 48000.0),
+            normalize_chunk_frames(1.0, 48000.0),
+        ]
+        audgold_check(
+            "frames",
+            audgold_obj(
+                ["audioFrameCount", "sourceWindowFrames", "normalizeChunkFrames"],
+                [
+                    audgold_to_json(frame_counts),
+                    std.json.Value.from_u64(source_window_frames(0.5, 1.5, 48000.0)),
+                    audgold_to_json(norm_frames),
+                ],
+            ),
+            audgold_fld(c_frames, "output"),
+        )
+    }
+}
+
+test "audio chunks golden cases" {
+    provide { std.sys.Host } {
+        let fixture = audgold_load("audio-chunks")?
+        assert fixture.len() == 2
+
+        let c_mix = audgold_case(fixture, "mixdown")
+        let voice = audgold_clip("voice", sf_core.ClipKind.Audio)
+        voice.duration = 1.0
+        let proj = audgold_project([audgold_track("audio", sf_core.TrackKind.Audio, [voice])])
+        let chunks = audgold_collect_chunks(proj)
+        audgold_check("mixdown", audgold_list(chunks), audgold_fld(c_mix, "output"))
+
+        let c_silent = audgold_case(fixture, "silent")
+        let silent_proj = audgold_project([audgold_track("audio", sf_core.TrackKind.Audio, [])])
+        let silent_chunks = audgold_collect_chunks(silent_proj)
+        audgold_check("silent", audgold_list(silent_chunks), audgold_fld(c_silent, "output"))
+
+        let clips: Vec<sf_core.Clip> = [
+            audgold_placed("screen", sf_core.ClipKind.Screen, "asset-screen", 0.0, 4.0, 0.0),
+            audgold_placed("cam", sf_core.ClipKind.Webcam, "asset-cam", 4.0, 4.0, 0.0),
+            audgold_placed("still", sf_core.ClipKind.Image, "asset-still", 8.0, 2.0, 0.0),
+        ]
+        let screen_project = audgold_project([audgold_track("video", sf_core.TrackKind.Video, clips)])
+        let plan = plan_audio_window(screen_project, 0.0, 9.0)
+        let planned_ids: Vec<str> = []
+        for c in plan.clips {
+            planned_ids.push(c.clip_id.clone())
+        }
+        assert audgold_contains(planned_ids, "screen")
+        assert audgold_contains(planned_ids, "cam")
+        assert !audgold_contains(planned_ids, "still")
+        assert audgold_collect_chunks(screen_project).len() > 0
+    }
+}

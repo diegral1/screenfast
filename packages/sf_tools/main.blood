@@ -1,0 +1,110 @@
+namespace sf_tools
+
+priv fn write_stdout_checked(text: str) needs { std.sys.Stdio } {
+    if text.is_empty() {
+        return
+    }
+    let ok = try {
+        std.sys.Stdio.write_out(text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !ok {
+        std.sys.Stdio.eprintln("sf_tools: failed to write command output")
+    }
+}
+
+priv fn run_argv(argv: Vec<str>) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    let cmd = std.sys.argv_command(argv)
+    try {
+        let out = std.sys.Process.run(cmd)?
+        write_stdout_checked(out.stdout)
+        if !out.stderr.is_empty() {
+            std.sys.Stdio.eprintln(out.stderr)
+        }
+        true
+    } catch {
+        std.sys.Nonzero { output, .. } => {
+            write_stdout_checked(output.stdout)
+            if !output.stderr.is_empty() {
+                std.sys.Stdio.eprintln(output.stderr)
+            }
+            false
+        }
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("sf_tools: failed to run command")
+            false
+        }
+    }
+}
+
+pub fn verify(quick: bool) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    let t0 = std.perf.now_ns()
+    std.sys.Stdio.eprintln("==> blood check")
+    if !run_argv(["blood", "check"]) {
+        std.sys.Stdio.eprintln("<== blood check FAILED")
+        return 1
+    }
+    std.sys.Stdio.eprintln("==> blood lint")
+    if !run_argv(["blood", "lint"]) {
+        std.sys.Stdio.eprintln("<== blood lint FAILED")
+        return 1
+    }
+    std.sys.Stdio.eprintln("==> blood test")
+    let test_argv: Vec<str> = if quick {
+        ["blood", "test", "packages/sf_core", "packages/sf_engine"]
+    } else {
+        ["blood", "test"]
+    }
+    if !run_argv(test_argv) {
+        std.sys.Stdio.eprintln("<== blood test FAILED")
+        return 1
+    }
+    let elapsed_ms = (std.perf.now_ns() - t0) / 1000000u64
+    std.sys.Stdio.eprintln("verify: all steps passed in ${elapsed_ms}ms")
+    0
+}
+
+pub fn parse_verify_quick(args: [str]) -> Result<bool, str> {
+    if args.len() == 0 {
+        return .Ok(false)
+    }
+    if args.len() == 1 && args[0] == "--quick" {
+        return .Ok(true)
+    }
+    .Err("unknown verify argument; use --quick")
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() == 0 {
+            std.sys.Stdio.eprintln("usage: blood run sf_tools.main -- <verify [--quick] | build | bench | install-hooks>")
+            return 2
+        }
+        let sub = args[0].clone()
+        if sub == "verify" {
+            let tail: Vec<str> = []
+            for i in 1..args.len() {
+                tail.push(args[i].clone())
+            }
+            match parse_verify_quick(tail.view_of()) {
+                .Ok(quick) => verify(quick),
+                .Err(msg) => {
+                    std.sys.Stdio.eprintln("sf_tools: $msg")
+                    2
+                }
+            }
+        } else if sub == "build" {
+            if run_argv(["blood", "build", "--release", "sf_app.main", "-o", "build/screenfast"]) { 0 } else { 1 }
+        } else if sub == "bench" {
+            if run_argv(["blood", "bench"]) { 0 } else { 1 }
+        } else if sub == "install-hooks" {
+            if run_argv(["git", "config", "core.hooksPath", ".githooks"]) { 0 } else { 1 }
+        } else {
+            std.sys.Stdio.eprintln("unknown sf_tools command: $sub")
+            2
+        }
+    }
+}

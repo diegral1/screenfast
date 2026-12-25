@@ -1,0 +1,234 @@
+namespace sf_storage
+
+/// Library version string forwarded from `sf_core`.
+pub fn storage_version() -> str {
+    sf_core.VERSION
+}
+
+/// Errors storage can return. Every `Show` output is one actionable sentence.
+@derive(Eq)
+pub enum StorageError {
+    /// A disk read or write failed.
+    Io { path: str, message: str },
+    /// The project JSON is not valid.
+    InvalidProject { message: str },
+    /// The library index is not valid.
+    InvalidLibrary { message: str },
+    /// A telemetry file is not a compatible track.
+    InvalidTelemetry { message: str },
+    /// A referenced file does not exist.
+    NotFound { path: str },
+    /// A bundle already exists at the requested path.
+    AlreadyExists { path: str },
+    /// A referenced media file is missing.
+    MissingMedia { asset: str },
+    /// The disk is full.
+    Quota,
+    /// A file operation was refused by the OS.
+    Permission { path: str },
+}
+
+/// Wraps a `std.sys.IoError` with its path, translating common OS error kinds.
+pub fn StorageError.io(path: str, error: std.sys.IoError) -> StorageError {
+    match error.kind {
+        .Denied => StorageError.Permission { path: path.clone() },
+        .NotFound => StorageError.NotFound { path: path.clone() },
+        .Other { code } if code == std.os.ENOSPC => StorageError.Quota,
+        kind => StorageError.Io { path: path.clone(), message: std.sys.IoKind.message(kind) },
+    }
+}
+
+/// Returns the single actionable user-facing sentence for this error.
+pub fn StorageError.message(e: StorageError) -> str {
+    match e {
+        .Io { path, message } => "Could not access $path: $message",
+        .InvalidProject { message } => "This project file is damaged: $message",
+        .InvalidLibrary { message } => "The project list is damaged: $message",
+        .InvalidTelemetry { message } => "This recording's input data is damaged: $message",
+        .NotFound { path } => "$path is missing; it may have been moved or deleted.",
+        .AlreadyExists { path } => "$path already contains a project; open it instead of creating a new one.",
+        .MissingMedia { asset } => "The media file for $asset is missing; use Relink to point at it again.",
+        .Quota => "There is not enough free disk space to save this project.",
+        .Permission { path } => "Permission denied for $path; choose a folder you can write to.",
+    }
+}
+
+/// Converts a `StorageError` into the shared `sf_core.UserError`.
+pub fn StorageError.to_user_error(e: StorageError) -> sf_core.UserError {
+    match e {
+        .MissingMedia { asset } => sf_core.UserError.media("the media file for $asset is missing"),
+        .InvalidProject { message } => sf_core.UserError.project(message),
+        .InvalidLibrary { message } => sf_core.UserError.project(message),
+        .InvalidTelemetry { message } => sf_core.UserError.project(message),
+        .NotFound { path } => sf_core.UserError.io(path, "the file is missing"),
+        other => sf_core.UserError.project(other.message()),
+    }
+}
+
+impl std.Show for StorageError {
+    fn show(e: StorageError, mut out: str) {
+        out.push(e.message())
+    }
+}
+
+/// Autosave status shown in the status bar.
+@derive(Eq, Show)
+pub enum SaveStatus {
+    /// Nothing to save yet.
+    Idle,
+    /// A write is in flight.
+    Saving,
+    /// The newest snapshot is on disk.
+    Saved,
+    /// The last write failed; the message is user-readable.
+    Error(str),
+}
+
+/// One recent project in the library index.
+@derive(Eq, Show)
+pub struct LibraryEntry {
+    pub id: str,
+    pub name: str,
+    pub path: str,
+    /// ISO-8601 timestamp of the last save.
+    pub updated_at: str,
+    pub thumbnail: Option<str> = .None,
+}
+
+/// The recent-projects index stored in app data.
+@derive(Eq, Show)
+pub struct LibraryIndex {
+    pub entries: Vec<LibraryEntry>,
+    pub last_opened: Option<str> = .None,
+}
+
+pub fn LibraryIndex.default() -> LibraryIndex {
+    LibraryIndex { entries: [], last_opened: .None }
+}
+
+/// How an imported media file is referenced by the bundle.
+@derive(Eq, Show)
+pub enum ImportOutcome {
+    /// The file was copied into `media/`.
+    Copied(str),
+    /// The original absolute path is stored and fingerprinted.
+    Linked(str),
+}
+
+/// Paths inside one project bundle.
+@derive(Eq, Show)
+pub struct BundlePaths {
+    pub root_path: str,
+}
+
+/// Wraps a bundle folder path.
+pub fn BundlePaths.new(root: str) -> BundlePaths {
+    BundlePaths { root_path: root.clone() }
+}
+
+/// Bundle root folder.
+pub fn BundlePaths.root(p: BundlePaths) -> str {
+    p.root_path.clone()
+}
+
+/// `project.json`.
+pub fn BundlePaths.project_json(p: BundlePaths) -> str {
+    std.path.join(p.root_path, "project.json")
+}
+
+/// `media/` folder.
+pub fn BundlePaths.media_dir(p: BundlePaths) -> str {
+    std.path.join(p.root_path, "media")
+}
+
+/// `telemetry/` folder.
+pub fn BundlePaths.telemetry_dir(p: BundlePaths) -> str {
+    std.path.join(p.root_path, "telemetry")
+}
+
+/// `cache/` folder.
+pub fn BundlePaths.cache_dir(p: BundlePaths) -> str {
+    std.path.join(p.root_path, "cache")
+}
+
+priv fn trim_leading_dots(s: str) -> str {
+    let start: u64 = 0
+    while start < s.len() && s.byte(start) == '.' {
+        start += 1
+    }
+    if start == 0 {
+        s.clone()
+    } else {
+        s[start..s.len()].clone()
+    }
+}
+
+/// Media path for an asset id with an extension (lowercased, leading dots stripped, empty -> `bin`).
+pub fn BundlePaths.media_path(p: BundlePaths, asset: str, extension: str) -> str {
+    let cleaned = std.text.ascii_lower_str(trim_leading_dots(extension))
+    let ext = if cleaned.is_empty() { "bin" } else { cleaned }
+    std.path.join(p.media_dir(), "$asset.$ext")
+}
+
+/// Canonical telemetry sidecar path (`telemetry/<asset>.json`).
+pub fn BundlePaths.telemetry_path(p: BundlePaths, asset: str) -> str {
+    std.path.join(p.telemetry_dir(), "$asset.json")
+}
+
+/// Creates the bundle folder and its `media`, `telemetry`, and `cache` subdirectories.
+pub fn BundlePaths.ensure_layout(p: BundlePaths) needs { std.sys.Fs } fails { StorageError } {
+    let dirs = [p.root(), p.media_dir(), p.telemetry_dir(), p.cache_dir()]
+    for dir in dirs {
+        if !is_dir(dir)? {
+            ensure_dir(dir)?
+        }
+    }
+}
+
+/// Resolves a relative path against the bundle root, leaving absolute paths unchanged.
+pub fn BundlePaths.resolve_relative(p: BundlePaths, relative: str) -> str {
+    if std.path.is_abs_in(std.path.host_flavor(), relative) {
+        relative.clone()
+    } else {
+        std.path.join(p.root_path, relative)
+    }
+}
+
+/// True when `relative` is a non-empty relative path containing only normal segments.
+pub fn is_safe_relative(relative: str) -> bool {
+    if relative.is_empty() {
+        return false
+    }
+    let first = relative.byte(0)
+    if first == '/' || first == '\\' {
+        return false
+    }
+    // Reject Windows drive prefixes like `C:...`.
+    if relative.len() >= 2 && std.text.is_ascii_alpha(first) && relative.byte(1) == ':' {
+        return false
+    }
+    // Reject NUL bytes.
+    for i in 0..relative.len() {
+        if relative.byte(i) == 0 {
+            return false
+        }
+    }
+    let normalized = std.text.replace_ascii_byte(relative, '\\', '/')
+    let parts = normalized.split("/")
+    let saw_segment = false
+    for part in parts {
+        if part.is_empty() {
+            continue
+        }
+        if part == "." || part == ".." {
+            return false
+        }
+        saw_segment = true
+    }
+    saw_segment
+}
+
+/// Path to `<app_data>/library.json`.
+pub fn library_path(app_data: str) -> str {
+    std.path.join(app_data, "library.json")
+}

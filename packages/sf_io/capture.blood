@@ -1,0 +1,745 @@
+namespace sf_io.capture
+
+pub const HUD_WIDTH: f64 = 184.0
+pub const HUD_HEIGHT: f64 = 44.0
+pub const HUD_COLLAPSED_WIDTH: f64 = 288.0
+pub const HUD_COLLAPSED_HEIGHT: f64 = 40.0
+pub const HUD_DOT_WIDTH: f64 = 64.0
+pub const HUD_DOT_HEIGHT: f64 = 64.0
+
+/// Kind of capture source reported during device enumeration.
+@derive(Copy, Eq, Show)
+pub enum CaptureSourceKind {
+    Screen,
+    Window,
+    Camera,
+    Microphone,
+    SystemAudio,
+}
+
+/// One selectable screen, camera, or audio capture device.
+@derive(Eq, Show)
+pub struct CaptureDevice {
+    pub id: str,
+    pub label: str,
+    pub kind: CaptureSourceKind,
+    pub is_default: bool,
+}
+
+/// Probes available display, V4L2 camera, and ALSA capture devices via the native shim.
+pub fn list_capture_devices() -> Vec<CaptureDevice> needs { sf_io.CapRaw } {
+    let out: Vec<CaptureDevice> = []
+    let disp = sf_io.CapRaw.probe_display()
+    if (disp & 1) != 0 {
+        out.push(CaptureDevice { id: "screen:x11:0", label: "Primary Display (X11)", kind: .Screen, is_default: true })
+    } else if (disp & 2) != 0 {
+        out.push(CaptureDevice { id: "screen:wayland:0", label: "Primary Display (Wayland)", kind: .Screen, is_default: true })
+    }
+    let cams = sf_io.CapRaw.probe_video_devices()
+    if cams > 0 {
+        for i in 0..cams.to_u64() {
+            out.push(CaptureDevice {
+                id: "/dev/video$i",
+                label: "Camera $i",
+                kind: .Camera,
+                is_default: i == 0,
+            })
+        }
+    }
+    let mics = sf_io.CapRaw.probe_audio_devices()
+    if mics > 0 {
+        for i in 0..mics.to_u64() {
+            out.push(CaptureDevice {
+                id: "alsa:capture:$i",
+                label: "Audio Input $i",
+                kind: .Microphone,
+                is_default: i == 0,
+            })
+        }
+    }
+    out
+}
+
+/// Fills `out_rgba` with a deterministic RGBA test pattern when no compositor capture is active.
+pub fn grab_stub_frame(width: u32, height: u32, mut out_rgba: [u8]) -> i32 needs { sf_io.CapRaw } {
+    sf_io.CapRaw.grab_frame_stub(width, height, mut out_rgba)
+}
+
+// -- ALSA plumbing classification helpers -----------------------------------------------------
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let lb = if b >= 65 && b <= 90 { b + 32 } else { b }
+        out.push_byte(lb)
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn contains_ascii_ci(haystack: str, needle: str) -> bool {
+    ascii_lower(haystack).contains(ascii_lower(needle))
+}
+
+priv fn split_before_colon(s: str) -> str {
+    try {
+        let idx = s.find(":")?
+        s[0..idx].trim()
+    } catch {
+        std.NotFound => s.trim(),
+    }
+}
+
+priv fn matches_word(list: [str], target: str) -> bool {
+    for item in list {
+        if item == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn starts_with_any(s: str, prefixes: [str]) -> bool {
+    for p in prefixes {
+        if s.starts_with(p) {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns `true` when an ALSA device label refers to virtual plumbing rather than hardware.
+pub fn is_alsa_plumbing(label: str) -> bool {
+    let lower = ascii_lower(label.trim())
+    if lower.is_empty() {
+        return false
+    }
+    let head = split_before_colon(lower)
+    let names = ["null", "default", "lavrate", "samplerate", "speexrate", "upmix", "vdownmix", "oss", "jack", "pipewire", "pulse", "speex", "dmix", "dsnoop", "front", "rear", "center", "lfe"]
+    let prefixes = ["sysdefault", "surround", "front", "rear", "center", "lfe", "dmix", "dsnoop", "iec958", "hdmi", "usbstream"]
+    if matches_word(names, lower) || matches_word(names, head) || starts_with_any(head, prefixes) {
+        return true
+    }
+    let descs = ["discard all samples", "rate converter plugin", "libav/ffmpeg library", "samplerate library", "speex resampler", "speex dsp", "jack audio connection kit", "open sound system", "pipewire sound server", "pulseaudio sound server", "default alsa output", "channel upmix", "channel downmix", "usb stream output"]
+    for d in descs {
+        if lower.contains(d) {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns `true` when an ALSA PCM identifier names a virtual plugin or plumbing node.
+pub fn is_alsa_plumbing_id(id: str) -> bool {
+    let lower = ascii_lower(id.trim())
+    if lower.is_empty() {
+        return false
+    }
+    let pcm = if lower.starts_with("alsa:") { lower[5..lower.len()].trim() } else { lower }
+    let head = split_before_colon(pcm)
+    if head == "hw" || head == "plughw" || head == "default" {
+        return false
+    }
+    let names = ["null", "lavrate", "samplerate", "speexrate", "jack", "oss", "pipewire", "pulse", "speex", "upmix", "vdownmix", "dmix", "dsnoop", "front", "rear", "center", "lfe", "modem", "phoneline"]
+    let prefixes = ["sysdefault", "surround", "front", "rear", "center", "lfe", "dmix", "dsnoop", "iec958", "hdmi", "usbstream"]
+    matches_word(names, head) || starts_with_any(head, prefixes)
+}
+
+/// Normalizes an ALSA `hw:` / `plughw:` PCM id into canonical `hw:<card>,<dev>` form.
+pub fn alsa_hardware_address(pcm_id: str) -> Option<str> {
+    let pcm = pcm_id.trim()
+    let rest = if pcm.starts_with("plughw:") {
+        pcm[7..pcm.len()].clone()
+    } else if pcm.starts_with("hw:") {
+        pcm[3..pcm.len()].clone()
+    } else {
+        return .None
+    }
+    let card: Option<str> = .None
+    let device: Option<str> = .None
+    let bare: Vec<str> = []
+    for part in rest.split(",") {
+        let p = part.trim()
+        if p.starts_with("CARD=") {
+            card = .Some(p[5..p.len()].trim())
+        } else if p.starts_with("DEV=") {
+            device = .Some(p[4..p.len()].trim())
+        } else if !p.is_empty() {
+            bare.push(p)
+        }
+    }
+    if card.is_none() && !bare.is_empty() {
+        card = .Some(bare[0].clone())
+    }
+    if device.is_none() && bare.len() > 1 {
+        device = .Some(bare[1].clone())
+    }
+    match (card, device) {
+        (.Some(c), .Some(d)) if !c.is_empty() && !d.is_empty() => .Some("hw:$c,$d"),
+        (.Some(c), _) if !c.is_empty() => .Some("hw:$c"),
+        (_, .Some(d)) if !d.is_empty() => .Some("hw:$d"),
+        _ => .None,
+    }
+}
+
+/// Appends the canonical ALSA hardware address to a human-readable device label.
+pub fn alsa_hardware_label(label: str, pcm_id: str) -> str {
+    let base = label.trim()
+    let clean = if base.is_empty() {
+        alsa_hardware_address(pcm_id) ?? "Audio input"
+    } else {
+        base
+    }
+    match alsa_hardware_address(pcm_id) {
+        .Some(addr) if !contains_ascii_ci(clean, addr) => "$clean ($addr)",
+        _ => clean,
+    }
+}
+
+// -- Recorder lifecycle phase machine ---------------------------------------------------------
+
+/// Explicit recording lifecycle state machine.
+@derive(Copy, Eq, Show)
+pub enum RecordingPhase {
+    Idle,
+    Countdown,
+    Recording,
+    Paused,
+    Stopping,
+    Stopped,
+    Cancelled,
+}
+
+/// Returns whether transitioning from `from` to `to` is valid.
+pub fn can_transition(from: RecordingPhase, to: RecordingPhase) -> bool {
+    if from == to {
+        return true
+    }
+    match (from, to) {
+        (.Idle, .Countdown) => true,
+        (.Idle, .Cancelled) => true,
+        (.Countdown, .Recording) => true,
+        (.Countdown, .Cancelled) => true,
+        (.Recording, .Paused) => true,
+        (.Recording, .Stopping) => true,
+        (.Paused, .Recording) => true,
+        (.Paused, .Stopping) => true,
+        (.Stopping, .Stopped) => true,
+        (.Stopping, .Cancelled) => true,
+        _ => false,
+    }
+}
+
+/// Actionable capture errors with single-sentence messages.
+@derive(Eq, Show)
+pub enum CaptureError {
+    State { message: str },
+    Start { message: str },
+    Permission { message: str },
+    Cancelled,
+}
+
+pub fn CaptureError.message(e: CaptureError) -> str {
+    match e {
+        .State { message } => message.clone(),
+        .Start { message } => message.clone(),
+        .Permission { message } => message.clone(),
+        .Cancelled => "The recording was cancelled.",
+    }
+}
+
+pub fn device_error_message(kind: str, detail: str) -> str {
+    let lower = ascii_lower(detail)
+    if lower.contains("permission") || lower.contains("denied") || lower.contains("not authorized") || lower.contains("access") {
+        return "The $kind is blocked. Allow access for ezdit in System Settings and try again."
+    }
+    if lower.contains("not found") || lower.contains("notfound") || lower.contains("no device") || lower.contains("unavailable") {
+        return "No $kind was found. Pick another device or turn it off."
+    }
+    if lower.contains("busy") || lower.contains("in use") {
+        return "The $kind is in use by another app."
+    }
+    let trimmed = detail.trim()
+    if trimmed.is_empty() {
+        "The $kind could not be started."
+    } else {
+        "The $kind could not be started: $trimmed"
+    }
+}
+
+pub fn storage_error_message(detail: Option<str>) -> str {
+    match detail {
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            if trimmed.is_empty() {
+                "The recording folder is full or unavailable. Free some space; the take keeps recording in memory."
+            } else {
+                "The recording folder is full or unavailable ($trimmed). Free some space; the take keeps recording in memory."
+            }
+        }
+        .None => "The recording folder is full or unavailable. Free some space; the take keeps recording in memory.",
+    }
+}
+
+pub fn missing_screen_error() -> CaptureError {
+    CaptureError.Start { message: "The screen recording was empty. Check that the screen stayed shared and try again." }
+}
+
+pub fn transition_error(from: RecordingPhase, to: RecordingPhase) -> CaptureError {
+    let f = std.text.show(from)
+    let t = std.text.show(to)
+    CaptureError.State { message: "the recorder is in the wrong state ($f → $t)." }
+}
+
+// -- Pause-excluding recorder clock -----------------------------------------------------------
+
+/// Tracks active recording duration while excluding paused intervals.
+@derive(Copy, Eq, Show)
+pub struct RecorderClock {
+    pub started_at: Option<f64>,
+    priv paused_at: Option<f64>,
+    priv paused_total: f64,
+}
+
+pub fn RecorderClock.idle() -> RecorderClock {
+    RecorderClock { started_at: .None, paused_at: .None, paused_total: 0.0 }
+}
+
+pub fn RecorderClock.begin(now: f64) -> RecorderClock {
+    RecorderClock { started_at: .Some(now), paused_at: .None, paused_total: 0.0 }
+}
+
+pub fn RecorderClock.pause(mut c: RecorderClock, now: f64) {
+    if c.started_at.is_some() && c.paused_at.is_none() {
+        c.paused_at = .Some(now)
+    }
+}
+
+pub fn RecorderClock.resume(mut c: RecorderClock, now: f64) {
+    if c.paused_at is .Some(paused_at) {
+        let delta = now - paused_at
+        if delta > 0.0 {
+            c.paused_total += delta
+        }
+        c.paused_at = .None
+    }
+}
+
+pub fn RecorderClock.elapsed(c: RecorderClock, now: f64) -> f64 {
+    match c.started_at {
+        .Some(start) => {
+            let end = c.paused_at ?? now
+            let active = (end - start) - c.paused_total
+            if active < 0.0 { 0.0 } else { active }
+        }
+        .None => 0.0,
+    }
+}
+
+pub fn RecorderClock.freeze(c: RecorderClock, now: f64) -> (RecorderClock, f64) {
+    let settled = c
+    settled.resume(now)
+    let dur = settled.elapsed(now)
+    (settled, dur)
+}
+
+pub fn countdown_remaining(started_at: f64, now: f64, seconds: f64) -> u32 {
+    if !seconds.is_finite() || seconds <= 0.0 {
+        return 0
+    }
+    let rem = seconds - (now - started_at)
+    if rem <= 0.0 {
+        0
+    } else if rem > std.u32.MAX.to_f64() {
+        std.u32.MAX
+    } else {
+        rem.ceil().to_u32()
+    }
+}
+
+priv fn pad2(n: u64) -> str {
+    if n < 10 { "0$n" } else { "$n" }
+}
+
+/// Formats `m:ss`, or `h:mm:ss` once a take passes an hour.
+pub fn format_elapsed(seconds: f64) -> str {
+    let safe = if seconds.is_finite() && seconds > 0.0 { seconds.floor().to_u64() } else { 0 }
+    let hours = safe / 3600
+    let mins = (safe % 3600) / 60
+    let secs = safe % 60
+    let mm = pad2(mins)
+    let ss = pad2(secs)
+    if hours > 0 { "$hours:$mm:$ss" } else { "$mm:$ss" }
+}
+
+// -- Recording options, snapshot, session -----------------------------------------------------
+
+@derive(Eq, Show)
+pub struct RecordingOptions {
+    pub countdown_seconds: f64 = 3.0,
+    pub mic: bool = false,
+    pub webcam: bool = false,
+    pub system_audio: bool = false,
+    pub surface_width: u32 = 1920,
+    pub surface_height: u32 = 1080,
+    pub source_id: str = "",
+}
+
+pub fn RecordingOptions.default() -> RecordingOptions {
+    RecordingOptions {}
+}
+
+@derive(Eq, Show)
+pub struct RecordingSnapshot {
+    pub phase: RecordingPhase,
+    pub countdown: u32,
+    pub elapsed: f64,
+    pub paused: bool,
+    pub warnings: Vec<str>,
+}
+
+/// Pure recording session controller managing phase transitions and active take clock.
+@derive(Eq, Show)
+pub struct RecordingSession {
+    priv cur_phase: RecordingPhase,
+    priv clock: RecorderClock,
+    priv countdown_started_at: f64,
+    priv countdown_secs: f64,
+    priv cur_snapshot: RecordingSnapshot,
+    priv warnings: Vec<str>,
+}
+
+pub fn RecordingSession.new(now: f64) -> RecordingSession {
+    let _ = now
+    RecordingSession {
+        cur_phase: .Idle,
+        clock: RecorderClock.idle(),
+        countdown_started_at: 0.0,
+        countdown_secs: 0.0,
+        cur_snapshot: RecordingSnapshot { phase: .Idle, countdown: 0, elapsed: 0.0, paused: false, warnings: [] },
+        warnings: [],
+    }
+}
+
+priv fn RecordingSession.refresh(mut s: RecordingSession, now: f64) {
+    let cd = if s.cur_phase == .Countdown {
+        countdown_remaining(s.countdown_started_at, now, s.countdown_secs)
+    } else {
+        0
+    }
+    s.cur_snapshot = RecordingSnapshot {
+        phase: s.cur_phase,
+        countdown: cd,
+        elapsed: s.clock.elapsed(now),
+        paused: s.cur_phase == .Paused,
+        warnings: s.warnings.clone(),
+    }
+}
+
+priv fn RecordingSession.transition(mut s: RecordingSession, to: RecordingPhase) fails { CaptureError } {
+    if !can_transition(s.cur_phase, to) {
+        fail transition_error(s.cur_phase, to)
+    }
+    s.cur_phase = to
+}
+
+pub fn RecordingSession.start(mut s: RecordingSession, opts: RecordingOptions, now: f64) fails { CaptureError } {
+    if s.cur_phase != .Idle {
+        fail CaptureError.State { message: "a take is already in progress." }
+    }
+    s.clock = RecorderClock.idle()
+    s.countdown_started_at = now
+    s.countdown_secs = if opts.countdown_seconds.is_finite() && opts.countdown_seconds > 0.0 {
+        opts.countdown_seconds
+    } else {
+        0.0
+    }
+    s.warnings = []
+    s.transition(.Countdown)?
+    if s.countdown_secs <= 0.0 {
+        s.transition(.Recording)?
+        s.clock = RecorderClock.begin(now)
+    }
+    s.refresh(now)
+}
+
+pub fn RecordingSession.tick(mut s: RecordingSession, now: f64) {
+    if s.cur_phase == .Countdown && countdown_remaining(s.countdown_started_at, now, s.countdown_secs) == 0 {
+        s.cur_phase = .Recording
+        s.clock = RecorderClock.begin(now)
+    }
+    s.refresh(now)
+}
+
+pub fn RecordingSession.pause(mut s: RecordingSession, now: f64) {
+    if s.cur_phase != .Recording {
+        return
+    }
+    s.cur_phase = .Paused
+    s.clock.pause(now)
+    s.refresh(now)
+}
+
+pub fn RecordingSession.resume(mut s: RecordingSession, now: f64) {
+    if s.cur_phase != .Paused {
+        return
+    }
+    s.cur_phase = .Recording
+    s.clock.resume(now)
+    s.refresh(now)
+}
+
+pub fn RecordingSession.toggle_pause(mut s: RecordingSession, now: f64) -> bool {
+    if s.cur_phase == .Paused {
+        s.resume(now)
+        return false
+    }
+    if s.cur_phase == .Recording {
+        s.pause(now)
+        return true
+    }
+    false
+}
+
+pub fn RecordingSession.stop(mut s: RecordingSession, now: f64) -> f64 fails { CaptureError } {
+    match s.cur_phase {
+        .Idle | .Countdown => {
+            s.cancel(now)
+            return 0.0
+        }
+        .Stopping | .Stopped | .Cancelled => return s.cur_snapshot.elapsed,
+        .Recording | .Paused => (),
+    }
+    s.transition(.Stopping)?
+    let (frozen, duration) = s.clock.freeze(now)
+    s.clock = frozen
+    s.transition(.Stopped)?
+    s.refresh(now)
+    duration
+}
+
+pub fn RecordingSession.cancel(mut s: RecordingSession, now: f64) {
+    if s.cur_phase == .Stopped || s.cur_phase == .Cancelled {
+        return
+    }
+    s.cur_phase = .Cancelled
+    s.clock = RecorderClock.idle()
+    s.refresh(now)
+}
+
+pub fn RecordingSession.snapshot(s: RecordingSession) -> RecordingSnapshot {
+    s.cur_snapshot.clone()
+}
+
+pub fn RecordingSession.phase(s: RecordingSession) -> RecordingPhase {
+    s.cur_phase
+}
+
+// -- HUD rectangles & TelemetryRecorder -------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum HudRectSpace {
+    Screen,
+    Viewport,
+}
+
+@derive(Copy, Eq, Show)
+pub struct HudRect {
+    pub t: f64,
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    pub space: HudRectSpace,
+    pub collapsed: bool,
+}
+
+@derive(Copy, Eq, Show)
+pub struct HudRectMapping {
+    pub origin_x: f64,
+    pub origin_y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// Bottom-right placement inside a monitor.
+pub fn hud_position(width: f64, height: f64, screen: HudRectMapping, margin: f64) -> (f64, f64) {
+    let x = screen.origin_x + screen.width - width - margin
+    let y = screen.origin_y + screen.height - height - margin
+    (
+        if x < screen.origin_x { screen.origin_x } else { x },
+        if y < screen.origin_y { screen.origin_y } else { y },
+    )
+}
+
+pub fn is_plausible_hud_rect(width: f64, height: f64, screen: HudRectMapping) -> bool {
+    if width <= 0.0 || height <= 0.0 {
+        return false
+    }
+    if screen.width <= 0.0 || screen.height <= 0.0 {
+        return true
+    }
+    !(width > screen.width * 0.6 && height > screen.height * 0.6)
+}
+
+pub fn normalize_hud_rects(rects: [HudRect], mapping: HudRectMapping) -> Vec<sf_core.TelemetryRect> {
+    let w = if mapping.width < 1.0 { 1.0 } else { mapping.width }
+    let h = if mapping.height < 1.0 { 1.0 } else { mapping.height }
+    let out: Vec<sf_core.TelemetryRect> = Vec.with_capacity(rects.len())
+    for rect in rects {
+        out.push(sf_core.TelemetryRect {
+            t: rect.t,
+            x: (rect.x - mapping.origin_x) / w,
+            y: (rect.y - mapping.origin_y) / h,
+            w: rect.w / w,
+            h: rect.h / h,
+        })
+    }
+    out
+}
+
+priv fn rebase_event(move e: sf_core.TelemetryEvent, new_t: f64) -> sf_core.TelemetryEvent {
+    match e {
+        .Move { x, y, .. } => .Move { t: new_t, x, y },
+        .Down { x, y, button, .. } => .Down { t: new_t, x, y, button },
+        .Up { x, y, button, .. } => .Up { t: new_t, x, y, button },
+        .Wheel { x, y, dx, dy, .. } => .Wheel { t: new_t, x, y, dx, dy },
+        .Key { key, code, modifiers, down, .. } => .Key { t: new_t, key: key.clone(), code: code.clone(), modifiers, down },
+        .Cursor { shape, .. } => .Cursor { t: new_t, shape },
+    }
+}
+
+/// Stamps `sf_core.TelemetryEvent` values onto a `sf_core.TelemetryTrack` using a take origin.
+@derive(Eq, Show)
+pub struct TelemetryRecorder {
+    priv source: sf_core.TelemetrySource,
+    priv origin_seconds: f64,
+    priv width: u32,
+    priv height: u32,
+    priv active: bool,
+    priv paused_at: Option<f64>,
+    priv paused_total: f64,
+    priv events: Vec<sf_core.TelemetryEvent>,
+    priv hud_rects: Vec<HudRect>,
+    priv last_hud: Option<HudRect>,
+    priv hud_heartbeat: f64,
+    priv hud_min_delta: f64,
+}
+
+pub fn TelemetryRecorder.new(source: sf_core.TelemetrySource, origin_seconds: f64, width: u32, height: u32) -> TelemetryRecorder {
+    TelemetryRecorder {
+        source,
+        origin_seconds,
+        width: if width == 0 { 1 } else { width },
+        height: if height == 0 { 1 } else { height },
+        active: true,
+        paused_at: .None,
+        paused_total: 0.0,
+        events: [],
+        hud_rects: [],
+        last_hud: .None,
+        hud_heartbeat: 1.0,
+        hud_min_delta: 2.0,
+    }
+}
+
+pub fn TelemetryRecorder.set_origin(mut r: TelemetryRecorder, origin_seconds: f64) {
+    r.origin_seconds = origin_seconds
+}
+
+pub fn TelemetryRecorder.set_active(mut r: TelemetryRecorder, active: bool, now: f64) {
+    if r.active && !active {
+        r.paused_at = .Some(now)
+    } else if !r.active && active {
+        if r.paused_at is .Some(pa) {
+            let delta = now - pa
+            if delta > 0.0 {
+                r.paused_total += delta
+            }
+            r.paused_at = .None
+        }
+    }
+    r.active = active
+}
+
+pub fn TelemetryRecorder.set_surface_size(mut r: TelemetryRecorder, width: u32, height: u32) {
+    r.width = if width == 0 { 1 } else { width }
+    r.height = if height == 0 { 1 } else { height }
+}
+
+/// Records an event stamped relative to the take origin, excluding paused time.
+pub fn TelemetryRecorder.record(mut r: TelemetryRecorder, move event: sf_core.TelemetryEvent) {
+    if !r.active {
+        return
+    }
+    let raw_t = (event.time() - r.origin_seconds) - r.paused_total
+    let rel_t = if raw_t < 0.0 { 0.0 } else { raw_t }
+    r.events.push(rebase_event(event, rel_t))
+}
+
+/// Samples a HUD overlay rect, deduplicating identical entries inside the heartbeat interval.
+pub fn TelemetryRecorder.sample_hud(mut r: TelemetryRecorder, rect: HudRect) -> bool {
+    let changed = match r.last_hud {
+        .Some(last) => {
+            last.space != rect.space
+                || last.collapsed != rect.collapsed
+                || std.f64.abs(rect.x - last.x) >= r.hud_min_delta
+                || std.f64.abs(rect.y - last.y) >= r.hud_min_delta
+                || std.f64.abs(rect.w - last.w) >= r.hud_min_delta
+                || std.f64.abs(rect.h - last.h) >= r.hud_min_delta
+        }
+        .None => true,
+    }
+    let due = match r.last_hud {
+        .Some(last) => rect.t - last.t >= r.hud_heartbeat,
+        .None => true,
+    }
+    if !changed && !due {
+        return false
+    }
+    r.hud_rects.push(rect)
+    r.last_hud = .Some(rect)
+    true
+}
+
+pub fn TelemetryRecorder.len(r: TelemetryRecorder) -> u64 {
+    r.events.len()
+}
+
+priv fn build_track(r: TelemetryRecorder) -> sf_core.TelemetryTrack {
+    let mapping = HudRectMapping { origin_x: 0.0, origin_y: 0.0, width: r.width.to_f64(), height: r.height.to_f64() }
+    let rects: Option<Vec<sf_core.TelemetryRect>> = if r.hud_rects.is_empty() {
+        .None
+    } else {
+        .Some(normalize_hud_rects(r.hud_rects.view_of(), mapping))
+    }
+    sf_core.TelemetryTrack {
+        version: 1,
+        source: r.source,
+        width: r.width,
+        height: r.height,
+        events: r.events.clone(),
+        hud_rects: rects,
+    }
+}
+
+pub fn TelemetryRecorder.to_json(r: TelemetryRecorder) -> str {
+    sf_core.encode_telemetry_track(build_track(r))
+}
+
+pub fn TelemetryRecorder.finish(move r: TelemetryRecorder) -> sf_core.TelemetryTrack {
+    build_track(r)
+}
+
+/// Resolves the canonical `telemetry/<asset>.json` path sibling to a bundle's `media/` directory.
+pub fn canonical_telemetry_path(media_dir: str, asset_id: str) -> Option<str> {
+    let trimmed = if media_dir.ends_with("/") { media_dir[0..(media_dir.len() - 1)].clone() } else { media_dir.clone() }
+    if trimmed == "media" {
+        return .Some(std.path.join("telemetry", "$asset_id.json"))
+    }
+    if trimmed.ends_with("/media") {
+        let root = trimmed[0..(trimmed.len() - 6)].clone()
+        return .Some(std.path.join(std.path.join(root, "telemetry"), "$asset_id.json"))
+    }
+    .None
+}

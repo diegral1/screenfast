@@ -1,0 +1,8 @@
+Package {
+    name: "sf_engine"
+    caps: []
+    test_caps: [.Fs]
+    deps: [
+        Dep { name: "sf_core" }
+    ]
+}

@@ -1,0 +1,624 @@
+namespace sf_engine.ml_pure_tests
+
+priv fn payload(fixture: std.json.Value, name: str) -> std.json.Value {
+    let case = sf_engine.golden.find_case(fixture, name) ?? std.json.Value.Null
+    sf_engine.golden.field_or(case, "output")
+}
+
+priv fn word_from_value(value: std.json.Value) -> sf_engine.ml.CaptionWord {
+    sf_engine.ml.CaptionWord {
+        text: sf_engine.golden.text(sf_engine.golden.field_or(value, "text"), ""),
+        start: sf_engine.golden.number(sf_engine.golden.field_or(value, "start"), 0.0),
+        end: sf_engine.golden.number(sf_engine.golden.field_or(value, "end"), 0.0),
+    }
+}
+
+priv fn caption_from_value(value: std.json.Value) -> sf_engine.ml.Caption {
+    let words_value = sf_engine.golden.field_or(value, "words")
+    let words: Vec<sf_engine.ml.CaptionWord> = []
+    for i in 0..words_value.len() {
+        words.push(word_from_value(sf_engine.golden.at_or(words_value, i)))
+    }
+    sf_engine.ml.Caption {
+        id: sf_engine.golden.text(sf_engine.golden.field_or(value, "id"), ""),
+        start: sf_engine.golden.number(sf_engine.golden.field_or(value, "start"), 0.0),
+        end: sf_engine.golden.number(sf_engine.golden.field_or(value, "end"), 0.0),
+        text: sf_engine.golden.text(sf_engine.golden.field_or(value, "text"), ""),
+        words,
+    }
+}
+
+priv fn word(text: str, start: f64, end: f64) -> sf_engine.ml.CaptionWord {
+    sf_engine.ml.CaptionWord { text: text.clone(), start, end }
+}
+
+priv fn spoken(start: f64, texts: Vec<str>) -> Vec<sf_engine.ml.CaptionWord> {
+    let words: Vec<sf_engine.ml.CaptionWord> = []
+    for i in 0..texts.len() {
+        let begin = start + i.to_f64()
+        words.push(word(texts[i], begin, begin + 1.0))
+    }
+    words
+}
+
+priv fn caption(
+    id: str,
+    start: f64,
+    end: f64,
+    words: Vec<sf_engine.ml.CaptionWord>,
+) -> sf_engine.ml.Caption {
+    let parts: Vec<str> = []
+    for entry in words {
+        parts.push(entry.text.clone())
+    }
+    sf_engine.ml.Caption { id: id.clone(), start, end, text: std.text.join(parts, " "), words: words.clone() }
+}
+
+priv fn raw_chunk(
+    text: str,
+    timestamp: Option<Vec<Option<f64>>>,
+) -> sf_engine.ml.RawTranscriptChunk {
+    sf_engine.ml.RawTranscriptChunk { text: text.clone(), timestamp: timestamp.clone() }
+}
+
+priv fn raw_chunk_from_value(value: std.json.Value) -> sf_engine.ml.RawTranscriptChunk {
+    let text = sf_engine.golden.text(sf_engine.golden.field_or(value, "text"), "")
+    let timestamp_value = sf_engine.golden.field_or(value, "timestamp")
+    let timestamp: Option<Vec<Option<f64>>> = if timestamp_value.is_array() {
+        let start: Option<f64> = if sf_engine.golden.at_or(timestamp_value, 0).is_null() {
+            .None
+        } else {
+            .Some(sf_engine.golden.number(sf_engine.golden.at_or(timestamp_value, 0), 0.0))
+        }
+        let end: Option<f64> = if sf_engine.golden.at_or(timestamp_value, 1).is_null() {
+            .None
+        } else {
+            .Some(sf_engine.golden.number(sf_engine.golden.at_or(timestamp_value, 1), 0.0))
+        }
+        .Some([start, end])
+    } else {
+        .None
+    }
+    raw_chunk(text, timestamp)
+}
+
+priv fn ranges_json(ranges: Vec<sf_engine.ml.SpeechRange>) -> std.json.Value {
+    let out: Vec<Vec<f64>> = []
+    for range in ranges {
+        let pair: Vec<f64> = []
+        pair.push(range.start)
+        pair.push(range.end)
+        out.push(pair)
+    }
+    sf_engine.golden.to_json_value(out)
+}
+
+priv fn tone(seconds: f64, amplitude: f32, frequency: f32, rate: u64) -> Vec<f32> {
+    let len = (seconds * rate.to_f64()).round().to_u64()
+    let out: Vec<f32> = []
+    for i in 0..len {
+        let phase = (std.f32.TAU * frequency * i.to_f32() / rate.to_f32()).sin()
+        out.push(phase * amplitude)
+    }
+    out
+}
+
+priv fn silence(seconds: f64, rate: u64) -> Vec<f32> {
+    let len = (seconds * rate.to_f64()).round().to_u64()
+    let out: Vec<f32> = []
+    for _ in 0..len {
+        out.push(0.0)
+    }
+    out
+}
+
+priv fn noise(seconds: f64, amplitude: f32, rate: u64) -> Vec<f32> {
+    let len = (seconds * rate.to_f64()).round().to_u64()
+    let out: Vec<f32> = []
+    let seed: i64 = 123456789
+    for _ in 0..len {
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        let unit = (seed.to_f64() / 2147483648.0) * 2.0 - 1.0
+        out.push(unit.to_f32() * amplitude)
+    }
+    out
+}
+
+priv fn concat(parts: Vec<Vec<f32>>) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for part in parts {
+        for sample in part {
+            out.push(sample)
+        }
+    }
+    out
+}
+
+priv fn seq(texts: Vec<str>) -> Vec<sf_engine.ml.CaptionWord> {
+    let words: Vec<sf_engine.ml.CaptionWord> = []
+    for i in 0..texts.len() {
+        let begin = i.to_f64() * 0.2
+        words.push(word(texts[i], begin, begin + 0.2))
+    }
+    words
+}
+
+test "ml vad golden cases" {
+    provide { std.sys.Host } {
+        let fixture = sf_engine.golden.load_fixture("ml-vad")?
+        assert fixture.len() == 2
+        let sr: u64 = 16000
+        let default = sf_engine.ml.VadOptions.default()
+        let output = payload(fixture, "detectSpeech")
+
+        let sil_2 = silence(2.0, sr)
+        sf_engine.golden.check_json(
+            "vad.silence",
+            ranges_json(sf_engine.ml.detect_speech(sil_2, sr, default)),
+            sf_engine.golden.field_or(output, "silence"),
+        )
+
+        let noise_2 = noise(2.0, 0.001, sr)
+        sf_engine.golden.check_json(
+            "vad.noise",
+            ranges_json(sf_engine.ml.detect_speech(noise_2, sr, default)),
+            sf_engine.golden.field_or(output, "noise"),
+        )
+
+        let phrases: Vec<Vec<f32>> = []
+        phrases.push(silence(0.3, sr))
+        phrases.push(tone(0.5, 0.3, 220.0, sr))
+        phrases.push(silence(0.6, sr))
+        phrases.push(tone(0.4, 0.3, 220.0, sr))
+        phrases.push(silence(0.3, sr))
+        let phrases_samples = concat(phrases)
+        sf_engine.golden.check_json(
+            "vad.phrases",
+            ranges_json(sf_engine.ml.detect_speech(phrases_samples, sr, default)),
+            sf_engine.golden.field_or(output, "phrases"),
+        )
+
+        let blip: Vec<Vec<f32>> = []
+        blip.push(silence(0.2, sr))
+        blip.push(tone(0.05, 0.3, 220.0, sr))
+        blip.push(silence(0.5, sr))
+        let blip_samples = concat(blip)
+        sf_engine.golden.check_json(
+            "vad.blip",
+            ranges_json(sf_engine.ml.detect_speech(blip_samples, sr, default)),
+            sf_engine.golden.field_or(output, "blip"),
+        )
+
+        let merged: Vec<Vec<f32>> = []
+        merged.push(silence(0.2, sr))
+        merged.push(tone(0.4, 0.3, 220.0, sr))
+        merged.push(silence(0.25, sr))
+        merged.push(tone(0.4, 0.3, 220.0, sr))
+        merged.push(silence(0.2, sr))
+        let merged_samples = concat(merged)
+        sf_engine.golden.check_json(
+            "vad.merged",
+            ranges_json(sf_engine.ml.detect_speech(merged_samples, sr, default)),
+            sf_engine.golden.field_or(output, "merged"),
+        )
+
+        let other_rate: u64 = 48000
+        let other: Vec<Vec<f32>> = []
+        other.push(silence(0.2, other_rate))
+        other.push(tone(0.5, 0.3, 180.0, other_rate))
+        other.push(silence(0.2, other_rate))
+        let other_samples = concat(other)
+        sf_engine.golden.check_json(
+            "vad.otherRate",
+            ranges_json(sf_engine.ml.detect_speech(other_samples, other_rate, default)),
+            sf_engine.golden.field_or(output, "otherRate"),
+        )
+
+        let empty: Vec<f32> = []
+        sf_engine.golden.check_json(
+            "vad.empty",
+            ranges_json(sf_engine.ml.detect_speech(empty, sr, default)),
+            sf_engine.golden.field_or(output, "empty"),
+        )
+
+        let idle_audio: Vec<Vec<f32>> = []
+        idle_audio.push(silence(0.4, sr))
+        idle_audio.push(tone(0.4, 0.3, 220.0, sr))
+        idle_audio.push(silence(0.8, sr))
+        idle_audio.push(tone(0.4, 0.3, 220.0, sr))
+        idle_audio.push(silence(0.4, sr))
+        let idle_samples = concat(idle_audio)
+        let idle_output = payload(fixture, "detectIdle")
+        sf_engine.golden.check_json(
+            "vad.idle",
+            ranges_json(
+                sf_engine.ml.detect_idle(idle_samples, sr, default, .Some(200.0)),
+            ),
+            sf_engine.golden.field_or(idle_output, "idle"),
+        )
+    }
+}
+
+test "ml transcript golden cases" {
+    provide { std.sys.Host } {
+        let fixture = sf_engine.golden.load_fixture("ml-transcript")?
+        assert fixture.len() == 4
+
+        let speech_case = sf_engine.golden.find_case(fixture, "isSpeechWord")
+            ?? std.json.Value.Null
+        let speech_input = sf_engine.golden.field_or(speech_case, "input")
+        let speech_actual: Vec<bool> = []
+        for i in 0..speech_input.len() {
+            speech_actual.push(
+                sf_engine.ml.is_speech_word(sf_engine.golden.text(
+                    sf_engine.golden.at_or(speech_input, i),
+                    "",
+                )),
+            )
+        }
+        sf_engine.golden.check_json(
+            "transcript.isSpeechWord",
+            sf_engine.golden.to_json_value(speech_actual),
+            sf_engine.golden.field_or(speech_case, "output"),
+        )
+
+        let normalize_case = sf_engine.golden.find_case(fixture, "normalizeWordChunks")
+            ?? std.json.Value.Null
+        let normalize_input = sf_engine.golden.field_or(normalize_case, "input")
+        let normalize_output = sf_engine.golden.field_or(normalize_case, "output")
+        let chunks_value = sf_engine.golden.field_or(normalize_input, "chunks")
+        let chunks: Vec<sf_engine.ml.RawTranscriptChunk> = []
+        for i in 0..chunks_value.len() {
+            chunks.push(raw_chunk_from_value(sf_engine.golden.at_or(chunks_value, i)))
+        }
+        let offset = sf_engine.golden.number(
+            sf_engine.golden.field_or(normalize_input, "offset"),
+            0.0,
+        )
+        sf_engine.golden.check_json(
+            "transcript.offset",
+            sf_engine.golden.to_json_value(sf_engine.ml.normalize_word_chunks(chunks, offset)),
+            sf_engine.golden.field_or(normalize_output, "offset"),
+        )
+
+        let partial: Vec<sf_engine.ml.RawTranscriptChunk> = []
+        partial.push(raw_chunk("one", .Some([.Some(0.0), .None])))
+        partial.push(raw_chunk("two", .None))
+        partial.push(raw_chunk("three", .Some([.None, .Some(0.9)])))
+        sf_engine.golden.check_json(
+            "transcript.partial",
+            sf_engine.golden.to_json_value(sf_engine.ml.normalize_word_chunks(partial, 0.0)),
+            sf_engine.golden.field_or(normalize_output, "partial"),
+        )
+
+        let filtered: Vec<sf_engine.ml.RawTranscriptChunk> = []
+        filtered.push(raw_chunk("   ", .None))
+        filtered.push(raw_chunk("<|nospeech|>", .Some([.Some(0.0), .Some(1.0)])))
+        filtered.push(raw_chunk("word", .Some([.Some(1.0), .Some(1.2)])))
+        sf_engine.golden.check_json(
+            "transcript.filtered",
+            sf_engine.golden.to_json_value(sf_engine.ml.normalize_word_chunks(filtered, 0.0)),
+            sf_engine.golden.field_or(normalize_output, "filtered"),
+        )
+
+        let merge_case = sf_engine.golden.find_case(fixture, "mergeOverlapWords")
+            ?? std.json.Value.Null
+        let merge_output = sf_engine.golden.field_or(merge_case, "output")
+        let existing: Vec<sf_engine.ml.CaptionWord> = []
+        existing.push(word("hello", 28.0, 28.4))
+        existing.push(word("world", 28.4, 29.0))
+        let incoming: Vec<sf_engine.ml.CaptionWord> = []
+        incoming.push(word("Hello", 28.1, 28.5))
+        incoming.push(word("again", 29.1, 29.6))
+        sf_engine.golden.check_json(
+            "transcript.merged",
+            sf_engine.golden.to_json_value(
+                sf_engine.ml.merge_overlap_words(existing, incoming, 28.0, 30.0),
+            ),
+            sf_engine.golden.field_or(merge_output, "merged"),
+        )
+
+        let hello: Vec<sf_engine.ml.CaptionWord> = []
+        hello.push(word("hello", 28.0, 28.4))
+        let yellow: Vec<sf_engine.ml.CaptionWord> = []
+        yellow.push(word("yellow", 28.1, 28.5))
+        sf_engine.golden.check_json(
+            "transcript.different",
+            sf_engine.golden.to_json_value(
+                sf_engine.ml.merge_overlap_words(hello, yellow, 28.0, 30.0),
+            ),
+            sf_engine.golden.field_or(merge_output, "different"),
+        )
+
+        let none_existing: Vec<sf_engine.ml.CaptionWord> = []
+        let fresh: Vec<sf_engine.ml.CaptionWord> = []
+        fresh.push(word("hello", 0.0, 0.4))
+        sf_engine.golden.check_json(
+            "transcript.none",
+            sf_engine.golden.to_json_value(
+                sf_engine.ml.merge_overlap_words(none_existing, fresh, 0.0, 2.0),
+            ),
+            sf_engine.golden.field_or(merge_output, "none"),
+        )
+
+        let text_case = sf_engine.golden.find_case(fixture, "text") ?? std.json.Value.Null
+        let text_output = sf_engine.golden.field_or(text_case, "output")
+        let text_words: Vec<sf_engine.ml.CaptionWord> = []
+        text_words.push(word(" Hello ", 0.0, 0.3))
+        text_words.push(word("world", 0.3, 0.6))
+        assert sf_engine.ml.words_to_text(text_words)
+            == sf_engine.golden.text(sf_engine.golden.field_or(text_output, "wordsToText"), "")
+        let durations = sf_engine.golden.field_or(text_output, "durations")
+        assert sf_engine.golden.approx_eq(
+            sf_engine.ml.estimate_word_duration("a"),
+            sf_engine.golden.number(sf_engine.golden.at_or(durations, 0), 0.0),
+        )
+        assert sf_engine.golden.approx_eq(
+            sf_engine.ml.estimate_word_duration(std.text.repeat("a", 100)),
+            sf_engine.golden.number(sf_engine.golden.at_or(durations, 1), 0.0),
+        )
+        assert sf_engine.golden.approx_eq(
+            sf_engine.ml.estimate_word_duration("hello world"),
+            sf_engine.golden.number(sf_engine.golden.at_or(durations, 2), 0.0),
+        )
+    }
+}
+
+test "ml captionEdit golden cases" {
+    provide { std.sys.Host } {
+        let fixture = sf_engine.golden.load_fixture("ml-captionEdit")?
+        assert fixture.len() == 3
+
+        let edit_case = sf_engine.golden.find_case(fixture, "editCaptionText")
+            ?? std.json.Value.Null
+        let edit_input = sf_engine.golden.field_or(edit_case, "input")
+        let edit_output = sf_engine.golden.field_or(edit_case, "output")
+        let original = caption_from_value(sf_engine.golden.field_or(edit_input, "caption"))
+        let texts = sf_engine.golden.field_or(edit_input, "texts")
+        let keys: Vec<str> = ["edited", "normalized", "empty", "many"]
+        for i in 0..keys.len() {
+            let edited = sf_engine.ml.edit_caption_text(
+                original,
+                sf_engine.golden.text(sf_engine.golden.at_or(texts, i), ""),
+            )
+            sf_engine.golden.check_json(
+                "captionEdit.${keys[i]}",
+                sf_engine.golden.to_json_value(edited),
+                sf_engine.golden.field_or(edit_output, keys[i]),
+            )
+        }
+        let zero = caption("c2", 5.0, 5.0, [])
+        sf_engine.golden.check_json(
+            "captionEdit.zeroLength",
+            sf_engine.golden.to_json_value(
+                sf_engine.ml.edit_caption_text(zero, "hello world"),
+            ),
+            sf_engine.golden.field_or(edit_output, "zeroLength"),
+        )
+
+        let split_case = sf_engine.golden.find_case(fixture, "splitCaption")
+            ?? std.json.Value.Null
+        let split_output = sf_engine.golden.field_or(split_case, "output")
+        let texts_four: Vec<str> = ["one", "two", "three", "four"]
+        let four = caption("c1", 0.0, 4.0, spoken(0.0, texts_four))
+        sf_engine.golden.check_json(
+            "splitCaption.middle",
+            sf_engine.golden.to_json_value(sf_engine.ml.split_caption(four, 2.0)),
+            sf_engine.golden.field_or(split_output, "middle"),
+        )
+        let outside_times: Vec<f64> = [0.0, 4.0, std.f64.NAN]
+        let outside_expected = sf_engine.golden.field_or(split_output, "outside")
+        for i in 0..outside_times.len() {
+            sf_engine.golden.check_json(
+                "splitCaption.outside",
+                sf_engine.golden.to_json_value(
+                    sf_engine.ml.split_caption(four, outside_times[i]),
+                ),
+                sf_engine.golden.at_or(outside_expected, i),
+            )
+        }
+        let solo_words: Vec<str> = ["hello"]
+        let solo = caption("solo", 0.0, 1.0, spoken(0.0, solo_words))
+        sf_engine.golden.check_json(
+            "splitCaption.single",
+            sf_engine.golden.to_json_value(sf_engine.ml.split_caption(solo, 0.5)),
+            sf_engine.golden.field_or(split_output, "single"),
+        )
+
+        let merge_case = sf_engine.golden.find_case(fixture, "mergeCaptions")
+            ?? std.json.Value.Null
+        let first_words: Vec<str> = ["one", "two"]
+        let first = caption("a", 0.0, 2.0, spoken(0.0, first_words))
+        let second_words: Vec<str> = ["three"]
+        let second = caption("b", 2.0, 4.0, spoken(2.0, second_words))
+        sf_engine.golden.check_json(
+            "mergeCaptions",
+            sf_engine.golden.to_json_value(sf_engine.ml.merge_captions(first, second)),
+            sf_engine.golden.field_or(merge_case, "output"),
+        )
+    }
+}
+
+test "ml captionLayout golden cases" {
+    provide { std.sys.Host } {
+        let fixture = sf_engine.golden.load_fixture("ml-captionLayout")?
+        assert fixture.len() == 3
+
+        let lines_case = sf_engine.golden.find_case(fixture, "layoutLines")
+            ?? std.json.Value.Null
+        let lines_output = sf_engine.golden.field_or(lines_case, "output")
+        let three: Vec<str> = ["one", "two", "three"]
+        sf_engine.golden.check_json(
+            "layoutLines.wrapped",
+            sf_engine.golden.to_json_value(
+                sf_engine.ml.layout_lines(seq(three), 7, 3),
+            ),
+            sf_engine.golden.field_or(lines_output, "wrapped"),
+        )
+        let five: Vec<str> = ["one", "two", "three", "four", "five"]
+        sf_engine.golden.check_json(
+            "layoutLines.capped",
+            sf_engine.golden.to_json_value(
+                sf_engine.ml.layout_lines(seq(five), 7, 1),
+            ),
+            sf_engine.golden.field_or(lines_output, "capped"),
+        )
+        let long_words: Vec<str> = ["supercalifragilistic"]
+        sf_engine.golden.check_json(
+            "layoutLines.long",
+            sf_engine.golden.to_json_value(
+                sf_engine.ml.layout_lines(seq(long_words), 5, 2),
+            ),
+            sf_engine.golden.field_or(lines_output, "long"),
+        )
+
+        let group_case = sf_engine.golden.find_case(fixture, "groupCaptionWords")
+            ?? std.json.Value.Null
+        let group_input = sf_engine.golden.field_or(group_case, "input")
+        let group_output = sf_engine.golden.field_or(group_case, "output")
+        let default_fixture = sf_engine.golden.field_or(group_input, "defaults")
+        let defaults = sf_engine.ml.CaptionLayoutOptions.default()
+        let resolved = defaults.resolve()
+        assert resolved.max_chars
+            == sf_engine.golden.unsigned(
+                sf_engine.golden.field_or(default_fixture, "maxChars"),
+                0,
+            )
+        assert resolved.max_lines
+            == sf_engine.golden.unsigned(
+                sf_engine.golden.field_or(default_fixture, "maxLines"),
+                0,
+            )
+        assert sf_engine.golden.approx_eq(
+            resolved.max_duration,
+            sf_engine.golden.number(
+                sf_engine.golden.field_or(default_fixture, "maxDuration"),
+                0.0,
+            ),
+        )
+        assert sf_engine.golden.approx_eq(
+            resolved.min_duration,
+            sf_engine.golden.number(
+                sf_engine.golden.field_or(default_fixture, "minDuration"),
+                0.0,
+            ),
+        )
+        assert sf_engine.golden.approx_eq(
+            resolved.max_gap,
+            sf_engine.golden.number(
+                sf_engine.golden.field_or(default_fixture, "maxGap"),
+                0.0,
+            ),
+        )
+        assert resolved.id_prefix
+            == sf_engine.golden.text(sf_engine.golden.field_or(default_fixture, "idPrefix"), "")
+
+        let pause_words: Vec<sf_engine.ml.CaptionWord> = []
+        pause_words.push(word("one", 0.0, 0.4))
+        pause_words.push(word("two", 1.6, 2.0))
+        sf_engine.golden.check_json(
+            "group.pause",
+            sf_engine.golden.to_json_value(
+                sf_engine.ml.group_caption_words(pause_words, defaults),
+            ),
+            sf_engine.golden.field_or(group_output, "pause"),
+        )
+
+        let sentence_words: Vec<sf_engine.ml.CaptionWord> = []
+        sentence_words.push(word("Hello", 0.0, 0.3))
+        sentence_words.push(word("world.", 0.3, 0.8))
+        sentence_words.push(word("Next", 0.9, 1.2))
+        sentence_words.push(word("line", 1.2, 1.5))
+        sf_engine.golden.check_json(
+            "group.punctuation",
+            sf_engine.golden.to_json_value(
+                sf_engine.ml.group_caption_words(sentence_words, defaults),
+            ),
+            sf_engine.golden.field_or(group_output, "punctuation"),
+        )
+
+        let char_options = sf_engine.ml.CaptionLayoutOptions {
+            max_chars: .Some(5),
+            max_lines: .Some(1),
+        }
+        let four_words: Vec<str> = ["one", "two", "three", "four"]
+        sf_engine.golden.check_json(
+            "group.chars",
+            sf_engine.golden.to_json_value(
+                sf_engine.ml.group_caption_words(seq(four_words), char_options),
+            ),
+            sf_engine.golden.field_or(group_output, "chars"),
+        )
+
+        let duration_options = sf_engine.ml.CaptionLayoutOptions {
+            max_duration: .Some(2.5),
+        }
+        let duration_words: Vec<sf_engine.ml.CaptionWord> = []
+        duration_words.push(word("slow", 0.0, 2.0))
+        duration_words.push(word("talker", 2.0, 4.0))
+        duration_words.push(word("here", 4.0, 5.0))
+        sf_engine.golden.check_json(
+            "group.duration",
+            sf_engine.golden.to_json_value(
+                sf_engine.ml.group_caption_words(duration_words, duration_options),
+            ),
+            sf_engine.golden.field_or(group_output, "duration"),
+        )
+
+        let sorted_words: Vec<sf_engine.ml.CaptionWord> = []
+        sorted_words.push(word("second", 1.0, 1.5))
+        sorted_words.push(word("   ", 1.6, 1.7))
+        sorted_words.push(word("first", 0.0, 0.5))
+        sorted_words.push(word("bad", 2.0, 1.0))
+        sf_engine.golden.check_json(
+            "group.sorted",
+            sf_engine.golden.to_json_value(
+                sf_engine.ml.group_caption_words(sorted_words, defaults),
+            ),
+            sf_engine.golden.field_or(group_output, "sorted"),
+        )
+
+        let layout_case = sf_engine.golden.find_case(fixture, "layoutCaptions")
+            ?? std.json.Value.Null
+        let layout_input = sf_engine.golden.field_or(layout_case, "input")
+        let layout_output = sf_engine.golden.field_or(layout_case, "output")
+
+        let layout_words: Vec<sf_engine.ml.CaptionWord> = []
+        layout_words.push(word("Ship", 0.0, 0.4))
+        layout_words.push(word("faster.", 0.4, 1.0))
+        sf_engine.golden.check_json(
+            "layout.captions",
+            sf_engine.golden.to_json_value(
+                sf_engine.ml.layout_captions(layout_words, defaults),
+            ),
+            sf_engine.golden.field_or(layout_output, "captions"),
+        )
+
+        let repeat_value = sf_engine.golden.field_or(layout_input, "repeat")
+        let repeat_words: Vec<sf_engine.ml.CaptionWord> = []
+        for i in 0..repeat_value.len() {
+            repeat_words.push(word_from_value(sf_engine.golden.at_or(repeat_value, i)))
+        }
+        let sentence_options = sf_engine.ml.CaptionLayoutOptions {
+            max_chars: .Some(7),
+            max_lines: .Some(1),
+            id_prefix: .Some("cap"),
+        }
+        sf_engine.golden.check_json(
+            "layout.sentence",
+            sf_engine.golden.to_json_value(
+                sf_engine.ml.layout_captions(repeat_words, sentence_options),
+            ),
+            sf_engine.golden.field_or(layout_output, "sentence"),
+        )
+
+        let empty_words: Vec<sf_engine.ml.CaptionWord> = []
+        sf_engine.golden.check_json(
+            "layout.empty",
+            sf_engine.golden.to_json_value(
+                sf_engine.ml.layout_captions(empty_words, defaults),
+            ),
+            sf_engine.golden.field_or(layout_output, "empty"),
+        )
+    }
+}

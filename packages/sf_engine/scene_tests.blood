@@ -1,0 +1,1398 @@
+namespace sf_engine.scene
+
+// -- private JSON golden fixture helpers ------------------------------------------------------
+
+priv fn json_err(field: str, expected: str) -> std.json.Bad {
+    std.json.Bad { at: 0, field: .Some(field.clone()), expected: expected.clone(), found: std.json.Token.End }
+}
+
+priv fn load_fixture(name: str) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let path = "fixtures/golden/$name.json"
+    let text = std.sys.Fs.read_text(path)?
+    std.json.Value.parse(text)?
+}
+
+priv fn check_json_str(name: str, case_name: str, actual_json: str) needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let fx = load_fixture(name)?
+    let expected = fixture_output(fx, case_name)?
+    let actual = std.json.Value.parse(actual_json)?
+    assert_json_close("$name/$case_name", expected, actual)
+}
+
+priv fn fixture_entry(arr: std.json.Value, case_name: str) -> std.json.Value fails { std.json.Bad } {
+    for i in 0..arr.len() {
+        if arr.at_view(i) is .Some(item) {
+            if item.get_view("name") is .Some(n) {
+                if n.as_str() == .Some(case_name.clone()) {
+                    return item.to_owned()
+                }
+            }
+        }
+    }
+    fail json_err(case_name, "fixture case")
+}
+
+priv fn fixture_output(arr: std.json.Value, case_name: str) -> std.json.Value fails { std.json.Bad } {
+    let entry = fixture_entry(arr, case_name)?
+    match entry.get_view("output") {
+        .Some(v) => v.to_owned(),
+        .None => fail json_err(case_name, "output field"),
+    }
+}
+
+priv fn obj_lookup(keys: [str], values: [std.json.Value], want: str) -> Option<view std.json.Value> {
+    for i in 0..keys.len() {
+        if keys[i] == want {
+            return .Some(values[i])
+        }
+    }
+    .None
+}
+
+priv fn assert_json_close(path: str, expected: std.json.Value, actual: std.json.Value) needs { std.test.Asserts } {
+    match (expected, actual) {
+        (.Number { value: l }, .Number { value: r }) => {
+            let lv = std.num.parse_f64(l.text) ?? std.f64.NAN
+            let rv = std.num.parse_f64(r.text) ?? std.f64.NAN
+            let ok = lv.is_finite() && rv.is_finite() && std.f64.abs(lv - rv) <= 1e-6
+            if !ok {
+                std.test.fail_msg("$path: expected ${l.text} ($lv), got ${r.text} ($rv)")
+            }
+        }
+        (.Str { value: l }, .Str { value: r }) => {
+            if l != r {
+                std.test.fail_msg("$path: expected string '$l', got '$r'")
+            }
+        }
+        (.Bool { value: l }, .Bool { value: r }) => {
+            if l != r {
+                std.test.fail_msg("$path: expected bool $l, got $r")
+            }
+        }
+        (.Null, .Null) => ()
+        (.List { items: li }, .List { items: ri }) => {
+            let lv = std.buf.view_of(li)
+            let rv = std.buf.view_of(ri)
+            if lv.len() != rv.len() {
+                std.test.fail_msg("$path: array length mismatch: expected ${lv.len()}, got ${rv.len()}")
+            }
+            for i in 0..lv.len() {
+                assert_json_close("$path[$i]", lv[i].clone(), rv[i].clone())
+            }
+        }
+        (.Object { keys: lk, values: lv }, .Object { keys: rk, values: rv }) => {
+            let lks = std.buf.view_of(lk)
+            let lvs = std.buf.view_of(lv)
+            let rks = std.buf.view_of(rk)
+            let rvs = std.buf.view_of(rv)
+            if lks.len() != rks.len() {
+                std.test.fail_msg("$path: object key count mismatch: expected ${lks.len()}, got ${rks.len()}")
+            }
+            for i in 0..lks.len() {
+                let k = lks[i]
+                match obj_lookup(rks, rvs, k) {
+                    .Some(rval) => assert_json_close("$path.$k", lvs[i].clone(), rval.clone()),
+                    .None => std.test.fail_msg("$path: missing key '$k' in actual"),
+                }
+            }
+        }
+        _ => {
+            let es = expected.encode()
+            let rs = actual.encode()
+            std.test.fail_msg("$path: shape mismatch: expected $es, got $rs")
+        }
+    }
+}
+
+priv fn write_opt_str_field(mut w: std.json.Writer, key: str, v: Option<str>) {
+    match v {
+        .Some(s) => w.field_str(key, s),
+        .None => w.field_null(key),
+    }
+}
+
+priv fn write_opt_f64_skip(mut w: std.json.Writer, key: str, v: Option<f64>) {
+    if v is .Some(n) { w.field_f64(key, n) }
+}
+
+priv fn write_rgba_field(mut w: std.json.Writer, key: str, c: Rgba) {
+    w.key(key)
+    w.begin_array()
+    w.f64(c.r.to_f64())
+    w.f64(c.g.to_f64())
+    w.f64(c.b.to_f64())
+    w.f64(c.a.to_f64())
+    w.end_array()
+}
+
+priv fn write_camera_json(mut w: std.json.Writer, c: Camera) {
+    w.begin_object()
+    w.field_f64("scale", c.scale)
+    w.field_f64("centerX", c.center_x)
+    w.field_f64("centerY", c.center_y)
+    w.field_f64("velocityX", c.velocity_x)
+    w.field_f64("velocityY", c.velocity_y)
+    w.field_f64("velocityScale", c.velocity_scale)
+    if c.tilt_x != 0.0 { w.field_f64("tiltX", c.tilt_x) }
+    if c.tilt_y != 0.0 { w.field_f64("tiltY", c.tilt_y) }
+    if c.perspective != 0.0 { w.field_f64("perspective", c.perspective) }
+    if c.tilt_z != 0.0 { w.field_f64("tiltZ", c.tilt_z) }
+    if c.window_offset_x != 0.0 { w.field_f64("windowOffsetX", c.window_offset_x) }
+    if c.window_offset_y != 0.0 { w.field_f64("windowOffsetY", c.window_offset_y) }
+    if c.window_lift != 0.0 { w.field_f64("windowLift", c.window_lift) }
+    if c.shadow_offset_x != 0.0 { w.field_f64("shadowOffsetX", c.shadow_offset_x) }
+    if c.shadow_offset_y != 0.0 { w.field_f64("shadowOffsetY", c.shadow_offset_y) }
+    if c.shadow_lift != 0.0 { w.field_f64("shadowLift", c.shadow_lift) }
+    if c.bg_offset_x != 0.0 { w.field_f64("bgOffsetX", c.bg_offset_x) }
+    if c.bg_offset_y != 0.0 { w.field_f64("bgOffsetY", c.bg_offset_y) }
+    if c.bg_scale != 1.0 { w.field_f64("bgScale", c.bg_scale) }
+    if c.bg_blur_boost != 0.0 { w.field_f64("bgBlurBoost", c.bg_blur_boost) }
+    if c.lens_distortion != 0.0 { w.field_f64("lensDistortion", c.lens_distortion) }
+    if c.lens_vignette != 0.0 { w.field_f64("lensVignette", c.lens_vignette) }
+    w.end_object()
+}
+
+priv fn write_motion_blur_json(mut w: std.json.Writer, s: MotionBlurSample) {
+    w.begin_object()
+    w.field_f64("u", s.u)
+    w.field_f64("v", s.v)
+    w.field_f64("strength", s.strength)
+    w.end_object()
+}
+
+priv fn write_uv_rect_json(mut w: std.json.Writer, r: UvRect) {
+    w.begin_object()
+    w.field_f64("x", r.x)
+    w.field_f64("y", r.y)
+    w.field_f64("width", r.width)
+    w.field_f64("height", r.height)
+    w.end_object()
+}
+
+priv fn write_scene_layer_json(mut w: std.json.Writer, l: SceneLayer) {
+    w.begin_object()
+    w.field_str("id", l.id)
+    w.field_str("assetId", l.asset_id)
+    w.field_f64("sourceTime", l.source_time)
+    w.field_f64("x", l.x)
+    w.field_f64("y", l.y)
+    w.field_f64("width", l.width)
+    w.field_f64("height", l.height)
+    w.field_f64("rotation", l.rotation)
+    w.field_f64("radius", l.radius)
+    w.field_f64("opacity", l.opacity)
+    w.field_f64("cropX", l.crop_x)
+    w.field_f64("cropY", l.crop_y)
+    w.field_f64("cropWidth", l.crop_width)
+    w.field_f64("cropHeight", l.crop_height)
+    w.field_f64("shadowOpacity", l.shadow_opacity)
+    w.field_f64("shadowBlur", l.shadow_blur)
+    w.field_f64("shadowOffsetY", l.shadow_offset_y)
+    w.field_u64("maskKind", l.mask_kind.to_u64())
+    w.field_u64("maskNextKind", l.mask_next_kind.to_u64())
+    w.field_f64("maskMorph", l.mask_morph)
+    w.field_f64("maskRadius", l.mask_radius)
+    w.field_f64("maskFeather", l.mask_feather)
+    w.field_f64("borderWidth", l.border_width)
+    w.field_str("borderColor", l.border_color)
+    w.field_u64("frame", l.frame.to_u64())
+    w.field_f64("framePad", l.frame_pad)
+    w.field_str("frameColor", l.frame_color)
+    w.field_bool("matte", l.matte)
+    w.field_f64("matteSoftness", l.matte_softness)
+    w.field_bool("backgroundBlur", l.background_blur)
+    w.field_f64("backgroundBlurStrength", l.background_blur_strength)
+    if l.is_webcam { w.field_bool("isWebcam", l.is_webcam) }
+    w.field_str("cursorStyle", l.cursor_style.as_str())
+    w.field_f64("cursorSize", l.cursor_size)
+    if l.tilt_x != 0.0 { w.field_f64("tiltX", l.tilt_x) }
+    if l.tilt_y != 0.0 { w.field_f64("tiltY", l.tilt_y) }
+    if l.perspective != 0.0 { w.field_f64("perspective", l.perspective) }
+    if l.tilt_z != 0.0 { w.field_f64("tiltZ", l.tilt_z) }
+    if l.shadow_offset_x != 0.0 { w.field_f64("shadowOffsetX", l.shadow_offset_x) }
+    if l.shadow_lift != 0.0 { w.field_f64("shadowLift", l.shadow_lift) }
+    w.end_object()
+}
+
+priv fn write_scene_background_json(mut w: std.json.Writer, b: SceneBackground) {
+    w.begin_object()
+    w.field_str("type", b.kind.as_str())
+    w.field_str("from", b.from)
+    w.field_str("to", b.to)
+    w.field_f64("angle", b.angle)
+    w.field_i64("preset", b.preset.to_i64())
+    w.field_bool("radial", b.radial)
+    write_opt_str_field(mut w, "assetId", b.asset_id)
+    w.field_f64("sourceTime", b.source_time)
+    w.field_f64("blur", b.blur)
+    if b.parallax_x != 0.0 { w.field_f64("parallaxX", b.parallax_x) }
+    if b.parallax_y != 0.0 { w.field_f64("parallaxY", b.parallax_y) }
+    if b.parallax_scale != 1.0 { w.field_f64("parallaxScale", b.parallax_scale) }
+    if b.blur_boost != 0.0 { w.field_f64("blurBoost", b.blur_boost) }
+    w.end_object()
+}
+
+priv fn write_spotlight_json(mut w: std.json.Writer, sp: SceneSpotlight) {
+    w.begin_object()
+    w.field_bool("enabled", sp.enabled)
+    w.field_f64("centerX", sp.center_x)
+    w.field_f64("centerY", sp.center_y)
+    w.field_f64("radius", sp.radius)
+    w.field_f64("feather", sp.feather)
+    w.field_f64("dim", sp.dim)
+    w.end_object()
+}
+
+priv fn write_scene_json(mut w: std.json.Writer, s: Scene) {
+    w.begin_object()
+    w.field_u64("width", s.width.to_u64())
+    w.field_u64("height", s.height.to_u64())
+    w.field_f64("time", s.time)
+    w.key("background")
+    write_scene_background_json(mut w, s.background)
+    w.key("layers")
+    w.begin_array()
+    let active = s.active_layers()
+    for l in active {
+        write_scene_layer_json(mut w, l)
+    }
+    w.end_array()
+    w.field_u64("layerCount", s.layer_count)
+    w.field_f64("blackout", s.blackout)
+    w.field_f64("motionBlur", s.motion_blur)
+    w.field_bool("cursorEnabled", s.cursor_enabled)
+    w.key("camera")
+    write_camera_json(mut w, s.camera)
+    w.key("spotlight")
+    write_spotlight_json(mut w, s.spotlight)
+    if !s.lens.is_inactive() {
+        w.key("lens")
+        w.begin_object()
+        w.field_f64("distortion", s.lens.distortion)
+        w.field_f64("vignette", s.lens.vignette)
+        w.field_f64("centerX", s.lens.center_x)
+        w.field_f64("centerY", s.lens.center_y)
+        w.end_object()
+    }
+    w.end_object()
+}
+
+priv fn write_resolved_caption_style(mut w: std.json.Writer, st: ResolvedCaptionStyle) {
+    w.begin_object()
+    w.field_str("font", st.font.as_str())
+    w.field_f64("size", st.size)
+    w.field_str("position", st.position.as_str())
+    w.field_bool("highlightWord", st.highlight_word)
+    w.field_str("fontFamily", st.font_family)
+    w.field_u64("fontWeight", st.font_weight.to_u64())
+    if st.text_color is .Some(c) { write_rgba_field(mut w, "textColor", c) }
+    if st.outline_color is .Some(c) { write_rgba_field(mut w, "outlineColor", c) }
+    if st.outline_width != 0.0 { w.field_f64("outlineWidth", st.outline_width) }
+    if st.background_color is .Some(c) { write_rgba_field(mut w, "backgroundColor", c) }
+    write_opt_f64_skip(mut w, "backgroundOpacity", st.background_opacity)
+    write_opt_f64_skip(mut w, "backgroundRadius", st.background_radius)
+    if st.highlight_color is .Some(c) { write_rgba_field(mut w, "highlightColor", c) }
+    w.field_f64("margin", st.margin)
+    w.end_object()
+}
+
+priv fn write_caption_line(mut w: std.json.Writer, line: CaptionLine) {
+    w.begin_object()
+    w.key("tokens")
+    w.begin_array()
+    for tok in line.tokens {
+        w.begin_object()
+        w.field_str("text", tok.text)
+        w.field_f64("start", tok.start)
+        w.field_f64("end", tok.end)
+        w.field_i64("wordIndex", tok.word_index.to_i64())
+        w.field_f64("x", tok.x)
+        w.field_f64("width", tok.width)
+        w.end_object()
+    }
+    w.end_array()
+    w.field_f64("width", line.width)
+    w.end_object()
+}
+
+priv fn write_caption_block_json(mut w: std.json.Writer, b: CaptionBlock) {
+    w.begin_object()
+    w.key("caption")
+    w.begin_object()
+    w.field_str("id", b.caption.id)
+    w.field_f64("start", b.caption.start)
+    w.field_f64("end", b.caption.end)
+    w.field_str("text", b.caption.text)
+    w.key("words")
+    w.begin_array()
+    for wd in b.caption.words {
+        w.begin_object()
+        w.field_str("text", wd.text)
+        w.field_f64("start", wd.start)
+        w.field_f64("end", wd.end)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.key("style")
+    write_resolved_caption_style(mut w, b.style)
+    w.key("lines")
+    w.begin_array()
+    for line in b.lines {
+        write_caption_line(mut w, line)
+    }
+    w.end_array()
+    w.field_f64("x", b.x)
+    w.field_f64("y", b.y)
+    w.field_f64("width", b.width)
+    w.field_f64("height", b.height)
+    w.field_f64("paddingX", b.padding_x)
+    w.field_f64("paddingY", b.padding_y)
+    w.field_f64("lineHeight", b.line_height)
+    w.field_f64("radius", b.radius)
+    w.end_object()
+}
+
+priv fn write_resolved_keystroke_style(mut w: std.json.Writer, st: ResolvedKeystrokeStyle) {
+    w.begin_object()
+    w.field_str("position", keystroke_position_str(st.position))
+    w.field_f64("size", st.size)
+    w.field_f64("opacity", st.opacity)
+    w.field_f64("margin", st.margin)
+    w.end_object()
+}
+
+priv fn write_chip_summary(mut w: std.json.Writer, layout: [KeystrokeChipLayout]) {
+    w.begin_array()
+    for item in layout {
+        w.begin_object()
+        w.field_str("id", item.id)
+        w.field_str("text", item.text)
+        w.field_f64("x", item.x)
+        w.field_f64("y", item.y)
+        w.field_f64("width", item.width)
+        w.field_f64("height", item.height)
+        w.field_f64("fontSize", item.font_size)
+        w.field_f64("paddingX", item.padding_x)
+        w.field_f64("paddingY", item.padding_y)
+        w.field_f64("radius", item.radius)
+        w.end_object()
+    }
+    w.end_array()
+}
+
+priv fn write_blur_block_json(mut w: std.json.Writer, b: sf_core.BlurBlock) {
+    w.begin_object()
+    w.field_str("id", b.id)
+    w.field_f64("start", b.start)
+    w.field_f64("duration", b.duration)
+    w.field_f64("x", b.x)
+    w.field_f64("y", b.y)
+    w.field_f64("width", b.width)
+    w.field_f64("height", b.height)
+    w.field_f64("rotation", b.rotation)
+    w.field_f64("strength", b.strength)
+    w.field_f64("feather", b.feather)
+    if b.radius is .Some(r) { w.field_f64("radius", r) }
+    w.field_str("follow", b.follow.as_str())
+    if b.fade is .Some(f) { w.field_f64("fade", f) }
+    w.end_object()
+}
+
+priv fn write_blur_sample_json(mut w: std.json.Writer, s: BlurSample) {
+    w.begin_object()
+    w.field_bool("active", s.active)
+    w.field_f64("opacity", s.opacity)
+    w.field_f64("centerX", s.center_x)
+    w.field_f64("centerY", s.center_y)
+    w.field_f64("halfWidth", s.half_width)
+    w.field_f64("halfHeight", s.half_height)
+    w.field_f64("rotation", s.rotation)
+    w.field_f64("radius", s.radius)
+    w.field_f64("feather", s.feather)
+    w.field_f64("strength", s.strength)
+    w.end_object()
+}
+
+priv fn write_point_json(mut w: std.json.Writer, p: sf_core.Point) {
+    w.begin_object()
+    w.field_f64("x", p.x)
+    w.field_f64("y", p.y)
+    w.end_object()
+}
+
+// -- test fixtures ----------------------------------------------------------------------------
+
+priv fn test_demo_project() -> sf_core.Project {
+    sf_core.create_demo_project()
+}
+
+priv fn kf(time: f64, value: f64) -> sf_core.Keyframe {
+    sf_core.Keyframe { time, value, easing: .None }
+}
+
+priv fn camera_keys() -> sf_core.ClipKeyframes {
+    sf_core.ClipKeyframes {
+        scale: .Some([kf(0.0, 1.0), kf(1.0, 2.0)]),
+        x: .Some([kf(0.0, 0.0), kf(1.0, 100.0)]),
+        y: .Some([kf(0.0, 100.0), kf(1.0, 200.0)]),
+    }
+}
+
+priv fn fill_screen_clip(id: str, start: f64, duration: f64, crossfade: Option<f64>) -> sf_core.Clip {
+    let base = test_demo_project()
+    let clip = base.tracks[1].clips[0].clone()
+    clip.id = id.clone()
+    clip.name = id.clone()
+    clip.start = start
+    clip.duration = duration
+    clip.crossfade = crossfade
+    clip.effects = sf_core.ClipEffects.default()
+    clip.fade_in = 0.0
+    clip.fade_out = 0.0
+    clip
+}
+
+priv fn char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for _ in s.chars() {
+        n += 1
+    }
+    n
+}
+
+priv fn measure_caption(text: str, style: ResolvedCaptionStyle) -> f64 {
+    char_count(text).to_f64() * style.size * 0.5
+}
+
+priv fn base_caption() -> sf_core.Caption {
+    sf_core.Caption {
+        id: "caption-1",
+        start: 1.0,
+        end: 4.0,
+        text: "Hello world again",
+        words: [
+            sf_core.CaptionWord { text: "Hello", start: 1.0, end: 1.4 },
+            sf_core.CaptionWord { text: "world", start: 1.4, end: 1.8 },
+            sf_core.CaptionWord { text: "again", start: 1.8, end: 2.2 },
+        ],
+        style: .None,
+        extra: Map.new(),
+    }
+}
+
+priv fn sample_captions() -> Vec<sf_core.Caption> {
+    let base = base_caption()
+    let a = base.clone()
+    a.id = "a"
+    a.start = 1.0
+    a.end = 2.0
+    let b = base.clone()
+    b.id = "b"
+    b.start = 2.0
+    b.end = 3.0
+    let c = base
+    c.id = "c"
+    c.start = 2.5
+    c.end = 4.0
+    [a, b, c]
+}
+
+priv fn make_chip(id: str, start: f64, end: f64, text: str) -> sf_core.KeystrokeChip {
+    sf_core.KeystrokeChip {
+        id: id.clone(),
+        start,
+        end,
+        text: text.clone(),
+        kind: sf_core.KeystrokeKind.Shortcut,
+        keys: [text.clone()],
+        modifiers: sf_core.KeyModifiers.default(),
+        key_count: 1,
+        extra: Map.new(),
+    }
+}
+
+priv fn sample_chips() -> Vec<sf_core.KeystrokeChip> {
+    [
+        make_chip("a", 1.0, 2.0, "Ctrl+P"),
+        make_chip("b", 2.0, 3.5, "hello"),
+        make_chip("c", 3.0, 4.0, "Enter"),
+        make_chip("d", 4.0, 5.0, "⌘⇧P"),
+    ]
+}
+
+priv fn ks_style(position: sf_core.KeystrokePosition) -> sf_core.KeystrokeOverlayStyle {
+    sf_core.KeystrokeOverlayStyle {
+        enabled: true,
+        position,
+        size: 30.0,
+        opacity: 0.92,
+        margin: .None,
+    }
+}
+
+priv fn sample_blur_block() -> sf_core.BlurBlock {
+    create_blur_block(BlurBlockInit {
+        id: .Some("blur-1"),
+        start: .Some(1.0),
+        duration: .Some(4.0),
+        x: .Some(0.5),
+        y: .Some(0.5),
+        width: .Some(0.25),
+        height: .Some(0.2),
+        rotation: .Some(0.0),
+        strength: .Some(1.0),
+        feather: .Some(0.08),
+        radius: .Some(DEFAULT_BLUR_RADIUS),
+        follow: .Some(sf_core.BlurFollowMode.Fixed),
+        fade: .Some(0.0),
+    })
+}
+
+priv fn screen_project_with(transform: sf_core.Transform) -> sf_core.Project {
+    let p = sf_core.Project.blank("cursor-zoom", "Cursor zoom")
+    p.background = sf_core.Background {
+        kind: sf_core.BackgroundType.Color,
+        from: "#000000",
+        to: "#000000",
+        angle: 135.0,
+        url: .None,
+        blur: 0.0,
+        gradient: .None,
+        preset: .None,
+        asset_id: .None,
+        duration: .None,
+        padding: .None,
+        extra: Map.new(),
+    }
+    let c = sf_core.Clip.default()
+    c.id = "clip-screen"
+    c.kind = sf_core.ClipKind.Screen
+    c.start = 0.0
+    c.duration = 10.0
+    c.effects.cursor = true
+    c.transform = transform
+    let t = sf_core.Track.default()
+    t.id = "video"
+    t.kind = sf_core.TrackKind.Video
+    t.name = "Video"
+    t.clips = [c]
+    p.tracks = [t]
+    p
+}
+
+priv fn near(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.abs(a - b) < tol
+}
+
+// -- 1. golden: render-math.json --------------------------------------------------------------
+
+test "golden render-math" { provide { std.sys.Host } {
+    // primitives
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.key("easeInOut")
+    w.begin_array()
+    for v in [0.0f64, 0.5, 1.0, 1.5] { w.f64(ease_in_out(v)) }
+    w.end_array()
+    w.field_f64("smoothstep", smoothstep(0.0, 1.0, 0.25))
+    w.key("logLerp")
+    w.begin_array()
+    w.f64(log_lerp(1.0, 4.0, 0.5))
+    w.f64(log_lerp(2.0, 2.0, 0.7))
+    w.end_array()
+    w.end_object()
+    check_json_str("render-math", "primitives", w.finish())?
+
+    // evaluateKeyframes
+    let track = [kf(0.0, 1.0), kf(1.0, 3.0), kf(2.0, 5.0)]
+    let scaling = [kf(0.0, 1.0), kf(1.0, 9.0)]
+    let eased = [
+        sf_core.Keyframe { time: 0.0, value: 0.0, easing: .Some(sf_core.Easing.EaseInOut) },
+        kf(1.0, 10.0),
+    ]
+    let w2 = std.json.Writer.with_capacity(256)
+    w2.begin_object()
+    w2.field_f64("fallback", evaluate_keyframes(.None, 0.5, 7.0, Interpolation.Linear))
+    w2.key("clamped")
+    w2.begin_array()
+    w2.f64(evaluate_keyframes(.Some(track), -1.0, 0.0, Interpolation.Linear))
+    w2.f64(evaluate_keyframes(.Some(track), 9.0, 0.0, Interpolation.Linear))
+    w2.end_array()
+    w2.key("scaling")
+    w2.begin_array()
+    w2.f64(evaluate_keyframes(.Some(scaling), 0.5, 1.0, Interpolation.Linear))
+    w2.f64(evaluate_keyframes(.Some(scaling), 0.5, 1.0, Interpolation.Log))
+    w2.end_array()
+    w2.field_f64("eased", evaluate_keyframes(.Some(eased), 0.25, 0.0, Interpolation.Linear))
+    w2.end_object()
+    check_json_str("render-math", "evaluateKeyframes", w2.finish())?
+
+    // camera
+    let keys = camera_keys()
+    let cam = camera_from_keyframes(.Some(keys.clone()), 0.5, 1920.0, 1080.0, .None)
+    let vel = camera_from_keyframes(.Some(keys.clone()), 0.5, 1920.0, 1080.0, .Some(0.25))
+    let written = Camera.centered(960.0, 540.0)
+    write_camera(mut written, .Some(keys), 0.5, 1920.0, 1080.0, .Some(0.25))
+    let w3 = std.json.Writer.with_capacity(512)
+    w3.begin_object()
+    w3.key("camera")
+    write_camera_json(mut w3, cam)
+    w3.key("velocity")
+    write_camera_json(mut w3, vel)
+    w3.key("written")
+    write_camera_json(mut w3, written)
+    w3.end_object()
+    check_json_str("render-math", "camera", w3.finish())?
+
+    // motionBlur
+    let w4 = std.json.Writer.with_capacity(256)
+    w4.begin_object()
+    w4.key("motionBlurSample")
+    write_motion_blur_json(mut w4, motion_blur_sample(vel, 1.0 / 60.0, 1.0, 1.0, 1920.0, 1080.0, 1.0))
+    w4.key("still")
+    write_motion_blur_json(mut w4, motion_blur_sample(Camera.centered(960.0, 540.0), 1.0 / 60.0, 1.0, 1.0, 1920.0, 1080.0, 1.0))
+    w4.key("gain")
+    write_motion_blur_json(mut w4, motion_blur_sample(vel, 1.0 / 60.0, 1.0, 1.0, 1920.0, 1080.0, 0.25))
+    w4.end_object()
+    check_json_str("render-math", "motionBlur", w4.finish())?
+
+    let sample = MotionBlurSample.default()
+    write_motion_blur_sample(mut sample, vel, 1.0 / 60.0, 1.0, 1.0, 1920.0, 1080.0, 1.0)
+    assert sample == motion_blur_sample(vel, 1.0 / 60.0, 1.0, 1.0, 1920.0, 1080.0, 1.0)
+} }
+
+// -- 2. golden: render-layout.json ------------------------------------------------------------
+
+test "golden render-layout" { provide { std.sys.Host } {
+    // cover
+    let crop = sf_core.CropRect { x: 0.0, y: 0.0, width: 0.5, height: 1.0 }
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.key("cover")
+    write_uv_rect_json(mut w, fit_cover_uv(1600.0, 900.0, 900.0, 900.0, .None))
+    w.key("crop")
+    write_uv_rect_json(mut w, fit_cover_uv(1600.0, 900.0, 900.0, 900.0, .Some(crop)))
+    w.key("invalid")
+    write_uv_rect_json(mut w, fit_cover_uv(0.0, 0.0, 100.0, 100.0, .None))
+    w.end_object()
+    check_json_str("render-layout", "cover", w.finish())?
+
+    // paddingAndIds
+    let w2 = std.json.Writer.with_capacity(256)
+    w2.begin_object()
+    w2.key("padding")
+    w2.begin_array()
+    w2.f64(padding_scale(.None))
+    w2.f64(padding_scale(.Some(50.0)))
+    w2.f64(padding_scale(.Some(100.0)))
+    w2.end_array()
+    w2.key("masks")
+    w2.begin_array()
+    w2.u64(mask_kind_index(sf_core.MaskShape.Rounded).to_u64())
+    w2.u64(mask_kind_index(sf_core.MaskShape.Circle).to_u64())
+    w2.u64(mask_kind_index(sf_core.MaskShape.Square).to_u64())
+    w2.u64(mask_kind_index(sf_core.MaskShape.Rectangle).to_u64())
+    w2.u64(mask_kind_index(sf_core.MaskShape.Full).to_u64())
+    w2.end_array()
+    w2.key("frames")
+    w2.begin_array()
+    w2.u64(device_frame_index(.None).to_u64())
+    w2.u64(device_frame_index(.Some(sf_core.DeviceFrameKind.Macos)).to_u64())
+    w2.u64(device_frame_index(.Some(sf_core.DeviceFrameKind.Browser)).to_u64())
+    w2.u64(device_frame_index(.Some(sf_core.DeviceFrameKind.Laptop)).to_u64())
+    w2.u64(device_frame_index(.Some(sf_core.DeviceFrameKind.Phone)).to_u64())
+    w2.end_array()
+    w2.key("framePad")
+    w2.begin_array()
+    w2.f64(frame_pad_for(.None, 1920.0, 1080.0))
+    w2.f64(frame_pad_for(.Some(sf_core.DeviceFrameKind.Macos), 1920.0, 1080.0))
+    w2.end_array()
+    w2.end_object()
+    check_json_str("render-layout", "paddingAndIds", w2.finish())?
+
+    // crossfades
+    let prev_clip = fill_screen_clip("previous", 0.0, 2.0, .None)
+    prev_clip.media_id = .Some("asset-previous")
+    prev_clip.video_fade_out = 1.0
+    let next_clip = fill_screen_clip("next", 2.0, 2.0, .None)
+    next_clip.media_id = .Some("asset-next")
+    next_clip.video_fade_in = 1.0
+
+    let demo = test_demo_project()
+    let track = demo.tracks[1].clone()
+    track.id = "track-video"
+    track.name = "track-video"
+    track.clips = [prev_clip.clone(), next_clip.clone()]
+    let exp_left = fill_screen_clip("left", 0.0, 4.0, .None)
+    let exp_right = fill_screen_clip("right", 3.0, 4.0, .Some(1.0))
+    let exp_track = track.clone()
+    exp_track.clips = [exp_left.clone(), exp_right.clone()]
+    let w3 = std.json.Writer.with_capacity(512)
+    w3.begin_object()
+    w3.field_f64("duration", crossfade_duration(prev_clip, next_clip))
+    w3.key("window")
+    match crossfade_window(prev_clip, next_clip) {
+        .Some(win) => {
+            w3.begin_object()
+            w3.field_f64("start", win.start)
+            w3.field_f64("end", win.end)
+            w3.field_f64("duration", win.duration)
+            w3.end_object()
+        }
+        .None => w3.null(),
+    }
+    w3.key("alphas")
+    w3.begin_array()
+    w3.f64(clip_alpha_at(track, prev_clip, 1.5))
+    w3.f64(clip_alpha_at(track, next_clip, 1.5))
+    w3.f64(clip_alpha_at(track, prev_clip, 2.0))
+    w3.f64(clip_alpha_at(track, next_clip, 2.0))
+    w3.f64(clip_alpha_at(track, prev_clip, 2.5))
+    w3.f64(clip_alpha_at(track, next_clip, 2.5))
+    w3.f64(clip_alpha_at(track, prev_clip, 1.75))
+    w3.f64(clip_alpha_at(track, next_clip, 2.25))
+    w3.end_array()
+    w3.key("blackout")
+    w3.begin_array()
+    w3.f64(clip_blackout_at(track, prev_clip, 1.9))
+    w3.f64(clip_blackout_at(track, prev_clip, 2.0))
+    w3.f64(clip_blackout_at(track, prev_clip, 2.1))
+    w3.f64(clip_blackout_at(track, next_clip, 1.9))
+    w3.f64(clip_blackout_at(track, next_clip, 2.0))
+    w3.f64(clip_blackout_at(track, next_clip, 2.1))
+    w3.end_array()
+    w3.key("explicit")
+    w3.begin_object()
+    w3.field_f64("duration", crossfade_duration(exp_left, exp_right))
+    w3.field_f64("alphaLeft", clip_alpha_at(exp_track, exp_left, 3.5))
+    w3.field_f64("alphaRight", clip_alpha_at(exp_track, exp_right, 3.5))
+    w3.end_object()
+    w3.end_object()
+    check_json_str("render-layout", "crossfades", w3.finish())?
+
+    // scene
+    let opts = BuildSceneOptions.default()
+    let w4 = std.json.Writer.with_capacity(4096)
+    w4.begin_object()
+    w4.key("scenes")
+    w4.begin_array()
+    for t in [0.0f64, 3.0, 14.0, 27.0] {
+        let sc = build_scene(demo, t, opts)
+        write_scene_json(mut w4, sc)
+    }
+    w4.end_array()
+    match select_camera_clip(demo, 3.0) {
+        .Some(c) => w4.field_str("cameraClip", c.id),
+        .None => w4.field_null("cameraClip"),
+    }
+    w4.end_object()
+    check_json_str("render-layout", "scene", w4.finish())?
+
+    // placement
+    let masked = MaskResolution.default()
+    let ms = sf_core.MaskStyle {
+        shape: sf_core.MaskShape.Rounded,
+        radius: .Some(42.0),
+        feather: .Some(6.0),
+        border_width: .None,
+        border_color: .None,
+        keyframes: .None,
+    }
+    let _ = write_mask_resolution(mut masked, .Some(ms), 0.0)
+    let spot_scene = build_scene(demo, 3.0, opts)
+    let spot_cam = Camera.centered(1920.0, 1080.0)
+    write_spotlight(
+        mut spot_scene.spotlight,
+        .Some(ZoomSpotlightSample { intensity: 1.0, radius: 0.5, feather: 0.35 }),
+        spot_cam,
+        1920.0,
+        1080.0,
+        0.4 * 1920.0,
+        0.6 * 1080.0,
+    )
+    let w5 = std.json.Writer.with_capacity(256)
+    w5.begin_object()
+    w5.key("mask")
+    w5.begin_object()
+    w5.field_str("shape", masked.shape.as_str())
+    w5.field_str("previous", masked.previous.as_str())
+    w5.field_f64("morph", masked.morph)
+    w5.end_object()
+    w5.key("spotlight")
+    write_spotlight_json(mut w5, spot_scene.spotlight)
+    w5.end_object()
+    check_json_str("render-layout", "placement", w5.finish())?
+
+    // extra assertions from golden.rs
+    let sc3 = build_scene(demo, 3.0, opts)
+    let active = sc3.active_layers()
+    assert active.len() == 2
+    let first_id = active[0].id.clone()
+    let placement = ClipPlacement.default()
+    assert write_clip_placement(sc3, first_id, mut placement)
+    let expected_p = ClipPlacement.default()
+    write_scene_layer_placement(mut expected_p, active[0])
+    assert placement == expected_p
+    assert !write_clip_placement(sc3, "missing", mut placement)
+
+    let zoom_cam = Camera { scale: 2.0, center_x: 640.0, center_y: 360.0, ..Camera.identity() }
+    let zoomed = build_scene(demo, 3.0, BuildSceneOptions { camera: .Some(zoom_cam), use_keyframe_camera: true, spotlight: .None })
+    let .Some(sb) = find_scene_layer(sc3, "clip-screen") else { std.test.fail_msg("missing screen"); return }
+    let .Some(sa) = find_scene_layer(zoomed, "clip-screen") else { std.test.fail_msg("missing zoomed screen"); return }
+    assert near(sa.width, sb.width * 2.0, 1e-6)
+    assert near(sa.height, sb.height * 2.0, 1e-6)
+    assert sa.x != sb.x || sa.y != sb.y
+    let .Some(wb) = find_scene_layer(sc3, "clip-webcam") else { std.test.fail_msg("missing webcam"); return }
+    let .Some(wa) = find_scene_layer(zoomed, "clip-webcam") else { std.test.fail_msg("missing zoomed webcam"); return }
+    assert wa.x == wb.x && wa.y == wb.y && wa.width == wb.width && wa.height == wb.height && wa.radius == wb.radius
+} }
+
+// -- 3. golden: captions-layout.json ----------------------------------------------------------
+
+test "golden captions-layout" { provide { std.sys.Host } {
+    let cap = base_caption()
+    let caps = sample_captions()
+
+    // activity
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object()
+    w.key("at")
+    w.begin_array()
+    for t in [0.99f64, 1.0, 2.0, 2.5, 3.0, 4.0] {
+        w.begin_array()
+        for c in captions_at(caps, t) { w.str(c.id) }
+        w.end_array()
+    }
+    w.end_array()
+    w.key("one")
+    w.begin_array()
+    for t in [2.0f64, 4.0] {
+        match caption_at(caps, t) {
+            .Some(c) => w.str(c.id),
+            .None => w.null(),
+        }
+    }
+    w.end_array()
+    w.key("words")
+    w.begin_array()
+    for t in [1.1f64, 1.5, 1.9, 2.1] { w.i64(active_word_index(cap, t).to_i64()) }
+    w.end_array()
+    w.key("fade")
+    w.begin_array()
+    for t in [0.99f64, 1.0, 1.06, 1.5, 3.94, 4.0] { w.f64(caption_fade_alpha(cap, t, 0.12)) }
+    w.end_array()
+    w.key("opacity")
+    w.begin_array()
+    for t in [0.99f64, 1.06, 2.5] { w.f64(captions_opacity_at(caps, t, 0.12)) }
+    w.end_array()
+    w.end_object()
+    check_json_str("captions-layout", "activity", w.finish())?
+
+    // style
+    let styled = cap.clone()
+    let st = sf_core.CaptionStyle.default()
+    st.font = sf_core.CaptionFont.Sans
+    st.size = 42.0
+    st.position = sf_core.CaptionPosition.Bottom
+    st.highlight_word = false
+    styled.style = .Some(st)
+    let w2 = std.json.Writer.with_capacity(1024)
+    w2.begin_object()
+    w2.key("scaled")
+    w2.begin_array()
+    for width in [1920.0f64, 960.0, 1280.0] {
+        write_resolved_caption_style(mut w2, resolve_caption_style(styled, width, 1.0))
+    }
+    w2.end_array()
+    w2.key("defaults")
+    write_resolved_caption_style(mut w2, resolve_caption_style(cap, 1920.0, 1.5))
+    w2.end_object()
+    check_json_str("captions-layout", "style", w2.finish())?
+
+    // lines
+    let resolved = resolve_caption_style(cap, 1920.0, 1.0)
+    let hard_break = cap.clone()
+    hard_break.text = "one\ntwo three four five six"
+    let w3 = std.json.Writer.with_capacity(1024)
+    w3.begin_object()
+    w3.key("lines")
+    w3.begin_array()
+    let l1 = layout_caption_lines(cap, resolved, 260.0, 3) { text, style => measure_caption(text, style) }
+    for line in l1 {
+        write_caption_line(mut w3, line)
+    }
+    w3.end_array()
+    w3.key("hardBreak")
+    w3.begin_array()
+    let l2 = layout_caption_lines(hard_break, resolved, 260.0, 2) { text, style => measure_caption(text, style) }
+    for line in l2 {
+        write_caption_line(mut w3, line)
+    }
+    w3.end_array()
+    w3.end_object()
+    check_json_str("captions-layout", "lines", w3.finish())?
+
+    // blocks
+    let opts = CaptionLayoutOptions.default(1920.0, 1080.0)
+    let blocks = layout_caption_blocks(caps, opts) { text, style => measure_caption(text, style) }
+    let single = layout_caption_blocks([cap], opts) { text, style => measure_caption(text, style) }
+    assert single.len() == 1
+    let w4 = std.json.Writer.with_capacity(2048)
+    w4.begin_object()
+    w4.key("blocks")
+    w4.begin_array()
+    for b in blocks {
+        write_caption_block_json(mut w4, b)
+    }
+    w4.end_array()
+    w4.field_str("font", caption_block_font(single[0]))
+    w4.end_object()
+    check_json_str("captions-layout", "blocks", w4.finish())?
+} }
+
+// -- 4. golden: keystrokes.json ---------------------------------------------------------------
+
+test "golden keystrokes" { provide { std.sys.Host } {
+    let style = ks_style(sf_core.KeystrokePosition.BottomLeft)
+    let custom = ks_style(sf_core.KeystrokePosition.TopRight)
+    custom.size = 48.0
+    custom.opacity = 0.5
+    let clamped = style
+    clamped.size = 1.0
+    clamped.opacity = 2.0
+    let scaled = style
+    scaled.opacity = 0.9
+    let resolved = resolve_keystroke_style(.Some(style), 1920.0)
+
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object()
+    w.key("defaults")
+    write_resolved_keystroke_style(mut w, resolve_keystroke_style(.None, KEYSTROKE_REFERENCE_WIDTH))
+    w.key("custom")
+    write_resolved_keystroke_style(mut w, resolve_keystroke_style(.Some(custom), 1920.0))
+    w.key("clamped")
+    write_resolved_keystroke_style(mut w, resolve_keystroke_style(.Some(clamped), 1920.0))
+    w.key("scaled")
+    write_resolved_keystroke_style(mut w, resolve_keystroke_style(.Some(scaled), 3840.0))
+    w.field_str("font", keystroke_font(resolved))
+    w.field_str("fontStack", KEYSTROKE_FONT_STACK)
+    w.key("theme")
+    let th = default_keystroke_theme()
+    w.begin_object()
+    w.field_str("text", th.text)
+    w.field_str("muted", th.muted)
+    w.field_str("plate", th.plate)
+    w.field_str("plateStroke", th.plate_stroke)
+    w.end_object()
+    w.field_f64("defaultOpacity", DEFAULT_KEYSTROKE_OPACITY)
+    w.end_object()
+    check_json_str("keystrokes", "style", w.finish())?
+
+    // display
+    let w2 = std.json.Writer.with_capacity(256)
+    w2.begin_array()
+    for s in ["⌘K", "⌘⇧P", "Ctrl+P", "hello", "⌘ K", "", "⏎"] {
+        w2.str(display_keystroke_text(s))
+    }
+    w2.end_array()
+    check_json_str("keystrokes", "display", w2.finish())?
+
+    // active
+    let chips = sample_chips()
+    let w3 = std.json.Writer.with_capacity(256)
+    w3.begin_array()
+    for t in [0.99f64, 1.0, 1.5, 2.0, 3.99, 4.0] {
+        w3.begin_array()
+        for b in active_keystrokes(chips, t) { w3.str(b.id) }
+        w3.end_array()
+    }
+    w3.end_array()
+    check_json_str("keystrokes", "active", w3.finish())?
+
+    // opacity
+    let w4 = std.json.Writer.with_capacity(256)
+    w4.begin_array()
+    for t in [0.99f64, 1.0, 1.04, 1.08, 1.5, 1.96, 2.0] {
+        w4.f64(keystrokes_opacity_at(chips, t, 0.08))
+    }
+    w4.end_array()
+    check_json_str("keystrokes", "opacity", w4.finish())?
+} }
+
+// -- 5. golden: keystrokes-layout.json --------------------------------------------------------
+
+priv fn check_ks_layout(
+    position: sf_core.KeystrokePosition,
+    case_name: str,
+    cw: f64,
+    ch: f64,
+    measure_size: f64,
+    max_chips: u64,
+    slice: [sf_core.KeystrokeChip],
+) needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let resolved = resolve_keystroke_style(.Some(ks_style(position)), cw)
+    let opts = KeystrokeLayoutOptions.default(cw, ch)
+    opts.max_chips = max_chips
+    let laid = layout_keystroke_chips(slice, resolved, opts) { text => char_count(text).to_f64() * measure_size * 0.62 }
+    let w = std.json.Writer.with_capacity(512)
+    write_chip_summary(mut w, laid)
+    check_json_str("keystrokes-layout", case_name, w.finish())?
+}
+
+test "golden keystrokes-layout" { provide { std.sys.Host } {
+    let chips = sample_chips()
+    check_ks_layout(sf_core.KeystrokePosition.BottomLeft, "bottom-left", 1920.0, 1080.0, 30.0, 3, chips)?
+    check_ks_layout(sf_core.KeystrokePosition.TopRight, "top-right", 1920.0, 1080.0, 30.0, 2, chips)?
+    check_ks_layout(sf_core.KeystrokePosition.BottomCenter, "bottom-center-scaled", 960.0, 540.0, 15.0, 3, chips.slice(0, 2))?
+    let long = [make_chip("long", 1.0, 2.0, "this is a very long keystroke label that must be truncated")]
+    check_ks_layout(sf_core.KeystrokePosition.BottomLeft, "truncated", 640.0, 360.0, 10.0, 3, long)?
+} }
+
+// -- 6. golden: effects-blur.json -------------------------------------------------------------
+
+test "golden effects-blur" { provide { std.sys.Host } {
+    // create
+    let def_init = BlurBlockInit.default()
+    def_init.id = .Some("demo")
+    let cl_init = BlurBlockInit {
+        id: .Some("clamped"),
+        start: .Some(-4.0),
+        duration: .Some(-1.0),
+        x: .Some(-1.0),
+        y: .Some(2.0),
+        width: .Some(0.0),
+        height: .Some(99.0),
+        rotation: .None,
+        strength: .Some(4.0),
+        feather: .Some(2.0),
+        radius: .Some(-3.0),
+        follow: .None,
+        fade: .Some(5.0),
+    }
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object()
+    w.key("defaults")
+    write_blur_block_json(mut w, create_blur_block(def_init))
+    w.key("clamped")
+    write_blur_block_json(mut w, create_blur_block(cl_init))
+    w.end_object()
+    check_json_str("effects-blur", "create", w.finish())?
+
+    // normalize
+    let block = sample_blur_block()
+    let norm_init = BlurBlockInit.from_block(block)
+    norm_init.x = .Some(4.0)
+    norm_init.width = .Some(-2.0)
+    let w2 = std.json.Writer.with_capacity(256)
+    write_blur_block_json(mut w2, normalize_blur_block(create_blur_block(norm_init)))
+    check_json_str("effects-blur", "normalize", w2.finish())?
+
+    // weight
+    let faded_init = BlurBlockInit.from_block(block)
+    faded_init.start = .Some(2.0)
+    faded_init.duration = .Some(4.0)
+    faded_init.fade = .Some(0.4)
+    let faded = create_blur_block(faded_init)
+    let w3 = std.json.Writer.with_capacity(256)
+    w3.begin_object()
+    w3.key("noFade")
+    w3.begin_array()
+    for t in [0.999f64, 1.0, 4.9, 5.0] { w3.f64(blur_weight_at(block, t)) }
+    w3.end_array()
+    w3.key("fade")
+    w3.begin_array()
+    for t in [2.0f64, 2.2, 2.4, 2.6, 4.8] { w3.f64(blur_weight_at(faded, t)) }
+    w3.end_array()
+    w3.end_object()
+    check_json_str("effects-blur", "weight", w3.finish())?
+
+    // follow
+    let ctx = BlurContext {
+        width: 1920.0,
+        height: 1080.0,
+        cursor: .Some(sf_core.Point.new(0.2, 0.3)),
+        zoom_focus: .Some(sf_core.Point.new(0.6, 0.4)),
+    }
+    let cursor_block = block.clone()
+    cursor_block.follow = sf_core.BlurFollowMode.Cursor
+    let zoom_block = block.clone()
+    zoom_block.follow = sf_core.BlurFollowMode.Zoom
+    let smooth = smooth_follow_point(0.5, SmoothFollowOptions.default()) { t, mut out =>
+        out.x = t * 0.5
+        out.y = t * 0.25
+    }
+    let w4 = std.json.Writer.with_capacity(256)
+    w4.begin_object()
+    w4.key("fixed")
+    write_point_json(mut w4, resolve_blur_follow(block, ctx))
+    w4.key("cursor")
+    write_point_json(mut w4, resolve_blur_follow(cursor_block, ctx))
+    w4.key("zoom")
+    write_point_json(mut w4, resolve_blur_follow(zoom_block, ctx))
+    w4.key("smooth")
+    write_point_json(mut w4, smooth)
+    w4.end_object()
+    check_json_str("effects-blur", "follow", w4.finish())?
+
+    // sample
+    let written = BlurSample.default()
+    write_blur_sample(mut written, block, 2.0, ctx)
+    let bounds = BlurBounds.default()
+    write_blur_bounds(mut bounds, written.center_x, written.center_y, written.half_width, written.half_height, written.rotation, 8.0)
+    let w5 = std.json.Writer.with_capacity(512)
+    w5.begin_object()
+    w5.key("sample")
+    write_blur_sample_json(mut w5, sample_blur_at(block, 2.0, ctx))
+    w5.key("written")
+    write_blur_sample_json(mut w5, written)
+    w5.key("bounds")
+    w5.begin_object()
+    w5.field_f64("x", bounds.x)
+    w5.field_f64("y", bounds.y)
+    w5.field_f64("width", bounds.width)
+    w5.field_f64("height", bounds.height)
+    w5.end_object()
+    w5.end_object()
+    check_json_str("effects-blur", "sample", w5.finish())?
+} }
+
+// -- 7. unit tests from lib.rs, captions.rs, keystrokes.rs ------------------------------------
+
+test "cursor point cases" {
+    let full = sf_core.Transform { x: 0.0, y: 0.0, width: 1920.0, height: 1080.0, scale: 1.0, rotation: 0.0, opacity: 1.0, radius: 0.0 }
+    let p1 = screen_project_with(full)
+    let o1 = BuildSceneOptions {
+        camera: .Some(Camera { scale: 2.0, center_x: 480.0, center_y: 810.0, ..Camera.identity() }),
+        use_keyframe_camera: false,
+        spotlight: .None,
+    }
+    let s1 = build_scene(p1, 5.0, o1)
+    let .Some(pl1) = find_scene_layer(s1, "clip-screen") else { std.test.fail_msg("missing layer"); return }
+    let pt1 = cursor_scene_point(s1, 0.25, 0.75, .Some("clip-screen"))
+    assert near(pl1.width, 3840.0, 1e-9) && near(pl1.height, 2160.0, 1e-9)
+    assert near(pt1.0, 960.0, 0.5) && near(pt1.1, 540.0, 0.5)
+
+    let tr = sf_core.Transform { x: 138.3, y: 65.1, width: 1600.0, height: 900.0, scale: 1.1158, rotation: 0.0, opacity: 1.0, radius: 32.0 }
+    let p2 = screen_project_with(tr)
+    let s2 = build_scene(p2, 5.0, o1)
+    let .Some(pl2) = find_scene_layer(s2, "clip-screen") else { std.test.fail_msg("missing layer"); return }
+    let pt2 = cursor_scene_point(s2, 0.25, 0.75, .Some("clip-screen"))
+    assert near(pt2.0, pl2.x + 0.25 * pl2.width, 0.5) && near(pt2.1, pl2.y + 0.75 * pl2.height, 0.5)
+    let pt2_cam = cursor_scene_point(s2, 0.25, 0.75, .None)
+    assert std.f64.abs(pt2.0 - pt2_cam.0) > 1.0 || std.f64.abs(pt2.1 - pt2_cam.1) > 1.0
+
+    let o3 = BuildSceneOptions {
+        camera: .Some(Camera { scale: 2.0, center_x: 480.0, center_y: 810.0, tilt_x: 0.07, tilt_y: -0.11, perspective: 3.0, ..Camera.identity() }),
+        use_keyframe_camera: false,
+        spotlight: .None,
+    }
+    let s3 = build_scene(p1, 5.0, o3)
+    let .Some(pl3) = find_scene_layer(s3, "clip-screen") else { std.test.fail_msg("missing layer"); return }
+    let pt3 = cursor_scene_point(s3, 0.25, 0.75, .Some("clip-screen"))
+    assert std.f64.abs(pl3.tilt_x) > 0.0 && pl3.perspective > 0.0
+    let flat_x = pl3.x + 0.25 * pl3.width
+    let flat_y = pl3.y + 0.75 * pl3.height
+    let cx = pl3.x + pl3.width * 0.5
+    let cy = pl3.y + pl3.height * 0.5
+    let exp = project_tilt_point(cx, cy, flat_x - cx, flat_y - cy, pl3.tilt_x, pl3.tilt_y, pl3.perspective)
+    assert near(pt3.0, exp.0, 0.5) && near(pt3.1, exp.1, 0.5)
+    assert std.f64.abs(pt3.0 - flat_x) > 1.0 || std.f64.abs(pt3.1 - flat_y) > 1.0
+}
+
+test "caption style and margin cases" {
+    assert ResolvedCaptionStyle.default().highlight_word
+    let c = sf_core.Caption {
+        id: "cap-1",
+        start: 0.0,
+        end: 2.0,
+        text: "one two",
+        words: [
+            sf_core.CaptionWord { text: "one", start: 0.0, end: 1.0 },
+            sf_core.CaptionWord { text: "two", start: 1.0, end: 2.0 },
+        ],
+        style: .None,
+        extra: Map.new(),
+    }
+    assert resolve_caption_style(c, 1920.0, 1.0).highlight_word
+    assert resolve_caption_style(c, 1920.0, 1.0).margin == 48.0
+    assert resolve_caption_style(c, 960.0, 1.0).margin == 24.0
+
+    let off = c.clone()
+    let st_off = sf_core.CaptionStyle.default()
+    st_off.highlight_word = false
+    off.style = .Some(st_off)
+    assert highlighted_word_index(off, 0.5, resolve_caption_style(off, 1920.0, 1.0).highlight_word) == -1
+    assert highlighted_word_index(c, 0.5, true) == 0
+    assert highlighted_word_index(c, 1.5, true) == 1
+
+    let opts = CaptionLayoutOptions.default(1920.0, 1080.0)
+    let m_close = c.clone()
+    let s1 = sf_core.CaptionStyle.default()
+    s1.position = sf_core.CaptionPosition.Bottom
+    s1.margin = .Some(0.0)
+    m_close.style = .Some(s1)
+    let m_far = c.clone()
+    let s2 = sf_core.CaptionStyle.default()
+    s2.position = sf_core.CaptionPosition.Bottom
+    s2.margin = .Some(200.0)
+    m_far.style = .Some(s2)
+    let b_close = layout_caption_blocks([m_close], opts) { text, style => measure_caption(text, style) }
+    let b_far = layout_caption_blocks([m_far], opts) { text, style => measure_caption(text, style) }
+    assert near(b_close[0].y + b_close[0].height, 1080.0, 1e-9)
+    assert near(b_far[0].y + b_far[0].height, 880.0, 1e-9)
+    assert b_close[0].x == b_far[0].x
+}
+
+test "keystroke label and margin cases" {
+    assert format_keystroke_text("Ctrl+Shift+P", sf_core.KeyLabelOs.MacOs) == "⌃ ⇧ P"
+    assert format_keystroke_text("Ctrl+Shift+P", sf_core.KeyLabelOs.Linux) == "Ctrl+Shift+P"
+    assert format_keystroke_text("Ctrl+Shift+P", sf_core.KeyLabelOs.Windows) == "Ctrl+Shift+P"
+    assert format_keystroke_text("Meta+Alt+Tab", sf_core.KeyLabelOs.MacOs) == "⌘ ⌥ Tab"
+    assert format_keystroke_text("Meta+Alt+Tab", sf_core.KeyLabelOs.Linux) == "Super+Alt+Tab"
+    assert format_keystroke_text("Meta+Alt+Tab", sf_core.KeyLabelOs.Windows) == "Win+Alt+Tab"
+    assert format_keystroke_text("⌘⇧P", sf_core.KeyLabelOs.MacOs) == "⌘ ⇧ P"
+    assert format_keystroke_text("⌘⇧P", sf_core.KeyLabelOs.Linux) == "Super+Shift+P"
+    assert format_keystroke_text("⌘⇧P", sf_core.KeyLabelOs.Windows) == "Win+Shift+P"
+    assert resolve_keystroke_style(.None, 1920.0).margin == 32.0
+    assert resolve_keystroke_style(.None, 960.0).margin == 16.0
+    let clamped_ov = sf_core.KeystrokeOverlayStyle { enabled: true, position: sf_core.KeystrokePosition.BottomLeft, size: 30.0, opacity: 0.92, margin: .Some(999.0) }
+    assert resolve_keystroke_style(.Some(clamped_ov), 1920.0).margin == 200.0
+}
+
+// -- 8. zero-alloc steady-state test (matches crates/ezdit-scene/tests/alloc.rs) --------------
+
+priv fn alloc_fixture() -> sf_core.Project {
+    let p = sf_core.Project.blank("alloc", "Alloc")
+    p.background = sf_core.Background {
+        kind: sf_core.BackgroundType.Gradient,
+        from: "#151513",
+        to: "#10100f",
+        angle: 135.0,
+        url: .None,
+        blur: 0.0,
+        gradient: .None,
+        preset: .None,
+        asset_id: .None,
+        duration: .None,
+        padding: .None,
+        extra: Map.new(),
+    }
+    let tr = sf_core.Transform { x: 120.0, y: 90.0, width: 1600.0, height: 900.0, scale: 1.0, rotation: 0.0, opacity: 1.0, radius: 18.0 }
+    let mask = sf_core.MaskStyle { shape: sf_core.MaskShape.Rounded, radius: .Some(24.0), feather: .Some(3.0), border_width: .Some(2.0), border_color: .Some("#ffffff"), keyframes: .None }
+    let first = sf_core.Clip.default()
+    first.id = "first"
+    first.kind = sf_core.ClipKind.Screen
+    first.start = 0.0
+    first.duration = 4.0
+    first.video_fade_in = 0.2
+    first.video_fade_out = 0.2
+    first.effects.cursor = true
+    first.effects.motion_blur = 0.5
+    first.transform = tr
+    first.mask = .Some(mask)
+
+    let second = first.clone()
+    second.id = "second"
+    second.kind = sf_core.ClipKind.Webcam
+    second.start = 4.0
+    second.duration = 4.0
+
+    let narration = sf_core.Clip.default()
+    narration.id = "narration"
+    narration.kind = sf_core.ClipKind.Audio
+    narration.start = 0.0
+    narration.duration = 8.0
+    narration.transform = tr
+
+    let tv = sf_core.Track.default()
+    tv.id = "video"
+    tv.kind = sf_core.TrackKind.Video
+    tv.name = "Video"
+    tv.clips = [first, second]
+    let ta = sf_core.Track.default()
+    ta.id = "audio"
+    ta.kind = sf_core.TrackKind.Audio
+    ta.name = "Audio"
+    ta.clips = [narration]
+    p.tracks = [tv, ta]
+    p
+}
+
+priv fn perf_fixture() -> sf_core.Project {
+    let p = sf_core.Project.blank("perf-scene", "Performance fixture")
+    p.background = sf_core.Background {
+        kind: sf_core.BackgroundType.Gradient,
+        from: "#1b1f2a",
+        to: "#07090d",
+        angle: 135.0,
+        url: .None,
+        blur: 0.0,
+        gradient: .None,
+        preset: .None,
+        asset_id: .None,
+        duration: .None,
+        padding: .Some(0.08),
+        extra: Map.new(),
+    }
+    let scr = sf_core.Clip.default()
+    scr.id = "screen"
+    scr.kind = sf_core.ClipKind.Screen
+    scr.start = 0.0
+    scr.duration = 10.0
+    scr.video_fade_in = 0.4
+    scr.video_fade_out = 0.4
+    scr.effects.motion_blur = 0.5
+    scr.effects.cursor = true
+    scr.transform = sf_core.Transform { x: 420.0, y: 110.0, width: 1600.0, height: 900.0, scale: 1.0, rotation: 0.0, opacity: 1.0, radius: 18.0 }
+    scr.keyframes = sf_core.ClipKeyframes { scale: .Some([kf(0.0, 1.0), kf(5.0, 1.25)]), x: .None, y: .None }
+    scr.crop = .Some(sf_core.CropRect { x: 0.0, y: 0.0, width: 1.0, height: 1.0 })
+    scr.shadow = .Some(sf_core.Shadow { opacity: .Some(0.35), blur: .Some(40.0), offset_y: .Some(20.0) })
+    scr.mask = .Some(sf_core.MaskStyle { shape: sf_core.MaskShape.Rounded, radius: .Some(16.0), feather: .None, border_width: .None, border_color: .None, keyframes: .None })
+
+    let wc = sf_core.Clip.default()
+    wc.id = "webcam"
+    wc.kind = sf_core.ClipKind.Webcam
+    wc.start = 1.0
+    wc.duration = 8.0
+    wc.media_id = .Some("asset-webcam")
+    wc.crossfade = .Some(0.6)
+    wc.transform = sf_core.Transform { x: 120.0, y: 700.0, width: 480.0, height: 270.0, scale: 1.0, rotation: 0.0, opacity: 1.0, radius: 24.0 }
+
+    let tv = sf_core.Track.default()
+    tv.id = "video"
+    tv.kind = sf_core.TrackKind.Video
+    tv.name = "Screen"
+    tv.clips = [scr, wc]
+    p.tracks = [tv]
+    p
+}
+
+test "scene builder does not allocate in steady state" {
+    let p0 = alloc_fixture()
+    let p1 = perf_fixture()
+    let opts = BuildSceneOptions.default()
+    let b0 = SceneBuilder.new(p0.canvas.width, p0.canvas.height)
+    let b1 = SceneBuilder.new(p1.canvas.width, p1.canvas.height)
+
+    // Warm up both builders
+    for step in 0..32 {
+        let _ = b0.build(p0, step.to_f64() * 0.25, opts)
+    }
+    for frame in 0..60 {
+        b1.build_into(p1, 2.0 + frame.to_f64() / 60.0, opts)
+        assert b1.scene.active_layers().len() == 2
+    }
+
+    let before = std.perf.heap_allocs()
+    for step in 0..100 {
+        b0.build_into(p0, 4.5 + step.to_f64() * 0.03, opts)
+        assert b0.scene.layer_count <= b0.scene.layers.len()
+    }
+    for frame in 0..60 {
+        b1.build_into(p1, 2.0 + frame.to_f64() / 60.0, opts)
+        let _ = b1.scene.layer_count.black_box()
+    }
+    let after = std.perf.heap_allocs()
+    assert after == before
+}

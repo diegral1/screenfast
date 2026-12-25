@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: "Test packaging on all OSes without publishing a release"
+        description: "Test packaging without publishing a release"
         type: boolean
         default: true
         required: false
@@ -18,50 +18,18 @@ concurrency:
 permissions:
   contents: read
 
-env:
-  CARGO_TERM_COLOR: always
-  CARGO_INCREMENTAL: "0"
-  RUST_BACKTRACE: "1"
-  FFMPEG_CHANNEL: n8.1
-  # sccache caches every Rust/C++ crate individually across releases, so
-  # whisper.cpp, wgpu and Rune are not rebuilt from scratch on each tag.
-  SCCACHE_GHA_ENABLED: "true"
-  RUSTC_WRAPPER: sccache
-
 jobs:
   build:
     name: build (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 150
-    env:
-      # Empty when the optional signing secrets are not configured; every signing
-      # step is guarded, so an unsigned release still publishes cleanly.
-      APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-      APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-      APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-      APPLE_ID: ${{ secrets.APPLE_ID }}
-      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-      APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-      WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
-      WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         include:
-          # ubuntu-24.04 (not 22.04): libspa/pipewire 0.10.1 needs SPA headers
-          # newer than Ubuntu 22.04's PipeWire 0.3.48 (spa_video_info_raw.flags
-          # et al. do not exist there). Trade-off: the Linux binary needs
-          # glibc >= 2.39, so Fedora 40+ / Ubuntu 24.04+; Fedora is the target.
           - name: linux-x86_64
             os: ubuntu-24.04
             artifact: screenfast-linux
-          - name: windows-x86_64
-            os: windows-latest
-            artifact: screenfast-windows
-          # macos-14 was retired by GitHub on 2026-11-02 (jobs cancelled with
-          # no runner). Use arm64 macos-15 (the standard label now); macOS
-          # releases are Apple Silicon only, so FFmpeg builds a single arm64
-          # slice (see packaging/ffmpeg/build-lgpl-macos.sh).
           - name: macos-aarch64
             os: macos-15
             artifact: screenfast-macos
@@ -69,374 +37,51 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # Install sccache before any cargo invocation. With RUSTC_WRAPPER set above,
-      # each dependency (including the C++ parts of whisper.cpp, wgpu and Rune)
-      # is cached separately and reused by later release builds.
-      - uses: mozilla-actions/sccache-action@v0.0.9
-
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
-        if: runner.os != 'macOS'
-
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
-        if: runner.os == 'macOS'
-        with:
-          # Apple silicon only: ort-sys ships no x86_64-apple-darwin ORT
-          # prebuilt, so an Intel slice cannot link (see build-universal.sh).
-          target: aarch64-apple-darwin
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: release-${{ matrix.name }}
-          cache-on-failure: true
-
-      - name: Linux build dependencies
+      - name: Linux dependencies
         if: runner.os == 'Linux'
-        shell: bash
         run: |
-          set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libasound2-dev libdbus-1-dev libfontconfig1-dev libfreetype6-dev \
-            libpipewire-0.3-dev libspa-0.2-dev \
-            libssl-dev libvulkan1 mesa-vulkan-drivers pkg-config \
-            libxkbcommon-dev libwayland-dev libx11-dev libxtst-dev \
-            mold
-          # mold links release binaries in a fraction of the time of lld/bfd.
-          echo "RUSTFLAGS=-D warnings -C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
+            clang lld pkg-config \
+            libasound2-dev libfreetype6-dev libx11-dev \
+            libavcodec-dev libavformat-dev libavutil-dev \
+            libswresample-dev libswscale-dev
 
-      - name: Windows fast linker (lld-link, when available)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          if (Get-Command lld-link -ErrorAction SilentlyContinue) {
-            "RUSTFLAGS=-D warnings -C linker=lld-link" >> $env:GITHUB_ENV
-          } else {
-            Write-Host "lld-link not found; using the default MSVC linker."
-          }
-
-      - name: macOS build dependencies
+      - name: macOS dependencies
         if: runner.os == 'macOS'
-        run: brew install nasm pkg-config
+        run: brew install ffmpeg pkg-config
 
-      - name: Cache macOS FFmpeg build
-        if: runner.os == 'macOS'
-        uses: actions/cache@v4
-        with:
-          path: |
-            target/ffmpeg-src
-            target/ffmpeg-build-arm64
-            target/ffmpeg-prefix
-          key: ffmpeg-lgpl-macos-${{ runner.os }}-${{ env.FFMPEG_CHANNEL }}-${{ hashFiles('packaging/ffmpeg/build-lgpl-macos.sh') }}
-          restore-keys: |
-            ffmpeg-lgpl-macos-${{ runner.os }}-${{ env.FFMPEG_CHANNEL }}-
-            ffmpeg-lgpl-macos-${{ runner.os }}-
-
-      - name: Cache LGPL FFmpeg (Linux)
-        if: runner.os == 'Linux'
-        id: ffmpeg-cache-linux
-        uses: actions/cache@v4
-        with:
-          path: .ffmpeg
-          key: ffmpeg-lgpl-${{ matrix.name }}-${{ env.FFMPEG_CHANNEL }}
-
-      - name: Cache LGPL FFmpeg (Windows)
-        if: runner.os == 'Windows'
-        id: ffmpeg-cache-windows
-        uses: actions/cache@v4
-        with:
-          path: .ffmpeg
-          key: ffmpeg-lgpl-${{ matrix.name }}-${{ env.FFMPEG_CHANNEL }}
-
-      - name: Download LGPL FFmpeg (Linux)
-        if: runner.os == 'Linux' && steps.ffmpeg-cache-linux.outputs.cache-hit != 'true'
+      - name: Install Blood toolchain
         run: |
-          set -euo pipefail
-          mkdir -p .ffmpeg
-          url="https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-${FFMPEG_CHANNEL}-latest-linux64-lgpl-shared-8.1.tar.xz"
-          curl --fail --location --silent --show-error "$url" | tar -xJ -C .ffmpeg
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh install.sh --version 0.0.22
+          rm -f install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
-      - name: Download LGPL FFmpeg (Windows)
-        if: runner.os == 'Windows' && steps.ffmpeg-cache-windows.outputs.cache-hit != 'true'
-        shell: pwsh
+      - name: Verify & Build release binary
         run: |
-          $url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-$env:FFMPEG_CHANNEL-latest-win64-lgpl-shared-8.1.zip"
-          $zip = Join-Path $env:RUNNER_TEMP "ffmpeg-lgpl.zip"
-          Invoke-WebRequest -Uri $url -OutFile $zip
-          Expand-Archive -Path $zip -DestinationPath .ffmpeg
+          blood check
+          blood lint
+          blood test
+          mkdir -p dist
+          blood build --release sf_app.main -o dist/screenfast
+          ./dist/screenfast --version
 
-      # Export paths on every run: GITHUB_ENV is per-job, so a cache hit still
-      # needs FFMPEG_DIR/LD_LIBRARY_PATH (or PATH on Windows) set.
-      - name: Point at LGPL FFmpeg (Linux)
-        if: runner.os == 'Linux'
+      - name: Package archive & checksums
         shell: bash
         run: |
           set -euo pipefail
-          root="$(find .ffmpeg -maxdepth 1 -type d -name 'ffmpeg-*' | head -n1)"
-          test -n "$root"
-          {
-            echo "FFMPEG_DIR=$PWD/$root"
-            echo "FFMPEG_LIB_DIR=$PWD/$root/lib"
-            echo "LD_LIBRARY_PATH=$PWD/$root/lib"
-          } >> "$GITHUB_ENV"
-
-      - name: Point at LGPL FFmpeg (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $root = Get-ChildItem .ffmpeg -Directory | Select-Object -First 1
-          if (-not $root) { throw "LGPL FFmpeg directory missing under .ffmpeg" }
-          "FFMPEG_DIR=$($root.FullName)" >> $env:GITHUB_ENV
-          "FFMPEG_LIB_DIR=$($root.FullName)\bin" >> $env:GITHUB_ENV
-          "$($root.FullName)\bin" >> $env:GITHUB_PATH
-
-      - name: Build arm64 LGPL FFmpeg (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          bash packaging/ffmpeg/build-lgpl-macos.sh
-          {
-            echo "FFMPEG_DIR=$PWD/target/ffmpeg-prefix"
-            echo "FFMPEG_LIB_DIR=$PWD/target/ffmpeg-prefix/lib"
-            echo "LD_LIBRARY_PATH=$PWD/target/ffmpeg-prefix/lib"
-          } >> "$GITHUB_ENV"
-
-      - name: Stage bundled FFmpeg libraries
-        shell: bash
-        run: cargo xtask bundle-ffmpeg --from "$FFMPEG_LIB_DIR"
-
-      # Recording/export shell out to ffmpeg; a fresh Windows install has
-      # none on PATH, so ship ffmpeg.exe next to screenfast.exe (the stage
-      # dir is copied to the install root by packaging/windows.toml).
-      # bundle-ffmpeg already copies it from $FFMPEG_LIB_DIR (the archive's
-      # bin/); this step makes the requirement fail loudly if it is missing.
-      - name: Stage bundled ffmpeg.exe (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $stage = 'packaging/ffmpeg/stage'
-          New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          $source = Join-Path $env:FFMPEG_LIB_DIR 'ffmpeg.exe'
-          if (-not (Test-Path $source)) {
-            throw "Bundled ffmpeg.exe not found at $source; refusing to package a Windows build whose recording/export cannot run on a clean machine."
-          }
-          Copy-Item $source (Join-Path $stage 'ffmpeg.exe') -Force
-          Write-Host "Staged ffmpeg.exe from $source into $stage"
-
-      # A fresh Windows install has no Visual Studio redistributable, so the
-      # loader fails with "VCRUNTIME140.dll was not found" before main() runs.
-      # Bundle the official MSVC runtime next to screenfast.exe (the ffmpeg
-      # stage dir is copied to the install root by packaging/windows.toml).
-      - name: Stage MSVC runtime DLLs (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $stage = 'packaging/ffmpeg/stage'
-          New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          $dlls = @(
-            'vcruntime140.dll',
-            'vcruntime140_1.dll',
-            'msvcp140.dll',
-            'msvcp140_1.dll',
-            'msvcp140_2.dll',
-            'msvcp140_atomic_wait.dll',
-            'concrt140.dll'
-          )
-          $source = $null
-          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
-          if (Test-Path $vswhere) {
-            $install = & $vswhere -latest -products * -property installationPath
-            if ($install) {
-              $candidate = Get-ChildItem -Path (Join-Path $install 'VC\Redist\MSVC\*\x64\Microsoft.VC143.CRT') -Directory -ErrorAction SilentlyContinue |
-                Sort-Object Name -Descending |
-                Select-Object -First 1
-              if ($candidate) { $source = $candidate.FullName }
-            }
-          }
-          if (-not $source) {
-            $roots = @('C:\Program Files\Microsoft Visual Studio', 'C:\Program Files (x86)\Microsoft Visual Studio')
-            $candidate = Get-ChildItem -Path $roots -Recurse -Directory -Filter 'Microsoft.VC143.CRT' -ErrorAction SilentlyContinue |
-              Where-Object { $_.FullName -match '\\x64\\Microsoft\.VC143\.CRT$' } |
-              Sort-Object FullName -Descending |
-              Select-Object -First 1
-            if ($candidate) { $source = $candidate.FullName }
-          }
-          if (-not $source) {
-            $source = 'C:\Windows\System32'
-            Write-Host "Visual Studio redistributable not found; falling back to $source"
-          }
-          Write-Host "Staging MSVC runtime DLLs from $source into $stage"
-          foreach ($dll in $dlls) {
-            $path = Join-Path $source $dll
-            if (Test-Path $path) {
-              Copy-Item $path (Join-Path $stage $dll) -Force
-              Write-Host "  staged $dll"
-            } else {
-              Write-Host "  (not present, skipping) $dll"
-            }
-          }
-          foreach ($required in @('vcruntime140.dll', 'msvcp140.dll')) {
-            if (-not (Test-Path (Join-Path $stage $required))) {
-              throw "Required MSVC runtime DLL $required was not found under $source; refusing to package a Windows build that cannot start on a clean machine."
-            }
-          }
-
-      # Prebuilt cargo-packager (~3s) instead of compiling it from source (~4 min).
-      # Fall back to cargo-binstall, then a locked source install, if the prebuilt
-      # action cannot provide the tool on this runner.
-      - name: Install cargo-packager (prebuilt)
-        id: cargo-packager-prebuilt
-        continue-on-error: true
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-packager
-
-      - name: Install cargo-packager (fallback)
-        if: steps.cargo-packager-prebuilt.outcome != 'success'
-        shell: bash
-        run: |
-          set -euo pipefail
-          if command -v cargo-binstall >/dev/null 2>&1; then
-            cargo binstall -y cargo-packager
-          else
-            cargo install cargo-packager --locked
-          fi
-
-      - name: Set version from the tag
-        shell: bash
-        run: |
-          set -euo pipefail
-          # workflow_dispatch (dry runs) has no tag ref; fall back to the
-          # version pinned in the packaging configs instead of the branch name.
           case "$GITHUB_REF_NAME" in
             v*) version="${GITHUB_REF_NAME#v}" ;;
-            *) version="$(sed -n 's/^version = "\(.*\)"/\1/p' packaging/linux.toml | head -n 1)" ;;
+            *) version="0.6.0" ;;
           esac
-          echo "VERSION=$version" >> "$GITHUB_ENV"
-          for file in packaging/linux.toml packaging/macos.toml packaging/windows.toml; do
-            sed -i.bak -E "s/^version = \"[^\"]*\"/version = \"$version\"/" "$file"
-            rm -f "$file.bak"
-          done
-
-      # cargo-packager downloads AppRun-x86_64 into
-      # ~/.cache/.cargo-packager/AppImage and chmods it 0o764 (no execute for
-      # others), then `cp` (no -p) applies the runner umask — appimagetool's
-      # permission check (new since late Oct 2026) then rejects the AppDir.
-      # Pre-seed the same cache file at 0755 (packager skips existing files)
-      # and package under umask 022 so the copied AppRun stays 0755.
-      - name: Seed AppRun for AppImage (Linux)
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          set -euo pipefail
-          cache="${XDG_CACHE_HOME:-$HOME/.cache}/.cargo-packager/AppImage"
-          mkdir -p "$cache"
-          curl --fail --location --silent --show-error \
-            -o "$cache/AppRun-x86_64" \
-            "https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-x86_64"
-          chmod 755 "$cache/AppRun-x86_64"
-
-      - name: Package (Linux / Windows)
-        if: runner.os != 'macOS'
-        shell: bash
-        run: |
-          umask 022
-          cargo xtask package --out-dir "$PWD/dist"
-
-      - name: Package (macOS, unsigned)
-        if: runner.os == 'macOS' && env.APPLE_CERTIFICATE == ''
-        shell: bash
-        run: cargo xtask package --out-dir "$PWD/dist"
-
-      - name: Package and sign (macOS, optional)
-        if: runner.os == 'macOS' && env.APPLE_CERTIFICATE != ''
-        shell: bash
-        run: |
-          set -euo pipefail
-          echo "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/cert.p12"
-          security create-keychain -p actions build.keychain
-          security default-keychain -s build.keychain
-          security unlock-keychain -p actions build.keychain
-          security import "$RUNNER_TEMP/cert.p12" -k build.keychain \
-            -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
-          security set-key-partition-list -S apple-tool:,apple: -s \
-            -k actions build.keychain
-
-          cargo xtask package --out-dir "$PWD/dist" --formats app
-          app="$(find dist -maxdepth 1 -name '*.app' -print -quit)"
-          codesign --force --deep --options runtime --timestamp \
-            --sign "$APPLE_SIGNING_IDENTITY" "$app"
-
-          if [ -n "${APPLE_ID:-}" ]; then
-            ditto -c -k --keepParent "$app" dist/ScreenFast-notarize.zip
-            xcrun notarytool submit dist/ScreenFast-notarize.zip \
-              --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" \
-              --password "$APPLE_PASSWORD" --wait
-            xcrun stapler staple "$app"
-            rm -f dist/ScreenFast-notarize.zip
-          fi
-
-          hdiutil create -volname ScreenFast -srcfolder "$app" -ov -format UDZO \
-            "dist/ScreenFast_${VERSION}_aarch64.dmg"
-
-      - name: Sign (Windows, optional)
-        if: runner.os == 'Windows' && env.WINDOWS_CERTIFICATE != ''
-        shell: pwsh
-        run: |
-          $pfx = Join-Path $env:RUNNER_TEMP "cert.pfx"
-          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE))
-          Get-ChildItem dist -Recurse -Include *.exe,*.msi | ForEach-Object {
-            signtool sign /fd SHA256 /f $pfx /p $env:WINDOWS_CERTIFICATE_PASSWORD `
-              /tr http://timestamp.digicert.com /td SHA256 $_.FullName
-          }
-
-      - name: Build RPM (Linux)
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          set -euo pipefail
-          go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.41.2
-          export PATH="$PATH:$(go env GOPATH)/bin"
-          nfpm package --config packaging/rpm/nfpm.yaml \
-            --packager rpm --target dist
-
-      # A bare .app directory cannot be checksummed or attached to a GitHub
-      # release as-is; ship it zipped with ditto (preserves bundle bits) and
-      # keep only regular files in dist/ from here on.
-      - name: Zip .app (macOS)
-        if: runner.os == 'macOS'
-        shell: bash
-        run: |
-          set -euo pipefail
-          for app in dist/*.app; do
-            [ -d "$app" ] || continue
-            ditto -c -k --keepParent "$app" "dist/$(basename "$app" .app)_${VERSION}_aarch64.zip"
-            rm -rf "$app"
-          done
-
-      - name: Smoke check packaged artifacts
-        shell: bash
-        run: |
-          set -euo pipefail
-          if ! find dist -maxdepth 1 -type f -size +0c -print -quit | grep -q .; then
-            echo "::error::Packaging produced no non-empty artifacts in dist/"
-            ls -la dist || true
-            exit 1
-          fi
-
-      - name: Checksums
-        shell: bash
-        run: |
-          set -euo pipefail
+          tar -czf "dist/screenfast-${version}-${{ matrix.name }}.tar.gz" -C dist screenfast
+          rm -f dist/screenfast
           cd dist
-          files=()
-          for f in *; do
-            [ -f "$f" ] && files+=("$f")
-          done
           if command -v sha256sum >/dev/null; then
-            sha256sum "${files[@]}" > "SHA256SUMS-${{ matrix.name }}.txt"
+            sha256sum *.tar.gz > "SHA256SUMS-${{ matrix.name }}.txt"
           else
-            shasum -a 256 "${files[@]}" > "SHA256SUMS-${{ matrix.name }}.txt"
+            shasum -a 256 *.tar.gz > "SHA256SUMS-${{ matrix.name }}.txt"
           fi
 
       - uses: actions/upload-artifact@v4
@@ -447,8 +92,6 @@ jobs:
 
   release:
     name: publish GitHub Release
-    # Only real tag pushes publish. Manual workflow_dispatch runs are dry
-    # runs: they exercise packaging on all three OSes and never publish.
     if: github.event_name == 'push' && !inputs.dry_run
     needs: build
     runs-on: ubuntu-latest
@@ -456,35 +99,22 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v7
-
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
-
       - name: Combine checksums
-        shell: bash
         run: |
-          set -euo pipefail
           cd dist
           cat SHA256SUMS-*.txt > SHA256SUMS.txt
           rm -f SHA256SUMS-*.txt
-
-      # Clean notes only: GitHub auto-generates the changelog from commits/PRs
-      # since the previous tag. No hand-written boilerplate body.
       - name: Publish
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        shell: bash
         run: |
-          set -euo pipefail
           tag="$GITHUB_REF_NAME"
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            # Re-run of an existing release: replace its assets, keep its notes.
             gh release upload "$tag" dist/* --clobber --repo "$GITHUB_REPOSITORY"
           else
-            gh release create "$tag" dist/* \
-              --repo "$GITHUB_REPOSITORY" \
-              --title "ScreenFast $tag" \
-              --generate-notes
+            gh release create "$tag" dist/* --repo "$GITHUB_REPOSITORY" --title "ScreenFast $tag" --generate-notes
           fi

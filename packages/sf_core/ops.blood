@@ -1,0 +1,731 @@
+namespace sf_core
+
+priv const OPS_EPSILON: f64 = 1e-4
+
+/// Which edge of a clip a trim drags.
+@derive(Copy, Eq, Show)
+pub enum TrimEdge { Start, End }
+
+/// Partial `Transform` update. Absent fields keep their current value.
+@derive(Eq, Show)
+pub struct TransformPatch {
+    pub x: Option<f64> = .None,
+    pub y: Option<f64> = .None,
+    pub width: Option<f64> = .None,
+    pub height: Option<f64> = .None,
+    pub scale: Option<f64> = .None,
+    pub rotation: Option<f64> = .None,
+    pub opacity: Option<f64> = .None,
+    pub radius: Option<f64> = .None,
+}
+
+/// Partial fade update. Absent fields keep their current value.
+@derive(Copy, Eq, Show)
+pub struct ClipFades {
+    pub fade_in: Option<f64> = .None,
+    pub fade_out: Option<f64> = .None,
+}
+
+/// Partial `Track` metadata update.
+@derive(Eq, Show)
+pub struct TrackPatch {
+    pub name: Option<str> = .None,
+    pub muted: Option<bool> = .None,
+    pub locked: Option<bool> = .None,
+}
+
+/// Partial `Clip` update; nullable fields use `Option<Option<T>>` (set/clear/leave).
+@derive(Eq, Show)
+pub struct ClipPatch {
+    pub name: Option<str> = .None,
+    pub kind: Option<ClipKind> = .None,
+    pub start: Option<f64> = .None,
+    pub duration: Option<f64> = .None,
+    pub source_in: Option<f64> = .None,
+    pub media_id: Option<Option<str>> = .None,
+    pub transform: Option<Transform> = .None,
+    pub keyframes: Option<ClipKeyframes> = .None,
+    pub volume: Option<f64> = .None,
+    pub fade_in: Option<f64> = .None,
+    pub fade_out: Option<f64> = .None,
+    pub video_fade_in: Option<f64> = .None,
+    pub video_fade_out: Option<f64> = .None,
+    pub crossfade: Option<Option<f64>> = .None,
+    pub muted: Option<bool> = .None,
+    pub effects: Option<ClipEffects> = .None,
+    pub shadow: Option<Option<Shadow>> = .None,
+    pub crop: Option<Option<CropRect>> = .None,
+    pub mask: Option<Option<MaskStyle>> = .None,
+    pub frame: Option<Option<DeviceFrame>> = .None,
+}
+
+pub fn ClipPatch.default() -> ClipPatch {
+    ClipPatch {
+        name: .None,
+        kind: .None,
+        start: .None,
+        duration: .None,
+        source_in: .None,
+        media_id: .None,
+        transform: .None,
+        keyframes: .None,
+        volume: .None,
+        fade_in: .None,
+        fade_out: .None,
+        video_fade_in: .None,
+        video_fade_out: .None,
+        crossfade: .None,
+        muted: .None,
+        effects: .None,
+        shadow: .None,
+        crop: .None,
+        mask: .None,
+        frame: .None,
+    }
+}
+
+pub fn ClipPatch.is_empty(p: ClipPatch) -> bool {
+    p == ClipPatch.default()
+}
+
+/// Copies clips into starting-time order (stable sort).
+pub fn sorted_clips(clips: Vec<Clip>) -> Vec<Clip> {
+    let out = clips.clone()
+    sort_clips_mut(mut out)
+    out
+}
+
+priv fn sort_clips_mut(mut clips: Vec<Clip>) {
+    clips.sort_by { (a: Clip, b: Clip) -> Ordering =>
+        if a.start < b.start { Ordering.Less } else if a.start > b.start { Ordering.Greater } else { Ordering.Equal }
+    }
+}
+
+/// Returns the track kind a clip kind belongs to.
+pub fn track_kind_for_clip(kind: ClipKind) -> TrackKind {
+    if kind == ClipKind.Audio { TrackKind.Audio } else { TrackKind.Video }
+}
+
+priv fn find_track_idx(project: Project, track_id: str) -> Option<u64> {
+    for i in 0..project.tracks.len() {
+        if project.tracks[i].id == track_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_clip_loc(project: Project, clip_id: str) -> Option<(u64, u64)> {
+    for ti in 0..project.tracks.len() {
+        let clips = project.tracks[ti].clips
+        for ci in 0..clips.len() {
+            if clips[ci].id == clip_id {
+                return .Some((ti, ci))
+            }
+        }
+    }
+    .None
+}
+
+priv fn reconcile_crossfades(mut clips: Vec<Clip>) {
+    for i in 0..clips.len() {
+        if clips[i].crossfade is .Some(cf) {
+            if cf == 0.0 || cf.is_nan() {
+                continue
+            }
+            let keep = i > 0 && (clips[i].start - (clips[i - 1].start + clips[i - 1].duration) + cf).abs() <= OPS_EPSILON
+            if !keep {
+                clips[i].crossfade = .None
+            }
+        }
+    }
+}
+
+priv fn clamp_fades(mut clip: Clip) {
+    let max_d = if clip.duration < 0.0 { 0.0 } else { clip.duration }
+    clip.fade_in = clamp_f64(clip.fade_in, 0.0, max_d)
+    clip.fade_out = clamp_f64(clip.fade_out, 0.0, max_d)
+    clip.video_fade_in = clamp_f64(clip.video_fade_in, 0.0, max_d)
+    clip.video_fade_out = clamp_f64(clip.video_fade_out, 0.0, max_d)
+}
+
+priv fn slice_kf_opt(frames: Option<Vec<Keyframe>>, start: f64, end: f64) -> Option<Vec<Keyframe>> {
+    let list = match frames { .Some(l) => l, .None => return .None }
+    let kept: Vec<Keyframe> = []
+    for kf in list {
+        if kf.time >= start - OPS_EPSILON && kf.time <= end + OPS_EPSILON {
+            kept.push(kf)
+        }
+    }
+    if kept.is_empty() { .None } else { .Some(kept) }
+}
+
+priv fn slice_keyframes(kf: ClipKeyframes, start: f64, end: f64) -> ClipKeyframes {
+    ClipKeyframes {
+        scale: slice_kf_opt(kf.scale, start, end),
+        x: slice_kf_opt(kf.x, start, end),
+        y: slice_kf_opt(kf.y, start, end),
+    }
+}
+
+priv fn transform_eps_eq(a: Transform, b: Transform) -> bool {
+    (a.x - b.x).abs() < OPS_EPSILON &&
+    (a.y - b.y).abs() < OPS_EPSILON &&
+    (a.width - b.width).abs() < OPS_EPSILON &&
+    (a.height - b.height).abs() < OPS_EPSILON &&
+    (a.scale - b.scale).abs() < OPS_EPSILON &&
+    (a.rotation - b.rotation).abs() < OPS_EPSILON &&
+    (a.opacity - b.opacity).abs() < OPS_EPSILON &&
+    (a.radius - b.radius).abs() < OPS_EPSILON
+}
+
+priv fn shift_tail(clips: Vec<Clip>, at: u64, delta: f64, xf: Option<Option<f64>>, clamp_zero: bool) -> Vec<Clip> {
+    let out: Vec<Clip> = []
+    for i in 0..clips.len() {
+        let c = clips[i].clone()
+        if i == at {
+            if xf is .Some(x) { c.crossfade = x }
+            let next_s = c.start + delta
+            c.start = if clamp_zero && next_s < 0.0 { 0.0 } else { next_s }
+        } else if i > at {
+            let next_s = c.start + delta
+            c.start = if clamp_zero && next_s < 0.0 { 0.0 } else { next_s }
+        }
+        out.push(c)
+    }
+    out
+}
+
+priv fn finish_project(mut p: Project) -> Project {
+    p.updated_at = DEFAULT_TIMESTAMP
+    p.clone()
+}
+
+priv fn seed_from_clip(project: Project, clip_id: str, extra: u64) -> u64 {
+    hash_str(project.id) ^ hash_str(clip_id) ^ (project.tracks.len() * 31) ^ extra
+}
+
+/// Adds a track. `position` is 0-based inside the kind's group; video stays above audio.
+pub fn add_track(project: Project, kind: TrackKind, position: Option<i64>) -> Project {
+    let same_kind: u64 = 0
+    let insert_base: Option<u64> = .None
+    for i in 0..project.tracks.len() {
+        if project.tracks[i].kind == kind {
+            same_kind += 1
+            if insert_base.is_none() {
+                insert_base = .Some(i)
+            }
+        }
+    }
+    let base = match insert_base {
+        .Some(b) => b,
+        .None => if kind == TrackKind.Video { 0 } else { project.tracks.len() },
+    }
+    let req: i64 = match position {
+        .Some(p) => p,
+        .None => if kind == TrackKind.Video { 0 } else { same_kind.to_i64() },
+    }
+    let max_i = same_kind.to_i64()
+    let clamped = if req < 0 { 0 } else if req > max_i { max_i } else { req }
+    let offset = clamped.to_u64()
+    let label = if kind == TrackKind.Video { "Video" } else { "Audio" }
+    let num = same_kind + 1
+    let track = Track {
+        id: fresh_id_from(hash_str(project.id) ^ hash_str(label) ^ num),
+        kind,
+        name: "$label $num",
+        muted: false,
+        locked: false,
+        clips: [],
+        extra: Map.new(),
+    }
+    let next = project.clone()
+    let idx = if base + offset > next.tracks.len() { next.tracks.len() } else { base + offset }
+    let backup = track.clone()
+    try {
+        next.tracks.insert(idx, track)?
+    } catch {
+        NotFound {} => next.tracks.push(backup)
+    }
+    finish_project(mut next)
+}
+
+/// Inserts a fully built clip on an unlocked track of the matching kind; ids stay unique.
+pub fn add_clip(project: Project, track_id: str, clip: Clip) -> Project {
+    let ti = match find_track_idx(project, track_id) { .Some(i) => i, .None => return project.clone() }
+    let tr = project.tracks[ti]
+    if tr.locked || tr.kind != track_kind_for_clip(clip.kind) || !clip.start.is_finite() || !clip.duration.is_finite() || clip.start < 0.0 || clip.duration < MIN_CLIP_DURATION || find_clip_loc(project, clip.id).is_some() {
+        return project.clone()
+    }
+    let next = project.clone()
+    next.tracks[ti].clips.push(clip.clone())
+    sort_clips_mut(mut next.tracks[ti].clips)
+    finish_project(mut next)
+}
+
+/// Moves a clip to another track of the same kind and/or a new start; clears its crossfade.
+pub fn move_clip(project: Project, clip_id: str, target_track_id: str, start: f64) -> Project {
+    let (si, ci) = match find_clip_loc(project, clip_id) { .Some(loc) => loc, .None => return project.clone() }
+    let ti = match find_track_idx(project, target_track_id) { .Some(i) => i, .None => return project.clone() }
+    let src_t = project.tracks[si]
+    let dst_t = project.tracks[ti]
+    let clip = src_t.clips[ci]
+    if src_t.kind != dst_t.kind || src_t.locked || dst_t.locked {
+        return project.clone()
+    }
+    let raw_start = finite_or(start, clip.start)
+    let next_start = if raw_start < 0.0 { 0.0 } else { raw_start }
+    if (next_start - clip.start).abs() < OPS_EPSILON && si == ti {
+        return project.clone()
+    }
+    let next = project.clone()
+    if si == ti {
+        next.tracks[si].clips[ci].start = next_start
+        next.tracks[si].clips[ci].crossfade = .None
+        reconcile_crossfades(mut next.tracks[si].clips)
+        sort_clips_mut(mut next.tracks[si].clips)
+    } else {
+        let moved = try {
+            next.tracks[si].clips.remove(ci)?
+        } catch {
+            NotFound {} => return project.clone()
+        }
+        moved.start = next_start
+        moved.crossfade = .None
+        reconcile_crossfades(mut next.tracks[si].clips)
+        next.tracks[ti].clips.push(moved)
+        reconcile_crossfades(mut next.tracks[ti].clips)
+        sort_clips_mut(mut next.tracks[ti].clips)
+    }
+    finish_project(mut next)
+}
+
+/// Applies a partial clip update. Keyframes are replaced, not merged.
+pub fn update_clip(project: Project, clip_id: str, patch: ClipPatch) -> Project {
+    if patch.is_empty() {
+        return project.clone()
+    }
+    let (ti, ci) = match find_clip_loc(project, clip_id) { .Some(loc) => loc, .None => return project.clone() }
+    let c = project.tracks[ti].clips[ci].clone()
+    let changed = false
+    if patch.name is .Some(v) {
+        if c.name != v {
+            c.name = v.clone()
+            changed = true
+        }
+    }
+    if patch.kind is .Some(v) {
+        if c.kind != v {
+            c.kind = v
+            changed = true
+        }
+    }
+    if patch.start is .Some(v) {
+        if c.start != v {
+            c.start = v
+            changed = true
+        }
+    }
+    if patch.duration is .Some(v) {
+        if c.duration != v {
+            c.duration = v
+            changed = true
+        }
+    }
+    if patch.source_in is .Some(v) {
+        if c.source_in != v {
+            c.source_in = v
+            changed = true
+        }
+    }
+    if patch.media_id is .Some(v) {
+        if c.media_id != v {
+            c.media_id = v.clone()
+            changed = true
+        }
+    }
+    if patch.transform is .Some(v) {
+        if c.transform != v {
+            c.transform = v
+            changed = true
+        }
+    }
+    if patch.keyframes is .Some(v) {
+        if c.keyframes != v {
+            c.keyframes = v.clone()
+            changed = true
+        }
+    }
+    if patch.volume is .Some(v) {
+        if c.volume != v {
+            c.volume = v
+            changed = true
+        }
+    }
+    if patch.fade_in is .Some(v) {
+        if c.fade_in != v {
+            c.fade_in = v
+            changed = true
+        }
+    }
+    if patch.fade_out is .Some(v) {
+        if c.fade_out != v {
+            c.fade_out = v
+            changed = true
+        }
+    }
+    if patch.video_fade_in is .Some(v) {
+        if c.video_fade_in != v {
+            c.video_fade_in = v
+            changed = true
+        }
+    }
+    if patch.video_fade_out is .Some(v) {
+        if c.video_fade_out != v {
+            c.video_fade_out = v
+            changed = true
+        }
+    }
+    if patch.crossfade is .Some(v) {
+        if c.crossfade != v {
+            c.crossfade = v
+            changed = true
+        }
+    }
+    if patch.muted is .Some(v) {
+        if c.muted != v {
+            c.muted = v
+            changed = true
+        }
+    }
+    if patch.effects is .Some(v) {
+        if c.effects != v {
+            c.effects = v
+            changed = true
+        }
+    }
+    if patch.shadow is .Some(v) {
+        if c.shadow != v {
+            c.shadow = v
+            changed = true
+        }
+    }
+    if patch.crop is .Some(v) {
+        if c.crop != v {
+            c.crop = v
+            changed = true
+        }
+    }
+    if patch.mask is .Some(v) {
+        if c.mask != v {
+            c.mask = v.clone()
+            changed = true
+        }
+    }
+    if patch.frame is .Some(v) {
+        if c.frame != v {
+            c.frame = v.clone()
+            changed = true
+        }
+    }
+    if !changed {
+        return project.clone()
+    }
+    let next = project.clone()
+    next.tracks[ti].clips[ci] = c
+    reconcile_crossfades(mut next.tracks[ti].clips)
+    sort_clips_mut(mut next.tracks[ti].clips)
+    finish_project(mut next)
+}
+
+/// Patches a track's name, mute and lock state.
+pub fn update_track(project: Project, track_id: str, patch: TrackPatch) -> Project {
+    if patch.name.is_none() && patch.muted.is_none() && patch.locked.is_none() {
+        return project.clone()
+    }
+    let ti = match find_track_idx(project, track_id) { .Some(i) => i, .None => return project.clone() }
+    let t = project.tracks[ti].clone()
+    let changed = false
+    if patch.name is .Some(v) {
+        if t.name != v {
+            t.name = v.clone()
+            changed = true
+        }
+    }
+    if patch.muted is .Some(v) {
+        if t.muted != v {
+            t.muted = v
+            changed = true
+        }
+    }
+    if patch.locked is .Some(v) {
+        if t.locked != v {
+            t.locked = v
+            changed = true
+        }
+    }
+    if !changed {
+        return project.clone()
+    }
+    let next = project.clone()
+    next.tracks[ti] = t
+    finish_project(mut next)
+}
+
+/// Removes a clip without closing the gap.
+pub fn remove_clip(project: Project, clip_id: str) -> Project {
+    let (ti, _) = match find_clip_loc(project, clip_id) { .Some(loc) => loc, .None => return project.clone() }
+    let next = project.clone()
+    next.tracks[ti].clips.retain { c => c.id != clip_id }
+    reconcile_crossfades(mut next.tracks[ti].clips)
+    finish_project(mut next)
+}
+
+/// Splits a clip at a timeline time, keeping source continuity across the cut.
+pub fn split_clip(project: Project, clip_id: str, time: f64) -> Project {
+    let (ti, ci) = match find_clip_loc(project, clip_id) { .Some(loc) => loc, .None => return project.clone() }
+    if !time.is_finite() {
+        return project.clone()
+    }
+    let clip = project.tracks[ti].clips[ci]
+    let local = time - clip.start
+    if local <= MIN_CLIP_DURATION || local >= clip.duration - MIN_CLIP_DURATION {
+        return project.clone()
+    }
+    let end = clip.start + clip.duration
+    let left = clip.clone()
+    left.duration = local
+    left.fade_out = 0.0
+    left.video_fade_out = 0.0
+    left.keyframes = slice_keyframes(clip.keyframes, clip.start, time)
+    clamp_fades(mut left)
+
+    let right = clip.clone()
+    right.id = fresh_id_from(seed_from_clip(project, clip_id, (time * 1000.0).to_u64()))
+    right.start = time
+    right.duration = clip.duration - local
+    right.source_in = clip.source_in + local
+    right.fade_in = 0.0
+    right.video_fade_in = 0.0
+    right.crossfade = .None
+    right.keyframes = slice_keyframes(clip.keyframes, time, end)
+    clamp_fades(mut right)
+
+    let next = project.clone()
+    next.tracks[ti].clips.retain { c => c.id != clip_id }
+    next.tracks[ti].clips.push(left)
+    next.tracks[ti].clips.push(right)
+    reconcile_crossfades(mut next.tracks[ti].clips)
+    sort_clips_mut(mut next.tracks[ti].clips)
+    finish_project(mut next)
+}
+
+/// Trims one edge to a timeline time. The source stays locked to the timeline.
+pub fn trim_clip(project: Project, clip_id: str, edge: TrimEdge, time: f64) -> Project {
+    if !time.is_finite() {
+        return project.clone()
+    }
+    let (ti, ci) = match find_clip_loc(project, clip_id) { .Some(loc) => loc, .None => return project.clone() }
+    let c = project.tracks[ti].clips[ci].clone()
+    match edge {
+        .Start => {
+            let end = c.start + c.duration
+            let next_start = clamp_f64(time, 0.0, end - MIN_CLIP_DURATION)
+            let delta = next_start - c.start
+            if delta.abs() < OPS_EPSILON {
+                return project.clone()
+            }
+            c.start = next_start
+            c.duration -= delta
+            let next_src = c.source_in + delta
+            c.source_in = if next_src < 0.0 { 0.0 } else { next_src }
+            c.crossfade = .None
+        }
+        .End => {
+            let raw_dur = time - c.start
+            let next_dur = if raw_dur < MIN_CLIP_DURATION { MIN_CLIP_DURATION } else { raw_dur }
+            if (next_dur - c.duration).abs() < OPS_EPSILON {
+                return project.clone()
+            }
+            c.duration = next_dur
+        }
+    }
+    let next = project.clone()
+    next.tracks[ti].clips[ci] = c
+    reconcile_crossfades(mut next.tracks[ti].clips)
+    sort_clips_mut(mut next.tracks[ti].clips)
+    finish_project(mut next)
+}
+
+/// Sets clip gain, clamped to `0..1`.
+pub fn set_clip_volume(project: Project, clip_id: str, volume: f64) -> Project {
+    let next_vol = clamp_f64(finite_or(volume, 1.0), 0.0, 1.0)
+    let (ti, ci) = match find_clip_loc(project, clip_id) { .Some(loc) => loc, .None => return project.clone() }
+    if (project.tracks[ti].clips[ci].volume - next_vol).abs() < OPS_EPSILON {
+        return project.clone()
+    }
+    let next = project.clone()
+    next.tracks[ti].clips[ci].volume = next_vol
+    finish_project(mut next)
+}
+
+/// Sets fade lengths, clamped into the clip (audio gain vs video-against-black).
+pub fn set_clip_fades(project: Project, clip_id: str, fades: ClipFades) -> Project {
+    let (ti, ci) = match find_clip_loc(project, clip_id) { .Some(loc) => loc, .None => return project.clone() }
+    let c = project.tracks[ti].clips[ci].clone()
+    let max_d = if c.duration < 0.0 { 0.0 } else { c.duration }
+    let is_audio = c.kind == ClipKind.Audio
+    let cur_in = if is_audio { c.fade_in } else { c.video_fade_in }
+    let cur_out = if is_audio { c.fade_out } else { c.video_fade_out }
+    let fi = clamp_f64(finite_or(fades.fade_in ?? cur_in, 0.0), 0.0, max_d)
+    let fo = clamp_f64(finite_or(fades.fade_out ?? cur_out, 0.0), 0.0, max_d)
+    if (cur_in - fi).abs() < OPS_EPSILON && (cur_out - fo).abs() < OPS_EPSILON {
+        return project.clone()
+    }
+    if is_audio {
+        c.fade_in = fi
+        c.fade_out = fo
+    } else {
+        c.video_fade_in = fi
+        c.video_fade_out = fo
+    }
+    let next = project.clone()
+    next.tracks[ti].clips[ci] = c
+    finish_project(mut next)
+}
+
+/// Merges a partial transform and keeps every value inside sensible ranges.
+pub fn set_clip_transform(project: Project, clip_id: str, patch: TransformPatch) -> Project {
+    let (ti, ci) = match find_clip_loc(project, clip_id) { .Some(loc) => loc, .None => return project.clone() }
+    let cur = project.tracks[ti].clips[ci].transform
+    let next_t = Transform {
+        x: finite_or(patch.x ?? cur.x, 0.0),
+        y: finite_or(patch.y ?? cur.y, 0.0),
+        width: {
+            let w = finite_or(patch.width ?? cur.width, cur.width)
+            if w < 1.0 { 1.0 } else { w }
+        },
+        height: {
+            let h = finite_or(patch.height ?? cur.height, cur.height)
+            if h < 1.0 { 1.0 } else { h }
+        },
+        scale: {
+            let sc = finite_or(patch.scale ?? cur.scale, 1.0)
+            if sc < 0.01 { 0.01 } else { sc }
+        },
+        rotation: finite_or(patch.rotation ?? cur.rotation, 0.0),
+        opacity: clamp_f64(finite_or(patch.opacity ?? cur.opacity, 1.0), 0.0, 1.0),
+        radius: {
+            let r = finite_or(patch.radius ?? cur.radius, 0.0)
+            if r < 0.0 { 0.0 } else { r }
+        },
+    }
+    if transform_eps_eq(next_t, cur) {
+        return project.clone()
+    }
+    let next = project.clone()
+    next.tracks[ti].clips[ci].transform = next_t
+    finish_project(mut next)
+}
+
+/// Creates a smooth crossfade between two adjacent clips; later clips ripple with it.
+pub fn add_crossfade(project: Project, track_id: str, left_id: str, right_id: str, duration: f64) -> Project {
+    let ti = match find_track_idx(project, track_id) { .Some(i) => i, .None => return project.clone() }
+    if project.tracks[ti].locked {
+        return project.clone()
+    }
+    let clips = sorted_clips(project.tracks[ti].clips)
+    let li: Option<u64> = .None
+    let ri: Option<u64> = .None
+    for i in 0..clips.len() {
+        if clips[i].id == left_id { li = .Some(i) }
+        if clips[i].id == right_id { ri = .Some(i) }
+    }
+    let (left_i, right_i) = match (li, ri) { (.Some(a), .Some(b)) => (a, b), _ => return project.clone() }
+    if right_i != left_i + 1 {
+        return project.clone()
+    }
+    let left = clips[left_i]
+    let right = clips[right_i]
+    let requested = finite_or(duration, 0.0)
+    if requested <= 0.0 {
+        return remove_crossfade(project, right_id)
+    }
+    let existing = right.crossfade ?? 0.0
+    if (right.start - (left.start + left.duration) + existing).abs() > OPS_EPSILON {
+        return project.clone()
+    }
+    let limit = if left.duration < right.duration { left.duration } else { right.duration }
+    if limit <= MIN_CLIP_DURATION {
+        return project.clone()
+    }
+    let next_dur = clamp_f64(requested, MIN_CLIP_DURATION, limit)
+    let delta = next_dur - existing
+    if delta.abs() < OPS_EPSILON {
+        return project.clone()
+    }
+    if right.start - delta < -OPS_EPSILON {
+        return project.clone()
+    }
+    let updated = shift_tail(clips, right_i, -delta, .Some(.Some(next_dur)), true)
+    let next = project.clone()
+    next.tracks[ti].clips = updated
+    finish_project(mut next)
+}
+
+/// Removes the crossfade on the incoming clip, restoring the original spacing.
+pub fn remove_crossfade(project: Project, clip_id: str) -> Project {
+    let (ti, _) = match find_clip_loc(project, clip_id) { .Some(loc) => loc, .None => return project.clone() }
+    let clips = sorted_clips(project.tracks[ti].clips)
+    let idx: Option<u64> = .None
+    for i in 0..clips.len() {
+        if clips[i].id == clip_id { idx = .Some(i) }
+    }
+    let index = match idx { .Some(i) => i, .None => return project.clone() }
+    let dur = clips[index].crossfade ?? 0.0
+    if dur <= 0.0 {
+        return project.clone()
+    }
+    let updated = shift_tail(clips, index, dur, .Some(.None), false)
+    let next = project.clone()
+    next.tracks[ti].clips = updated
+    finish_project(mut next)
+}
+
+/// Deletes a clip and closes the gap it leaves on its own track.
+pub fn ripple_delete(project: Project, clip_id: str) -> Project {
+    let (ti, ci) = match find_clip_loc(project, clip_id) { .Some(loc) => loc, .None => return project.clone() }
+    let removed_start = project.tracks[ti].clips[ci].start
+    let removed_dur = project.tracks[ti].clips[ci].duration
+    let kept: Vec<Clip> = []
+    for c in project.tracks[ti].clips {
+        if c.id != clip_id {
+            let copy = c.clone()
+            if copy.start >= removed_start + removed_dur - OPS_EPSILON {
+                let ns = copy.start - removed_dur
+                copy.start = if ns < 0.0 { 0.0 } else { ns }
+            }
+            kept.push(copy)
+        }
+    }
+    reconcile_crossfades(mut kept)
+    sort_clips_mut(mut kept)
+    let next = project.clone()
+    next.tracks[ti].clips = kept
+    finish_project(mut next)
+}
+
+/// Duplicates a clip directly after itself on the same track.
+pub fn duplicate_clip(project: Project, clip_id: str) -> Project {
+    let (ti, ci) = match find_clip_loc(project, clip_id) { .Some(loc) => loc, .None => return project.clone() }
+    let copy = project.tracks[ti].clips[ci].clone()
+    copy.id = fresh_id_from(seed_from_clip(project, clip_id, 777))
+    copy.name = "${copy.name} copy"
+    copy.start += copy.duration
+    copy.crossfade = .None
+    let next = project.clone()
+    next.tracks[ti].clips.push(copy)
+    reconcile_crossfades(mut next.tracks[ti].clips)
+    sort_clips_mut(mut next.tracks[ti].clips)
+    finish_project(mut next)
+}

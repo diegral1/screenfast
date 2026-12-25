@@ -1,0 +1,723 @@
+namespace sf_engine.editor
+
+// -- constants --------------------------------------------------------------------------------
+
+pub const TIMELINE_TOOLBAR_HEIGHT: f64 = 36.0
+pub const RULER_HEIGHT: f64 = 28.0
+pub const LABEL_WIDTH: f64 = 176.0
+pub const MIN_CLIP_DURATION: f64 = 0.1
+pub const MIN_PIXELS_PER_SECOND: f64 = 8.0
+pub const MAX_PIXELS_PER_SECOND: f64 = 480.0
+pub const DEFAULT_PIXELS_PER_SECOND: f64 = 70.0
+pub const SNAP_THRESHOLD_PX: f64 = 8.0
+pub const CROSSFADE_EPSILON: f64 = 0.03
+
+priv const EFFECTS_LANE_HEIGHT: f64 = 28.0
+priv const TOP_STRIP_HEIGHT: f64 = 20.0
+priv const DIVIDER_HEIGHT: f64 = 18.0
+priv const BOTTOM_STRIP_HEIGHT: f64 = 18.0
+priv const CAPTIONS_LANE_HEIGHT: f64 = 30.0
+priv const ADD_STRIP_HEIGHT: f64 = 24.0
+priv const COMPACT_VIEWPORT_HEIGHT: f64 = 860.0
+priv const TIMELINE_PANEL_MIN: f64 = 240.0
+priv const TIMELINE_PANEL_MAX: f64 = 480.0
+priv const TL_EPSILON: f64 = 1e-4
+priv const TICK_STEPS: [f64; 13] = [
+    0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0,
+]
+
+// -- helpers ----------------------------------------------------------------------------------
+
+priv fn tl_clamp(value: f64, min: f64, max: f64) -> f64 {
+    std.f64.min(std.f64.max(value, min), max)
+}
+
+priv fn tl_finite(value: f64, fallback: f64) -> f64 {
+    if value.is_finite() { value } else { fallback }
+}
+
+priv fn tl_js_round(value: f64) -> f64 {
+    (value + 0.5).floor()
+}
+
+priv fn tl_round_time(time: f64) -> f64 {
+    tl_js_round(time * 1000.0) / 1000.0
+}
+
+priv fn tl_push_padded(mut out: str, value: u64, width: u64) {
+    let digits = std.text.show(value)
+    if digits.len() < width {
+        for _ in 0..(width - digits.len()) {
+            out.push("0")
+        }
+    }
+    out.push(digits)
+}
+
+/// Formats seconds for the ruler, with optional sub-second digits.
+pub fn format_ruler_time(seconds: f64, fraction_digits: u32) -> str {
+    let safe = std.f64.max(seconds, 0.0)
+    let minutes = (safe / 60.0).floor().to_i64()
+    let secs = (safe % 60.0).floor().to_i64()
+    let base = "${std.text.show(minutes)}:${tl_two_digits(secs)}"
+    if fraction_digits == 0 {
+        return base
+    }
+    let scale = std.f64.pow(10.0, fraction_digits.to_f64())
+    let frac = ((safe % 1.0) * scale).floor().to_i64()
+    let frac_text = "${tl_fraction_digits(frac, fraction_digits)}"
+    "${base}.${frac_text}"
+}
+
+priv fn tl_two_digits(value: i64) -> str {
+    let v = if value < 0 { 0 } else { value.to_u64() }
+    let out: str = ""
+    tl_push_padded(mut out, v, 2)
+    out
+}
+
+priv fn tl_fraction_digits(value: i64, width: u32) -> str {
+    let v = if value < 0 { 0 } else { value.to_u64() }
+    let out: str = ""
+    tl_push_padded(mut out, v, width.to_u64())
+    out
+}
+
+// -- time mapping -----------------------------------------------------------------------------
+
+pub fn clamp_pixels_per_second(value: f64) -> f64 {
+    tl_clamp(
+        tl_finite(value, DEFAULT_PIXELS_PER_SECOND),
+        MIN_PIXELS_PER_SECOND,
+        MAX_PIXELS_PER_SECOND,
+    )
+}
+
+pub fn time_to_x(time: f64, pixels_per_second: f64) -> f64 {
+    std.f64.max(time * pixels_per_second, 0.0)
+}
+
+pub fn x_to_time(x: f64, pixels_per_second: f64) -> f64 {
+    std.f64.max(x / pixels_per_second, 0.0)
+}
+
+pub fn major_tick_interval(pixels_per_second: f64, min_spacing_px: f64) -> f64 {
+    for step in TICK_STEPS {
+        if step * pixels_per_second >= min_spacing_px {
+            return step
+        }
+    }
+    600.0
+}
+
+pub fn tick_interval(pixels_per_second: f64) -> f64 {
+    major_tick_interval(pixels_per_second, 78.0)
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct RulerTick {
+    pub time: f64
+    pub major: bool
+    @std.Json(omit_empty)
+    pub label: Option<str> = .None
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct TimeRange {
+    pub start: f64 = 0.0
+    pub end: f64 = 0.0
+}
+
+/// Builds ruler ticks, optionally limited to a visible window.
+pub fn build_ticks(duration: f64, pixels_per_second: f64, range: Option<TimeRange>) -> Vec<RulerTick> {
+    let major = major_tick_interval(pixels_per_second, 78.0)
+    let minor = major / 5.0
+    let digits: u32 = if major < 1.0 { 1 } else { 0 }
+    let last = std.f64.max(duration, 0.0) + major
+    let first = match range {
+        .Some(r) => std.f64.max(r.start - minor, 0.0),
+        .None => 0.0,
+    }
+    let end = match range {
+        .Some(r) => std.f64.min(last, r.end + minor),
+        .None => last,
+    }
+    let ticks: Vec<RulerTick> = []
+    let initial = std.f64.max((first / minor - 1e-9).floor(), 0.0)
+    let index: i64 = initial.to_i64()
+    loop {
+        if ticks.len() >= 5000 {
+            break
+        }
+        let raw = index.to_f64() * minor
+        if raw > end + 1e-9 {
+            break
+        }
+        let time = tl_round_time(raw)
+        let is_major = index % 5 == 0
+        let label: Option<str> = if is_major { .Some(format_ruler_time(time, digits)) } else { .None }
+        ticks.push(RulerTick { time, major: is_major, label })
+        index += 1
+    }
+    ticks
+}
+
+pub fn timeline_width(duration: f64, pixels_per_second: f64) -> f64 {
+    std.f64.max(time_to_x(duration, pixels_per_second) + 240.0, 640.0)
+}
+
+pub fn visible_time_range(
+    scroll_left: f64,
+    viewport_width: f64,
+    pixels_per_second: f64,
+    label_width: f64,
+    overscan_px: f64,
+) -> TimeRange {
+    if viewport_width <= 0.0 {
+        return TimeRange { start: 0.0, end: std.f64.INFINITY }
+    }
+    let pps = std.f64.max(pixels_per_second, std.f64.EPSILON)
+    TimeRange {
+        start: std.f64.max(scroll_left - label_width - overscan_px, 0.0) / pps,
+        end: std.f64.max(scroll_left + viewport_width - label_width + overscan_px, 0.0) / pps,
+    }
+}
+
+pub fn clip_intersects_range(start: f64, duration: f64, range: TimeRange) -> bool {
+    start + duration >= range.start && start <= range.end
+}
+
+// -- layout -----------------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum TimelineDensityName {
+    Normal,
+    Compact,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct TrackHeight {
+    pub video: f64 = 0.0
+    pub audio: f64 = 0.0
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct TimelineDensity {
+    pub name: TimelineDensityName
+    pub track_height: TrackHeight
+    pub effects_lane: f64 = 0.0
+    pub top_strip: f64 = 0.0
+    pub divider: f64 = 0.0
+    pub bottom_strip: f64 = 0.0
+    pub captions_lane: f64 = 0.0
+    pub add_strip: f64 = 0.0
+}
+
+pub fn density_metrics(name: TimelineDensityName) -> TimelineDensity {
+    let normal = name == TimelineDensityName.Normal
+    let track_height = if normal {
+        TrackHeight { video: 48.0, audio: 38.0 }
+    } else {
+        TrackHeight { video: 42.0, audio: 34.0 }
+    }
+    TimelineDensity {
+        name,
+        track_height,
+        effects_lane: EFFECTS_LANE_HEIGHT,
+        top_strip: if normal { TOP_STRIP_HEIGHT } else { 18.0 },
+        divider: DIVIDER_HEIGHT,
+        bottom_strip: if normal { BOTTOM_STRIP_HEIGHT } else { 16.0 },
+        captions_lane: CAPTIONS_LANE_HEIGHT,
+        add_strip: ADD_STRIP_HEIGHT,
+    }
+}
+
+pub fn timeline_density(viewport_height: f64) -> TimelineDensityName {
+    if viewport_height.is_finite() && viewport_height < COMPACT_VIEWPORT_HEIGHT {
+        TimelineDensityName.Compact
+    } else {
+        TimelineDensityName.Normal
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct TimelineLaneVisibility {
+    pub effects: Option<bool> = .None
+    pub captions: Option<bool> = .None
+}
+
+pub fn TimelineLaneVisibility.default() -> TimelineLaneVisibility {
+    TimelineLaneVisibility { effects: .None, captions: .None }
+}
+
+pub struct TrackLayoutRow {
+    pub track_id: str = ""
+    pub kind: sf_core.TrackKind = sf_core.TrackKind.Video
+    pub top: f64 = 0.0
+    pub height: f64 = 0.0
+}
+
+pub struct TrackLayout {
+    pub rows: Vec<TrackLayoutRow> = []
+    pub effects_top: f64 = 0.0
+    pub effects_height: f64 = 0.0
+    pub effects_collapsed: bool = false
+    pub video_strip_top: f64 = 0.0
+    pub video_top: f64 = 0.0
+    pub video_height: f64 = 0.0
+    pub divider_top: f64 = 0.0
+    pub audio_top: f64 = 0.0
+    pub audio_height: f64 = 0.0
+    pub bottom_top: f64 = 0.0
+    pub captions_top: f64 = 0.0
+    pub captions_height: f64 = 0.0
+    pub captions_collapsed: bool = false
+    pub total_height: f64 = 0.0
+}
+
+pub fn layout_tracks(
+    tracks: [sf_core.Track],
+    density: TimelineDensityName,
+    visibility: TimelineLaneVisibility,
+) -> TrackLayout {
+    let m = density_metrics(density)
+    let rows: Vec<TrackLayoutRow> = []
+    let y: f64 = 0.0
+    let effects_collapsed = visibility.effects == .Some(false)
+    let effects_height = if effects_collapsed { m.add_strip } else { m.effects_lane }
+    y += effects_height
+    let video_strip_top = y
+    y += m.top_strip
+    let video_top = y
+    for track in tracks {
+        if track.kind == sf_core.TrackKind.Video {
+            rows.push(TrackLayoutRow {
+                track_id: track.id.clone(),
+                kind: sf_core.TrackKind.Video,
+                top: y,
+                height: m.track_height.video,
+            })
+            y += m.track_height.video
+        }
+    }
+    let video_height = y - video_top
+    let divider_top = y
+    y += m.divider
+    let audio_top = y
+    for track in tracks {
+        if track.kind == sf_core.TrackKind.Audio {
+            rows.push(TrackLayoutRow {
+                track_id: track.id.clone(),
+                kind: sf_core.TrackKind.Audio,
+                top: y,
+                height: m.track_height.audio,
+            })
+            y += m.track_height.audio
+        }
+    }
+    let audio_height = y - audio_top
+    let bottom_top = y
+    y += m.bottom_strip
+    let captions_top = y
+    let captions_collapsed = visibility.captions == .Some(false)
+    let captions_height = if captions_collapsed { m.add_strip } else { m.captions_lane }
+    y += captions_height
+    TrackLayout {
+        rows,
+        effects_top: 0.0,
+        effects_height,
+        effects_collapsed,
+        video_strip_top,
+        video_top,
+        video_height,
+        divider_top,
+        audio_top,
+        audio_height,
+        bottom_top,
+        captions_top,
+        captions_height,
+        captions_collapsed,
+        total_height: y,
+    }
+}
+
+pub fn default_timeline_panel_height(
+    tracks: [sf_core.Track],
+    density: TimelineDensityName,
+    visibility: TimelineLaneVisibility,
+    viewport_height: f64,
+) -> f64 {
+    let m = density_metrics(density)
+    let video_count: u64 = 0
+    let audio_count: u64 = 0
+    for track in tracks {
+        if track.kind == sf_core.TrackKind.Video {
+            video_count += 1
+        } else {
+            audio_count += 1
+        }
+    }
+    let effects = if visibility.effects == .Some(false) { m.add_strip } else { m.effects_lane }
+    let captions = if visibility.captions == .Some(false) { m.add_strip } else { m.captions_lane }
+    let total = effects + m.top_strip + video_count.to_f64() * m.track_height.video + m.divider + audio_count.to_f64() * m.track_height.audio + m.bottom_strip + captions
+    let content = TIMELINE_TOOLBAR_HEIGHT + RULER_HEIGHT + total + 2.0
+    let tall = std.f64.min(
+        TIMELINE_PANEL_MAX,
+        std.f64.max(TIMELINE_PANEL_MIN, tl_finite(viewport_height, 900.0) - 260.0),
+    )
+    let bounded = std.f64.min(tall, std.f64.max(content, TIMELINE_PANEL_MIN))
+    tl_js_round(bounded)
+}
+
+pub fn is_row_visible(top: f64, height: f64, view_top: f64, view_bottom: f64, overscan: f64) -> bool {
+    top - overscan < view_bottom && top + height + overscan > view_top
+}
+
+// -- snapping ---------------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "kebab-case")
+pub enum SnapKind {
+    Playhead,
+    ClipStart,
+    ClipEnd,
+    TimelineStart,
+    Grid,
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SnapTarget {
+    pub time: f64 = 0.0
+    pub kind: SnapKind = SnapKind.TimelineStart
+    @std.Json(omit_empty)
+    pub clip_id: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SnapResult {
+    pub time: f64 = 0.0
+    pub target: Option<SnapTarget> = .None
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct MoveSnapResult {
+    pub start: f64 = 0.0
+    pub guide: Option<f64> = .None
+    pub target: Option<SnapTarget> = .None
+}
+
+priv fn tl_snap_target(time: f64, kind: SnapKind, clip_id: Option<str>) -> SnapTarget {
+    SnapTarget { time, kind, clip_id: clip_id.clone() }
+}
+
+priv fn tl_grid_target(time: f64) -> SnapTarget {
+    tl_snap_target(time, SnapKind.Grid, .None)
+}
+
+pub fn nearest_grid_time(time: f64, grid_step: f64) -> Option<f64> {
+    if time.is_finite() && grid_step.is_finite() && grid_step > 0.0 {
+        .Some(std.f64.max(tl_js_round(time / grid_step) * grid_step, 0.0))
+    } else {
+        .None
+    }
+}
+
+pub fn snap_time(
+    time: f64,
+    targets: [SnapTarget],
+    threshold: f64,
+    grid_step: Option<f64>,
+) -> SnapResult {
+    let best: Option<SnapTarget> = .None
+    let best_delta = threshold
+    match grid_step {
+        .Some(step) => match nearest_grid_time(time, step) {
+            .Some(grid) => {
+                let delta = (time - grid).abs()
+                if delta <= best_delta {
+                    best_delta = delta
+                    best = .Some(tl_grid_target(grid))
+                }
+            }
+            .None => {}
+        },
+        .None => {}
+    }
+    for target in targets {
+        let delta = (time - target.time).abs()
+        if delta <= best_delta {
+            best_delta = delta
+            best = .Some(target.clone())
+        }
+    }
+    match best {
+        .Some(t) => SnapResult { time: t.time, target: .Some(t) },
+        .None => SnapResult { time, target: .None },
+    }
+}
+
+pub fn snap_move(
+    start: f64,
+    duration: f64,
+    targets: [SnapTarget],
+    threshold: f64,
+    grid_step: Option<f64>,
+) -> MoveSnapResult {
+    let best_start = start
+    let best_guide: Option<f64> = .None
+    let best_target: Option<SnapTarget> = .None
+    let best_delta = threshold
+    match grid_step {
+        .Some(step) => {
+            if nearest_grid_time(start, step) is .Some(g) {
+                let d = (g - start).abs()
+                if d <= best_delta {
+                    best_delta = d
+                    best_start = g
+                    best_guide = .Some(g)
+                    best_target = .Some(tl_grid_target(g))
+                }
+            }
+            if nearest_grid_time(start + duration, step) is .Some(g) {
+                let d = (g - duration - start).abs()
+                if d <= best_delta {
+                    best_delta = d
+                    best_start = g - duration
+                    best_guide = .Some(g)
+                    best_target = .Some(tl_grid_target(g))
+                }
+            }
+        }
+        .None => {}
+    }
+    for target in targets {
+        let d0 = (start - target.time).abs()
+        if d0 <= best_delta {
+            best_delta = d0
+            best_start = target.time
+            best_guide = .Some(target.time)
+            best_target = .Some(target.clone())
+        }
+        let d1 = (start + duration - target.time).abs()
+        if d1 <= best_delta {
+            best_delta = d1
+            best_start = target.time - duration
+            best_guide = .Some(target.time)
+            best_target = .Some(target.clone())
+        }
+    }
+    let clamped = std.f64.max(best_start, 0.0)
+    let guide: Option<f64> = if (clamped - best_start).abs() < 1e-9 { best_guide } else { .None }
+    MoveSnapResult { start: clamped, guide, target: best_target }
+}
+
+pub fn collect_snap_targets(
+    project: sf_core.Project,
+    exclude: [str],
+    playhead_time: f64,
+) -> Vec<SnapTarget> {
+    let targets: Vec<SnapTarget> = []
+    targets.push(tl_snap_target(0.0, SnapKind.TimelineStart, .None))
+    if playhead_time.is_finite() && playhead_time >= 0.0 {
+        targets.push(tl_snap_target(playhead_time, SnapKind.Playhead, .None))
+    }
+    for track in project.tracks {
+        for clip in track.clips {
+            let excluded = false
+            for id in exclude {
+                if id == clip.id {
+                    excluded = true
+                }
+            }
+            if !excluded {
+                targets.push(tl_snap_target(clip.start, SnapKind.ClipStart, .Some(clip.id.clone())))
+                targets.push(tl_snap_target(clip.start + clip.duration, SnapKind.ClipEnd, .Some(clip.id.clone())))
+            }
+        }
+    }
+    targets.sort_by { a, b =>
+        if a.time < b.time { std.Ordering.Less } else if a.time > b.time { std.Ordering.Greater } else { std.Ordering.Equal }
+    }
+    targets
+}
+
+pub fn snap_edge(
+    time: f64,
+    targets: [SnapTarget],
+    threshold: f64,
+    grid_step: Option<f64>,
+) -> SnapResult {
+    snap_time(time, targets, threshold, grid_step)
+}
+
+// -- segments ---------------------------------------------------------------------------------
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct TimeSegment {
+    pub id: str = ""
+    pub start: f64 = 0.0
+    pub end: f64 = 0.0
+}
+
+pub fn hit_test_segment(segments: [TimeSegment], time: f64) -> Option<str> {
+    if !time.is_finite() {
+        return .None
+    }
+    let n = segments.len()
+    if n == 0 {
+        return .None
+    }
+    let i = n
+    while i > 0 {
+        i -= 1
+        let s = segments[i]
+        if time >= s.start && time < s.end {
+            return .Some(s.id.clone())
+        }
+    }
+    .None
+}
+
+pub fn hit_test_segment_at_x(segments: [TimeSegment], x: f64, pixels_per_second: f64) -> Option<str> {
+    hit_test_segment(segments, x_to_time(x, pixels_per_second))
+}
+
+@derive(Copy, Eq, Show)
+pub struct ViewportSample {
+    pub scroll_left: f64 = 0.0
+    pub scroll_top: f64 = 0.0
+    pub width: f64 = 0.0
+    pub height: f64 = 0.0
+}
+
+pub fn viewport_needs_refresh(
+    previous: ViewportSample,
+    next: ViewportSample,
+    threshold: f64,
+) -> bool {
+    previous.width != next.width ||
+    previous.height != next.height ||
+    (previous.scroll_left - next.scroll_left).abs() >= threshold ||
+    (previous.scroll_top - next.scroll_top).abs() >= threshold
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct CrossfadeMark {
+    pub left_clip_id: str = ""
+    pub right_clip_id: str = ""
+    pub time: f64 = 0.0
+    pub crossfade: f64 = 0.0
+}
+
+pub fn find_crossfades(clips: [sf_core.Clip], tolerance: f64) -> Vec<CrossfadeMark> {
+    let sorted: Vec<sf_core.Clip> = []
+    for clip in clips {
+        sorted.push(clip.clone())
+    }
+    sorted.sort_by { a, b =>
+        if a.start < b.start { std.Ordering.Less } else if a.start > b.start { std.Ordering.Greater } else { std.Ordering.Equal }
+    }
+    let marks: Vec<CrossfadeMark> = []
+    if sorted.len() < 2 {
+        return marks
+    }
+    for i in 0..(sorted.len() - 1) {
+        let prev = sorted[i]
+        let next = sorted[i + 1]
+        let boundary = prev.start + prev.duration
+        let cf = next.crossfade ?? 0.0
+        if cf > 0.0 {
+            marks.push(CrossfadeMark {
+                left_clip_id: prev.id.clone(),
+                right_clip_id: next.id.clone(),
+                time: next.start + cf / 2.0,
+                crossfade: cf,
+            })
+        } else if (boundary - next.start).abs() <= tolerance {
+            marks.push(CrossfadeMark {
+                left_clip_id: prev.id.clone(),
+                right_clip_id: next.id.clone(),
+                time: boundary,
+                crossfade: 0.0,
+            })
+        }
+    }
+    marks
+}
+
+pub fn anchored_scroll_left(
+    time_at_cursor: f64,
+    next_pps: f64,
+    cursor_offset_px: f64,
+    label_width: f64,
+) -> f64 {
+    std.f64.max(time_at_cursor * next_pps + label_width - cursor_offset_px, 0.0)
+}
+
+pub fn time_at_cursor(
+    scroll_left: f64,
+    cursor_offset_px: f64,
+    pixels_per_second: f64,
+    label_width: f64,
+) -> f64 {
+    std.f64.max((scroll_left + cursor_offset_px - label_width) / pixels_per_second, 0.0)
+}
+
+pub fn clamp_fade(value: f64, duration: f64, other_fade: f64) -> f64 {
+    if value.is_finite() {
+        tl_clamp(value, 0.0, std.f64.max(duration - std.f64.max(other_fade, 0.0), 0.0))
+    } else {
+        0.0
+    }
+}
+
+pub fn synthetic_peaks(seed_key: str, count: f64) -> Vec<f64> {
+    let n = std.f64.max(count.floor().to_i64().to_f64(), 1.0).to_u64()
+    let seed: u32 = 2166136261
+    // UTF-16 code units: for BMP code points one unit, otherwise surrogate pair.
+    for c in seed_key.chars() {
+        if c <= 0xffff {
+            seed ^= c
+            seed = seed.wrapping_mul(16777619)
+        } else {
+            let v = c - 0x10000
+            let hi = 0xd800 + ((v >> 10) & 0x3ff)
+            let lo = 0xdc00 + (v & 0x3ff)
+            seed ^= hi
+            seed = seed.wrapping_mul(16777619)
+            seed ^= lo
+            seed = seed.wrapping_mul(16777619)
+        }
+    }
+    let out: Vec<f64> = []
+    for i in 0..n {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223)
+        let noise = ((seed >> 8) & 255).to_f64() / 255.0
+        let phase = i.to_f64() / n.to_f64() * std.f64.PI * 7.0 + 0.4
+        let envelope = 0.12 + 0.72 * phase.sin().abs() * (0.6 + 0.4 * noise)
+        let peak = std.f64.min(envelope + if noise > 0.86 { 0.22 } else { 0.0 }, 1.0)
+        out.push(peak)
+    }
+    out
+}
+
+pub fn peaks_from_min_max(peaks: [f64]) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let pairs = peaks.len() / 2
+    for i in 0..pairs {
+        let a = peaks[i * 2].abs()
+        let b = peaks[i * 2 + 1].abs()
+        out.push(std.f64.min(std.f64.max(a, b), 1.0))
+    }
+    out
+}

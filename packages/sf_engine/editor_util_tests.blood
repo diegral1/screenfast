@@ -1,0 +1,305 @@
+namespace sf_engine.editor_util_tests
+
+priv fn maybe_number(value: std.json.Value, key: str) -> f64 {
+    let found = sf_engine.golden.field_or(value, key)
+    if found.is_null() {
+        std.f64.NAN
+    } else {
+        sf_engine.golden.number(found, 0.0)
+    }
+}
+
+priv fn rect_from_value(value: std.json.Value) -> sf_engine.editor_util.Rect {
+    sf_engine.editor_util.Rect {
+        x: maybe_number(value, "x"),
+        y: maybe_number(value, "y"),
+        width: maybe_number(value, "width"),
+        height: maybe_number(value, "height"),
+    }
+}
+
+priv fn size_from_value(value: std.json.Value) -> sf_engine.editor_util.Size {
+    sf_engine.editor_util.Size {
+        width: maybe_number(value, "width"),
+        height: maybe_number(value, "height"),
+    }
+}
+
+priv fn viewport_from_value(value: std.json.Value) -> sf_engine.editor_util.Viewport {
+    sf_engine.editor_util.Viewport {
+        offset_x: maybe_number(value, "offsetX"),
+        offset_y: maybe_number(value, "offsetY"),
+        scale: maybe_number(value, "scale"),
+    }
+}
+
+test "editor timecode golden cases" {
+    provide { std.sys.Host } {
+        let fixture = sf_engine.golden.load_fixture("timeline-timecode")?
+        assert fixture.len() == 3
+
+        let timecode_case = sf_engine.golden.find_case(fixture, "formatTimecode")
+            ?? std.json.Value.Null
+        let timecode_input = sf_engine.golden.field_or(timecode_case, "input")
+        let timecode_actual: Vec<str> = []
+        for i in 0..timecode_input.len() {
+            let row = sf_engine.golden.at_or(timecode_input, i)
+            let seconds_value = sf_engine.golden.at_or(row, 0)
+            let seconds = if seconds_value.is_null() {
+                std.f64.NAN
+            } else {
+                sf_engine.golden.number(seconds_value, 0.0)
+            }
+            let fps_value = sf_engine.golden.at_or(row, 1)
+            let fps: Option<f64> = if fps_value.is_null() {
+                .None
+            } else {
+                .Some(sf_engine.golden.number(fps_value, 0.0))
+            }
+            timecode_actual.push(sf_engine.editor_util.format_timecode(seconds, fps))
+        }
+        sf_engine.golden.check_json(
+            "timecode.format",
+            sf_engine.golden.to_json_value(timecode_actual),
+            sf_engine.golden.field_or(timecode_case, "output"),
+        )
+
+        let ruler_case = sf_engine.golden.find_case(fixture, "formatRulerTime")
+            ?? std.json.Value.Null
+        let ruler_input = sf_engine.golden.field_or(ruler_case, "input")
+        let ruler_actual: Vec<str> = []
+        for i in 0..ruler_input.len() {
+            let row = sf_engine.golden.at_or(ruler_input, i)
+            let seconds = sf_engine.golden.number(sf_engine.golden.at_or(row, 0), 0.0)
+            let digits = sf_engine.golden.unsigned(sf_engine.golden.at_or(row, 1), 0)
+            ruler_actual.push(sf_engine.editor_util.format_ruler_time(seconds, digits))
+        }
+        sf_engine.golden.check_json(
+            "timecode.ruler",
+            sf_engine.golden.to_json_value(ruler_actual),
+            sf_engine.golden.field_or(ruler_case, "output"),
+        )
+
+        let duration_case = sf_engine.golden.find_case(fixture, "formatDuration")
+            ?? std.json.Value.Null
+        let duration_input = sf_engine.golden.field_or(duration_case, "input")
+        let duration_actual: Vec<str> = []
+        for i in 0..duration_input.len() {
+            duration_actual.push(sf_engine.editor_util.format_duration(
+                sf_engine.golden.number(sf_engine.golden.at_or(duration_input, i), 0.0),
+            ))
+        }
+        sf_engine.golden.check_json(
+            "timecode.duration",
+            sf_engine.golden.to_json_value(duration_actual),
+            sf_engine.golden.field_or(duration_case, "output"),
+        )
+    }
+}
+
+test "editor selection golden cases" {
+    provide { std.sys.Host } {
+        let fixture = sf_engine.golden.load_fixture("timeline-selection")?
+        assert fixture.len() == 1
+        let case = sf_engine.golden.at_or(fixture, 0)
+        let expected = sf_engine.golden.field_or(case, "output")
+        assert expected.len() == 5
+
+        let store = sf_engine.editor_util.TimelineSelectionStore.new()
+        let id = store.subscribe()
+        let events: Vec<std.json.Value> = []
+        events.push(sf_engine.golden.parse_json("{\"action\":\"subscribe\"}"))
+
+        let zoom = sf_engine.editor_util.TimelineSelection.Zoom { id: "zoom-1" }
+        store.set(.Some(zoom))
+        events.push(sf_engine.golden.parse_json(
+            "{\"action\":\"set zoom\",\"value\":${std.json.encode(store.get())},\"notifications\":${store.notification_count()}}",
+        ))
+
+        let same = sf_engine.editor_util.TimelineSelection.Zoom { id: "zoom-1" }
+        store.set(.Some(same))
+        events.push(sf_engine.golden.parse_json(
+            "{\"action\":\"set same\",\"value\":${std.json.encode(store.get())},\"notifications\":${store.notification_count()}}",
+        ))
+
+        let caption = sf_engine.editor_util.TimelineSelection.Caption { id: "caption-1" }
+        store.set(.Some(caption))
+        events.push(sf_engine.golden.parse_json(
+            "{\"action\":\"set caption\",\"value\":${std.json.encode(store.get())},\"notifications\":${store.notification_count()}}",
+        ))
+
+        store.unsubscribe(id)
+        store.set(.None)
+        events.push(sf_engine.golden.parse_json(
+            "{\"action\":\"set null after unsubscribe\",\"value\":${std.json.encode(store.get())},\"notifications\":${store.notification_count()}}",
+        ))
+        store.set(.None)
+
+        assert events.len() == expected.len()
+        for i in 0..events.len() {
+            sf_engine.golden.check_json(
+                "selection[${i}]",
+                events[i],
+                sf_engine.golden.at_or(expected, i),
+            )
+        }
+        assert store.listener_count() == 0
+    }
+}
+
+test "editor preview viewport golden cases" {
+    provide { std.sys.Host } {
+        let fixture = sf_engine.golden.load_fixture("preview-viewport")?
+        assert fixture.len() == 6
+
+        let project_case = sf_engine.golden.find_case(fixture, "fitProject")
+            ?? std.json.Value.Null
+        let project_input = sf_engine.golden.field_or(project_case, "input")
+        let project_actual: Vec<sf_engine.editor_util.Viewport> = []
+        for i in 0..project_input.len() {
+            let row = sf_engine.golden.at_or(project_input, i)
+            project_actual.push(sf_engine.editor_util.fit_project(
+                sf_engine.golden.number(sf_engine.golden.at_or(row, 0), 0.0),
+                sf_engine.golden.number(sf_engine.golden.at_or(row, 1), 0.0),
+                sf_engine.golden.number(sf_engine.golden.at_or(row, 2), 0.0),
+                sf_engine.golden.number(sf_engine.golden.at_or(row, 3), 0.0),
+                sf_engine.golden.number(sf_engine.golden.at_or(row, 4), 0.0),
+            ))
+        }
+        sf_engine.golden.check_json(
+            "viewport.fitProject",
+            sf_engine.golden.to_json_value(project_actual),
+            sf_engine.golden.field_or(project_case, "output"),
+        )
+
+        let fit_case = sf_engine.golden.find_case(fixture, "fitViewport")
+            ?? std.json.Value.Null
+        let fit_input = sf_engine.golden.field_or(fit_case, "input")
+        let fit_actual: Vec<sf_engine.editor_util.Viewport> = []
+        for i in 0..fit_input.len() {
+            let entry = sf_engine.golden.at_or(fit_input, i)
+            let canvas = size_from_value(sf_engine.golden.field_or(entry, "canvas"))
+            let box_size = size_from_value(sf_engine.golden.field_or(entry, "box"))
+            let padding = maybe_number(entry, "padding")
+            let content_value = sf_engine.golden.field_or(entry, "content")
+            let content: Option<sf_engine.editor_util.Rect> = if content_value.is_null() {
+                .None
+            } else {
+                .Some(rect_from_value(content_value))
+            }
+            fit_actual.push(sf_engine.editor_util.fit_viewport(
+                canvas,
+                box_size,
+                padding,
+                content,
+            ))
+        }
+        sf_engine.golden.check_json(
+            "viewport.fitViewport",
+            sf_engine.golden.to_json_value(fit_actual),
+            sf_engine.golden.field_or(fit_case, "output"),
+        )
+
+        let content_case = sf_engine.golden.find_case(fixture, "contentFit")
+            ?? std.json.Value.Null
+        let content_input = sf_engine.golden.field_or(content_case, "input")
+        let content_rect = rect_from_value(sf_engine.golden.field_or(content_input, "content"))
+        let content_fit = sf_engine.editor_util.fit_viewport(
+            sf_engine.editor_util.Size { width: 1920.0, height: 1080.0 },
+            sf_engine.editor_util.Size { width: 1000.0, height: 700.0 },
+            0.0,
+            .Some(content_rect),
+        )
+        sf_engine.golden.check_json(
+            "viewport.contentFit",
+            sf_engine.golden.to_json_value(content_fit),
+            sf_engine.golden.field_or(content_case, "output"),
+        )
+
+        let write_case = sf_engine.golden.find_case(fixture, "writeFitViewport")
+            ?? std.json.Value.Null
+        let write_input = sf_engine.golden.field_or(write_case, "input")
+        let write_box = sf_engine.golden.field_or(write_input, "box")
+        let write_padding = sf_engine.golden.number(
+            sf_engine.golden.field_or(write_input, "padding"),
+            0.0,
+        )
+        let wide = sf_engine.editor_util.Rect {
+            x: -100.0,
+            y: -100.0,
+            width: 2120.0,
+            height: 1280.0,
+        }
+        let out = sf_engine.editor_util.Viewport {
+            offset_x: 0.0,
+            offset_y: 0.0,
+            scale: 1.0,
+        }
+        sf_engine.editor_util.write_fit_viewport(
+            mut out,
+            1920.0,
+            1080.0,
+            sf_engine.golden.number(sf_engine.golden.at_or(write_box, 0), 0.0),
+            sf_engine.golden.number(sf_engine.golden.at_or(write_box, 1), 0.0),
+            write_padding,
+            .Some(wide),
+        )
+        sf_engine.golden.check_json(
+            "viewport.writeFit",
+            sf_engine.golden.to_json_value(out),
+            sf_engine.golden.field_or(write_case, "output"),
+        )
+
+        let rect_case = sf_engine.golden.find_case(fixture, "largestRect")
+            ?? std.json.Value.Null
+        let rect_input = sf_engine.golden.field_or(rect_case, "input")
+        let rect_actual: Vec<Option<sf_engine.editor_util.Rect>> = []
+        for i in 0..rect_input.len() {
+            let list = sf_engine.golden.at_or(rect_input, i)
+            let rects: Vec<sf_engine.editor_util.Rect> = []
+            for j in 0..list.len() {
+                rects.push(rect_from_value(sf_engine.golden.at_or(list, j)))
+            }
+            rect_actual.push(sf_engine.editor_util.largest_rect(rects))
+        }
+        sf_engine.golden.check_json(
+            "viewport.largestRect",
+            sf_engine.golden.to_json_value(rect_actual),
+            sf_engine.golden.field_or(rect_case, "output"),
+        )
+
+        let map_case = sf_engine.golden.find_case(fixture, "mapping")
+            ?? std.json.Value.Null
+        let map_input = sf_engine.golden.field_or(map_case, "input")
+        let map_output = sf_engine.golden.field_or(map_case, "output")
+        let viewport = sf_engine.editor_util.Viewport {
+            offset_x: sf_engine.golden.number(
+                sf_engine.golden.field_or(sf_engine.golden.field_or(map_input, "viewport"), "offsetX"),
+                0.0,
+            ),
+            offset_y: sf_engine.golden.number(
+                sf_engine.golden.field_or(sf_engine.golden.field_or(map_input, "viewport"), "offsetY"),
+                0.0,
+            ),
+            scale: sf_engine.golden.number(
+                sf_engine.golden.field_or(sf_engine.golden.field_or(map_input, "viewport"), "scale"),
+                0.0,
+            ),
+        }
+        let point = sf_engine.golden.field_or(map_input, "point")
+        let point_x = sf_engine.golden.number(sf_engine.golden.at_or(point, 0), 0.0)
+        let point_y = sf_engine.golden.number(sf_engine.golden.at_or(point, 1), 0.0)
+        let view_point = sf_engine.editor_util.world_to_viewport(viewport, point_x, point_y)
+        let world_point = sf_engine.editor_util.viewport_to_world(viewport, view_point.x, view_point.y)
+        sf_engine.golden.check_json(
+            "viewport.worldToViewport",
+            sf_engine.golden.to_json_value(view_point),
+            sf_engine.golden.field_or(map_output, "worldToViewport"),
+        )
+        sf_engine.golden.check_json(
+            "viewport.viewportToWorld",
+            sf_engine.golden.to_json_value(world_point),
+            sf_engine.golden.field_or(map_output, "viewportToWorld"),
+        )
+    }
+}

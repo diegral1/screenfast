@@ -1,9 +1,0 @@
-[net]
-# Rune is a git dependency; the CLI fetch path is more reliable on CI.
-git-fetch-with-cli = true
-
-[build]
-incremental = true
-
-[alias]
-xtask = "run --quiet --package xtask --"

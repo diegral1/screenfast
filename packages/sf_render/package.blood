@@ -1,0 +1,25 @@
+Package {
+    name: "sf_render"
+    caps: [.Fs, .Env]
+    test_caps: [.Fs, .Env]
+    deps: [
+        Dep { name: "sf_core" }
+        Dep { name: "sf_engine" }
+    ]
+    ffi: .Some { value: Ffi {
+        symbols: ["sf_gpu_*"]
+        linux: Link {
+            c_sources: ["c/sf_wgpu.c"]
+            include_dirs: ["c", "vendor/include"]
+            c_flags: ["-std=c23", "-O3"]
+            libs: ["m", "dl", "pthread"]
+        }
+        macos: Link {
+            c_sources: ["c/sf_wgpu.c"]
+            include_dirs: ["c", "vendor/include"]
+            c_flags: ["-std=c23", "-O3"]
+            libs: ["m"]
+            frameworks: ["Metal", "QuartzCore", "Foundation"]
+        }
+    } }
+}

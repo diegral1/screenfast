@@ -1,0 +1,29 @@
+Package {
+    name: "sf_app"
+    entry: "sf_app.main"
+    caps: [.Fs, .Net, .Process, .Clock, .Env, .Stdio, .Scheduler]
+    test_caps: [.Fs, .Net, .Process, .Clock, .Env, .Stdio, .Scheduler]
+    deps: [
+        Dep { name: "sf_core" }
+        Dep { name: "sf_engine" }
+        Dep { name: "sf_storage", caps: [.Fs, .Clock, .Env] }
+        Dep { name: "sf_media", caps: [.Fs, .Process, .Clock, .Scheduler, .Env], allow_ffi: true }
+        Dep { name: "sf_render", caps: [.Fs, .Env], allow_ffi: true }
+        Dep { name: "sf_io", caps: [.Fs, .Net, .Process, .Clock, .Env, .Scheduler], allow_ffi: true }
+    ]
+    ffi: .Some { value: Ffi {
+        symbols: ["sf_win_*"]
+        linux: Link {
+            c_sources: ["c/sf_window.c"]
+            include_dirs: ["c"]
+            c_flags: ["-std=c23", "-O3", "-I/usr/include/freetype2"]
+            libs: ["X11", "freetype", "m", "dl", "pthread"]
+        }
+        macos: Link {
+            c_sources: ["c/sf_window.c"]
+            include_dirs: ["c"]
+            c_flags: ["-std=c23", "-O3"]
+            libs: ["m"]
+        }
+    } }
+}

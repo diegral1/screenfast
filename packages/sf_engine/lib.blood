@@ -1,0 +1,2 @@
+namespace sf_engine
+pub fn engine_version() -> str { sf_core.VERSION }

@@ -1,0 +1,314 @@
+namespace sf_engine.scene
+
+/// Upper bound on blur passes per rendered frame; excess blocks are skipped.
+pub const MAX_BLUR_BLOCKS: u64 = 8
+
+pub const DEFAULT_BLUR_FEATHER: f64 = 0.08
+
+/// Default corner radius as a fraction of the block's short side.
+pub const DEFAULT_BLUR_RADIUS: f64 = 0.22
+
+pub const DEFAULT_BLUR_FADE: f64 = 0.0
+
+/// Smallest authored block extent, as a fraction of the canvas.
+pub const MIN_BLUR_SIZE: f64 = 0.005
+
+/// Largest authored block extent, as a fraction of the canvas.
+pub const MAX_BLUR_SIZE: f64 = 2.0
+
+/// Fields used to create or normalize a blur block; missing fields fall back to defaults.
+@derive(Eq, Show)
+pub struct BlurBlockInit {
+    pub id: Option<str> = .None,
+    pub start: Option<f64> = .None,
+    pub duration: Option<f64> = .None,
+    pub x: Option<f64> = .None,
+    pub y: Option<f64> = .None,
+    pub width: Option<f64> = .None,
+    pub height: Option<f64> = .None,
+    pub rotation: Option<f64> = .None,
+    pub strength: Option<f64> = .None,
+    pub feather: Option<f64> = .None,
+    pub radius: Option<f64> = .None,
+    pub follow: Option<sf_core.BlurFollowMode> = .None,
+    pub fade: Option<f64> = .None,
+}
+
+pub fn BlurBlockInit.default() -> BlurBlockInit {
+    BlurBlockInit {
+        id: .None,
+        start: .None,
+        duration: .None,
+        x: .None,
+        y: .None,
+        width: .None,
+        height: .None,
+        rotation: .None,
+        strength: .None,
+        feather: .None,
+        radius: .None,
+        follow: .None,
+        fade: .None,
+    }
+}
+
+/// Starts from an existing block so callers can patch single fields.
+pub fn BlurBlockInit.from_block(block: sf_core.BlurBlock) -> BlurBlockInit {
+    BlurBlockInit {
+        id: .Some(block.id.clone()),
+        start: .Some(block.start),
+        duration: .Some(block.duration),
+        x: .Some(block.x),
+        y: .Some(block.y),
+        width: .Some(block.width),
+        height: .Some(block.height),
+        rotation: .Some(block.rotation),
+        strength: .Some(block.strength),
+        feather: .Some(block.feather),
+        radius: block.radius,
+        follow: .Some(block.follow),
+        fade: block.fade,
+    }
+}
+
+priv fn finite_opt(value: Option<f64>, fallback: f64) -> f64 {
+    match value {
+        .Some(v) if v.is_finite() => v,
+        _ => fallback,
+    }
+}
+
+priv fn finite_val(value: f64, fallback: f64) -> f64 {
+    if value.is_finite() { value } else { fallback }
+}
+
+/// Creates a fully populated block; unknown/NaN fields fall back to defaults (id fallback `"blur"`).
+pub fn create_blur_block(init: BlurBlockInit) -> sf_core.BlurBlock {
+    let id = match init.id {
+        .Some(s) if !s.is_empty() => s.clone(),
+        _ => "blur",
+    }
+    sf_core.BlurBlock {
+        id,
+        start: std.f64.max(finite_opt(init.start, 0.0), 0.0),
+        duration: std.f64.max(finite_opt(init.duration, 3.0), 0.1),
+        x: clamp(finite_opt(init.x, 0.5), 0.0, 1.0),
+        y: clamp(finite_opt(init.y, 0.5), 0.0, 1.0),
+        width: clamp(finite_opt(init.width, 0.28), MIN_BLUR_SIZE, MAX_BLUR_SIZE),
+        height: clamp(finite_opt(init.height, 0.22), MIN_BLUR_SIZE, MAX_BLUR_SIZE),
+        rotation: finite_opt(init.rotation, 0.0),
+        strength: clamp(finite_opt(init.strength, 0.85), 0.0, 1.0),
+        feather: clamp(finite_opt(init.feather, DEFAULT_BLUR_FEATHER), 0.0, 0.5),
+        radius: .Some(clamp(finite_opt(init.radius, DEFAULT_BLUR_RADIUS), 0.0, 0.5)),
+        follow: init.follow ?? sf_core.BlurFollowMode.Fixed,
+        fade: .Some(clamp(finite_opt(init.fade, DEFAULT_BLUR_FADE), 0.0, 1.0)),
+        extra: Map.new(),
+    }
+}
+
+/// Clamps every field of an existing block without changing its identity.
+pub fn normalize_blur_block(block: sf_core.BlurBlock) -> sf_core.BlurBlock {
+    create_blur_block(BlurBlockInit.from_block(block))
+}
+
+/// Fade envelope of a block at `time` (active in `[start, start+duration)`, easing over `fade`).
+pub fn blur_weight_at(block: sf_core.BlurBlock, time: f64) -> f64 {
+    if !time.is_finite() {
+        return 0.0
+    }
+    let start = std.f64.max(finite_val(block.start, 0.0), 0.0)
+    let duration = std.f64.max(finite_val(block.duration, 0.0), 0.0)
+    let end = start + duration
+    if duration <= 0.0 || time < start || time >= end {
+        return 0.0
+    }
+    let fade = clamp(finite_opt(block.fade, DEFAULT_BLUR_FADE), 0.0, duration / 2.0)
+    if fade <= 1e-4 {
+        return 1.0
+    }
+    let fi = smoothstep(start, start + fade, time)
+    let fo = 1.0 - smoothstep(end - fade, end, time)
+    clamp(std.f64.min(fi, fo), 0.0, 1.0)
+}
+
+/// Where a blur block pulls its center from.
+@derive(Copy, Eq, Show)
+pub struct BlurContext {
+    pub width: f64 = 0.0,
+    pub height: f64 = 0.0,
+    pub cursor: Option<sf_core.Point> = .None,
+    pub zoom_focus: Option<sf_core.Point> = .None,
+}
+
+/// Center in normalized canvas coordinates (anchor unless follow data is present and finite).
+pub fn resolve_blur_follow(block: sf_core.BlurBlock, context: BlurContext) -> sf_core.Point {
+    let anchor = sf_core.Point.new(
+        clamp(finite_val(block.x, 0.5), 0.0, 1.0),
+        clamp(finite_val(block.y, 0.5), 0.0, 1.0),
+    )
+    let focus: Option<sf_core.Point> = match block.follow {
+        .Zoom => context.zoom_focus,
+        .Cursor => context.cursor,
+        .Fixed => .None,
+    }
+    match focus {
+        .Some(pt) if pt.x.is_finite() && pt.y.is_finite() => pt,
+        _ => anchor,
+    }
+}
+
+/// One resolved blur block in project-space geometry.
+@derive(Copy, Eq, Show)
+pub struct BlurSample {
+    pub active: bool = false,
+    pub opacity: f64 = 0.0,
+    pub center_x: f64 = 0.0,
+    pub center_y: f64 = 0.0,
+    pub half_width: f64 = 0.0,
+    pub half_height: f64 = 0.0,
+    pub rotation: f64 = 0.0,
+    pub radius: f64 = 0.0,
+    pub feather: f64 = 0.0,
+    pub strength: f64 = 0.0,
+}
+
+pub fn BlurSample.default() -> BlurSample {
+    BlurSample {
+        active: false,
+        opacity: 0.0,
+        center_x: 0.0,
+        center_y: 0.0,
+        half_width: 0.0,
+        half_height: 0.0,
+        rotation: 0.0,
+        radius: 0.0,
+        feather: 0.0,
+        strength: 0.0,
+    }
+}
+
+/// Resolves one block at `time` into project-space geometry, reusing `out`.
+pub fn write_blur_sample(
+    mut out: BlurSample,
+    block: sf_core.BlurBlock,
+    time: f64,
+    context: BlurContext,
+) {
+    out.active = false
+    out.opacity = 0.0
+    out.center_x = 0.0
+    out.center_y = 0.0
+    out.half_width = 0.0
+    out.half_height = 0.0
+    out.rotation = 0.0
+    out.radius = 0.0
+    out.feather = 0.0
+    out.strength = 0.0
+    let opacity = blur_weight_at(block, time)
+    let strength = clamp(finite_val(block.strength, 0.0), 0.0, 1.0)
+    if opacity <= 1e-4 || strength <= 1e-4 {
+        return
+    }
+    let cw = std.f64.max(finite_val(context.width, 1920.0), 1.0)
+    let ch = std.f64.max(finite_val(context.height, 1080.0), 1.0)
+    let width = clamp(finite_val(block.width, 0.28), MIN_BLUR_SIZE, MAX_BLUR_SIZE) * cw
+    let height = clamp(finite_val(block.height, 0.22), MIN_BLUR_SIZE, MAX_BLUR_SIZE) * ch
+    if width < 1.0 || height < 1.0 {
+        return
+    }
+    let follow = resolve_blur_follow(block, context)
+    let short_side = std.f64.min(width, height)
+    out.active = true
+    out.opacity = opacity
+    out.strength = strength
+    out.center_x = follow.x * cw
+    out.center_y = follow.y * ch
+    out.half_width = width / 2.0
+    out.half_height = height / 2.0
+    out.rotation = finite_val(block.rotation, 0.0) * std.f64.PI / 180.0
+    out.radius = clamp(finite_opt(block.radius, DEFAULT_BLUR_RADIUS), 0.0, 0.5) * short_side
+    out.feather = clamp(finite_val(block.feather, DEFAULT_BLUR_FEATHER), 0.0, 0.5) * short_side
+}
+
+/// Convenience wrapper around `write_blur_sample`.
+pub fn sample_blur_at(block: sf_core.BlurBlock, time: f64, context: BlurContext) -> BlurSample {
+    let out = BlurSample.default()
+    write_blur_sample(mut out, block, time, context)
+    out
+}
+
+/// Axis-aligned bounds of a rotated block, expanded by `padding` pixels.
+@derive(Copy, Eq, Show)
+pub struct BlurBounds {
+    pub x: f64 = 0.0,
+    pub y: f64 = 0.0,
+    pub width: f64 = 0.0,
+    pub height: f64 = 0.0,
+}
+
+pub fn BlurBounds.default() -> BlurBounds {
+    BlurBounds { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }
+}
+
+/// Writes the axis-aligned bounds of a rotated block, expanded by `padding` pixels.
+pub fn write_blur_bounds(
+    mut out: BlurBounds,
+    center_x: f64,
+    center_y: f64,
+    half_width: f64,
+    half_height: f64,
+    rotation: f64,
+    padding: f64,
+) {
+    let cos_v = std.f64.abs(std.f64.cos(rotation))
+    let sin_v = std.f64.abs(std.f64.sin(rotation))
+    let pad = if padding.is_finite() { std.f64.max(padding, 0.0) } else { 0.0 }
+    let extent_x = std.f64.abs(half_width) * cos_v + std.f64.abs(half_height) * sin_v + pad
+    let extent_y = std.f64.abs(half_width) * sin_v + std.f64.abs(half_height) * cos_v + pad
+    out.x = center_x - extent_x
+    out.y = center_y - extent_y
+    out.width = extent_x * 2.0
+    out.height = extent_y * 2.0
+}
+
+/// Options for `smooth_follow_point`.
+@derive(Copy, Eq, Show)
+pub struct SmoothFollowOptions {
+    pub step: f64 = 0.016666666666666666,
+    pub smoothing: f64 = 0.18,
+    pub taps: u64 = 8,
+}
+
+pub fn SmoothFollowOptions.default() -> SmoothFollowOptions {
+    SmoothFollowOptions { step: 1.0 / 60.0, smoothing: 0.18, taps: 8 }
+}
+
+/// Deterministic critically-damped approximation of a follow path (weighted average over recent frames).
+pub fn smooth_follow_point(
+    time: f64,
+    options: SmoothFollowOptions,
+    sample_target: (f64, mut sf_core.Point) -> (),
+) -> sf_core.Point {
+    let step = clamp(finite_val(options.step, 1.0 / 60.0), 1.0 / 240.0, 1.0)
+    let smoothing = std.f64.max(finite_val(options.smoothing, 0.18), 0.0)
+    let taps = std.num.min(std.num.max(options.taps, 1), 16)
+    let out = sf_core.Point.default()
+    if smoothing <= 1e-4 || taps <= 1 {
+        sample_target(time, mut out)
+        return out
+    }
+    let total = 0.0
+    for index in 0..taps {
+        let weight = std.f64.exp(-(index.to_f64() * step) / smoothing)
+        let target = sf_core.Point.default()
+        sample_target(time - index.to_f64() * step, mut target)
+        out.x = out.x + target.x * weight
+        out.y = out.y + target.y * weight
+        total = total + weight
+    }
+    if total > 0.0 {
+        out.x = out.x / total
+        out.y = out.y / total
+    }
+    out
+}

@@ -1,12 +1,14 @@
 #!/usr/bin/env sh
-# Fast local gate before anything leaves the machine: formatting, clippy, the pure-crate
-# tests and `cargo deny check`. The full workspace suite stays in CI.
-# Install with `cargo xtask install-hooks`. Skip once with EZDIT_SKIP_PRE_PUSH=1.
+# Fast local pre-push gate: typecheck, lint, and pure-package tests (<2s in Blood).
+# Skip once with SCREENFAST_SKIP_PRE_PUSH=1.
 set -eu
 
-if [ "${EZDIT_SKIP_PRE_PUSH:-}" = "1" ]; then
-	echo "ezdit: skipping pre-push checks (EZDIT_SKIP_PRE_PUSH=1)"
+if [ "${SCREENFAST_SKIP_PRE_PUSH:-}" = "1" ]; then
+	echo "screenfast: skipping pre-push checks"
 	exit 0
 fi
 
-exec cargo xtask verify --quick
+export PATH="$HOME/.blood/bin:$PATH"
+blood check
+blood lint
+blood test packages/sf_core packages/sf_engine

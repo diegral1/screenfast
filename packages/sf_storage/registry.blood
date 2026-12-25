@@ -1,0 +1,317 @@
+namespace sf_storage
+
+const FINGERPRINT_SAMPLE: u64 = 65536
+const FNV_OFFSET: u64 = 0xcbf29ce484222325
+const FNV_PRIME: u64 = 0x00000100000001b3
+
+priv fn hex_digit(n: u64) -> u8 {
+    let v = n & 0xf
+    if v < 10 {
+        '0' + v.to_u8()
+    } else {
+        'a' + (v - 10).to_u8()
+    }
+}
+
+priv fn format_hex_u64(value: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(16)
+    for shift in 0..16 {
+        let bits = (15 - shift) * 4
+        out.push_byte(hex_digit(value >> bits))
+    }
+    out.to_str() ?? "0000000000000000"
+}
+
+@overflow(wrap)
+priv fn hash_sample(bytes: [u8], file_len: u64, modified_ns: u64) -> str {
+    let h = FNV_OFFSET
+    for i in 0..bytes.len() {
+        h = (h ^ bytes[i].to_u64()) * FNV_PRIME
+    }
+    h = (h ^ file_len) * FNV_PRIME
+    h = h ^ modified_ns
+    format_hex_u64(h)
+}
+
+priv fn fingerprint_with_stat(path: str, stat: std.sys.Stat) -> str needs { std.sys.Fs } fails { StorageError } {
+    let fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    } catch {
+        err => fail StorageError.io(path, err),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let sample = std.bytes.Bytes.with_capacity(if stat.len < FINGERPRINT_SAMPLE { stat.len } else { FINGERPRINT_SAMPLE })
+    let _ = try {
+        std.sys.Fs.read_at(fd, 0, FINGERPRINT_SAMPLE, mut sample)?
+    } catch {
+        err => fail StorageError.io(path, err),
+    }
+    hash_sample(sample.view_of(), stat.len, stat.modified.ns.to_u64())
+}
+
+/// Stable fingerprint for a media file, sampling only the first 64 KiB + length + mtime.
+pub fn fingerprint_file(path: str) -> str needs { std.sys.Fs } fails { StorageError } {
+    let stat = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        err => fail StorageError.io(path, err),
+    }
+    let effective_path = if stat.kind == std.sys.FileKind.Symlink {
+        try {
+            std.sys.Fs.resolve(path)?
+        } catch {
+            err => fail StorageError.io(path, err),
+        }
+    } else {
+        path.clone()
+    }
+    let effective_stat = if stat.kind == std.sys.FileKind.Symlink {
+        try {
+            std.sys.Fs.stat(effective_path)?
+        } catch {
+            err => fail StorageError.io(effective_path, err),
+        }
+    } else {
+        stat
+    }
+    if effective_stat.kind != std.sys.FileKind.File {
+        fail StorageError.NotFound { path: path.clone() }
+    }
+    fingerprint_with_stat(effective_path, effective_stat)?
+}
+
+priv fn describe_extension(extension: str) -> (sf_core.MediaKind, str) {
+    match extension {
+        "mp4" => (sf_core.MediaKind.Video, "video/mp4"),
+        "mov" => (sf_core.MediaKind.Video, "video/quicktime"),
+        "webm" => (sf_core.MediaKind.Video, "video/webm"),
+        "mkv" => (sf_core.MediaKind.Video, "video/x-matroska"),
+        "mp3" => (sf_core.MediaKind.Audio, "audio/mpeg"),
+        "m4a" => (sf_core.MediaKind.Audio, "audio/mp4"),
+        "aac" => (sf_core.MediaKind.Audio, "audio/aac"),
+        "wav" => (sf_core.MediaKind.Audio, "audio/wav"),
+        "flac" => (sf_core.MediaKind.Audio, "audio/flac"),
+        "ogg" => (sf_core.MediaKind.Audio, "audio/ogg"),
+        "png" => (sf_core.MediaKind.Image, "image/png"),
+        "jpg" | "jpeg" => (sf_core.MediaKind.Image, "image/jpeg"),
+        "webp" => (sf_core.MediaKind.Image, "image/webp"),
+        "gif" => (sf_core.MediaKind.Image, "image/gif"),
+        _ => (sf_core.MediaKind.Video, "application/octet-stream"),
+    }
+}
+
+priv fn metadata_for(path: str, file_size: u64) -> sf_core.AssetMetadata {
+    let (kind, mime_type) = describe_extension(extension_of(path))
+    let meta = sf_core.AssetMetadata.image(0, 0, mime_type)
+    meta.kind = kind
+    meta.has_video = kind != sf_core.MediaKind.Audio
+    meta.has_audio = kind != sf_core.MediaKind.Image
+    meta.file_size = file_size
+    meta
+}
+
+priv fn missing_media(asset: str) -> StorageError {
+    StorageError.MissingMedia { asset: asset.clone() }
+}
+
+priv fn file_stem_str(path: str, fallback: str) -> str {
+    match std.path.OsPath.from_str(path).file_stem() {
+        .Some(bytes) => {
+            let s = std.text.from_utf8_slice(bytes) ?? ""
+            if s.is_empty() { fallback.clone() } else { s }
+        }
+        .None => fallback.clone(),
+    }
+}
+
+/// The bundle's media registry: persisted assets plus resolved paths (`relPath` or `absPath`).
+@derive(Eq)
+pub struct FileRegistry {
+    pub bundle_paths: BundlePaths,
+    pub entries: Vec<sf_core.ProjectAsset>,
+}
+
+/// Empty registry for a bundle.
+pub fn FileRegistry.empty(paths: BundlePaths) -> FileRegistry {
+    FileRegistry { bundle_paths: paths.clone(), entries: [] }
+}
+
+/// Registry seeded from a project's persisted assets.
+pub fn FileRegistry.from_project(paths: BundlePaths, project: sf_core.Project) -> FileRegistry {
+    let entries = match project.assets {
+        .Some(list) => list.clone(),
+        .None => [],
+    }
+    FileRegistry { bundle_paths: paths.clone(), entries }
+}
+
+/// Registered assets.
+pub fn FileRegistry.assets(r: FileRegistry) -> Vec<sf_core.ProjectAsset> {
+    r.entries.clone()
+}
+
+/// Looks up one registered asset by id.
+pub fn FileRegistry.get(r: FileRegistry, asset: str) -> Option<sf_core.ProjectAsset> {
+    for entry in r.entries {
+        if entry.id == asset {
+            return .Some(entry.clone())
+        }
+    }
+    .None
+}
+
+/// Resolves an asset's file path, verifying it exists (`relPath` first, then `absPath`).
+pub fn FileRegistry.resolve(r: FileRegistry, asset: str) -> str needs { std.sys.Fs } fails { StorageError } {
+    let entry = match r.get(asset) {
+        .Some(e) => e,
+        .None => fail missing_media(asset),
+    }
+    let candidate: Option<str> = match entry.rel_path {
+        .Some(rel) if is_safe_relative(rel) => .Some(r.bundle_paths.resolve_relative(rel)),
+        _ => entry.abs_path.clone(),
+    }
+    let path = match candidate {
+        .Some(p) => p,
+        .None => fail missing_media(asset),
+    }
+    let ok = is_regular_file(path) ?? false
+    if ok {
+        path
+    } else {
+        fail missing_media(asset)
+    }
+}
+
+/// Ids whose file is missing, for the missing-media UI surface.
+pub fn FileRegistry.missing_assets(r: FileRegistry) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for entry in r.entries {
+        let resolved = try {
+            let _ = r.resolve(entry.id)?
+            true
+        } catch {
+            StorageError.MissingMedia { .. } | StorageError.NotFound { .. } | StorageError.Io { .. } | StorageError.Permission { .. } | StorageError.Quota | StorageError.InvalidProject { .. } | StorageError.InvalidLibrary { .. } | StorageError.InvalidTelemetry { .. } | StorageError.AlreadyExists { .. } => false,
+        }
+        if !resolved {
+            out.push(entry.id.clone())
+        }
+    }
+    out
+}
+
+/// True when the asset file's bytes still match the stored fingerprint.
+pub fn FileRegistry.verify_fingerprint(r: FileRegistry, asset: str) -> bool needs { std.sys.Fs } fails { StorageError } {
+    let path = r.resolve(asset)?
+    let entry = match r.get(asset) {
+        .Some(e) => e,
+        .None => fail missing_media(asset),
+    }
+    fingerprint_file(path)? == entry.fingerprint
+}
+
+/// Registers `source` (copied into `media/` or linked in place) and returns its asset record.
+pub fn FileRegistry.register(
+    mut r: FileRegistry,
+    asset: str,
+    source: str,
+    copy: bool,
+) -> sf_core.ProjectAsset needs { std.sys.Fs } fails { StorageError } {
+    if !is_regular_file(source)? {
+        fail StorageError.NotFound { path: source.clone() }
+    }
+    let stored = ""
+    let rel_path: Option<str> = .None
+    let abs_path: Option<str> = .None
+    if copy {
+        let dest = copy_into_media(r.bundle_paths, source, asset)?
+        let rel = std.path.relative(r.bundle_paths.root(), dest)
+        let clean_rel = std.text.replace_ascii_byte(rel, '\\', '/')
+        stored = dest
+        rel_path = .Some(clean_rel)
+        abs_path = .None
+    } else {
+        let abs = std.sys.Fs.resolve(source) ?? source.clone()
+        stored = abs.clone()
+        rel_path = .None
+        abs_path = .Some(abs)
+    }
+    let stat = try {
+        std.sys.Fs.stat(stored)?
+    } catch {
+        err => fail StorageError.io(stored, err),
+    }
+    let fp = fingerprint_file(stored)?
+    let default_name = file_stem_str(source, asset)
+    let name = match r.get(asset) {
+        .Some(prev) => prev.name.clone(),
+        .None => default_name,
+    }
+    let record = sf_core.ProjectAsset {
+        id: asset.clone(),
+        name,
+        rel_path,
+        abs_path,
+        fingerprint: fp,
+        metadata: metadata_for(stored, stat.len),
+        extra: Map.new(),
+    }
+    let kept: Vec<sf_core.ProjectAsset> = []
+    for existing in r.entries {
+        if existing.id != asset {
+            kept.push(existing.clone())
+        }
+    }
+    kept.push(record.clone())
+    r.entries = kept
+    record
+}
+
+/// Replaces a missing file with a new source, keeping the asset id.
+pub fn FileRegistry.relink(
+    mut r: FileRegistry,
+    asset: str,
+    source: str,
+    copy: bool,
+) -> sf_core.ProjectAsset needs { std.sys.Fs } fails { StorageError } {
+    if r.get(asset).is_none() {
+        fail missing_media(asset)
+    }
+    r.register(asset, source, copy)?
+}
+
+/// Removes an asset record without touching the file on disk.
+pub fn FileRegistry.remove(mut r: FileRegistry, asset: str) -> bool {
+    let before = r.entries.len()
+    let kept: Vec<sf_core.ProjectAsset> = []
+    for entry in r.entries {
+        if entry.id != asset {
+            kept.push(entry.clone())
+        }
+    }
+    r.entries = kept
+    r.entries.len() != before
+}
+
+/// Deletes one copied media file inside `media/`; linked files are never deleted.
+pub fn delete_managed_file(paths: BundlePaths, asset: sf_core.ProjectAsset) -> bool needs { std.sys.Fs } fails { StorageError } {
+    let rel = match asset.rel_path {
+        .Some(r) => r,
+        .None => return false,
+    }
+    if !is_safe_relative(rel) {
+        return false
+    }
+    let flavor = std.path.host_flavor()
+    let resolved = std.path.normalize_in(flavor, paths.resolve_relative(rel))
+    let media_norm = std.path.normalize_in(flavor, paths.media_dir())
+    if !std.path.is_under_in(flavor, resolved, media_norm) {
+        return false
+    }
+    try {
+        std.sys.Fs.remove(resolved)?
+        true
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => false
+        err => fail StorageError.io(resolved, err),
+    }
+}

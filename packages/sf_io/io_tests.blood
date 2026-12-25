@@ -1,0 +1,598 @@
+namespace sf_io
+
+// -- Zero-allocation realtime mixer & WAV round-trip tests ------------------------------------
+
+test "rt mixer renders 1000 blocks with zero heap allocations" {
+    let m: sf_io.audio.RtMixer = sf_io.audio.RtMixer.new()
+    let clip: Vec<f32> = Vec.with_capacity(sf_io.audio.RT_SEGMENT_FRAMES * 2)
+    for i in 0..sf_io.audio.RT_SEGMENT_FRAMES {
+        clip.push(0.25f32)
+        clip.push(-0.25f32)
+    }
+    assert m.start_loop(0, clip.view_of(), 0.5f32, 0.5f32, 0, 0)
+    let out: [f32; 512] = [0.0f32; 512]
+    // Warm up once before measuring.
+    m.mix_block(mut out, 0, 48_000)
+    let before: u64 = std.perf.heap_allocs()
+    let frame: u64 = 0
+    for i in 0..1000 {
+        m.mix_block(mut out, frame, 48_000)
+        frame += 256
+    }
+    let after: u64 = std.perf.heap_allocs()
+    assert after == before
+    assert std.f32.abs(out[0] - 0.125f32) < 0.0001f32
+    assert std.f32.abs(out[1] - (-0.125f32)) < 0.0001f32
+}
+
+test "rt mixer one-shot fades, gain ramp, stop, and soft clip" {
+    let m: sf_io.audio.RtMixer = sf_io.audio.RtMixer.new()
+    let clip: Vec<f32> = Vec.with_capacity(16)
+    for i in 0..8 {
+        clip.push(1.0f32)
+        clip.push(1.0f32)
+    }
+    assert m.start(0, 4, clip.view_of(), 0.5f32, 0.5f32, 2, 2)
+    assert !m.start(99, 0, clip.view_of(), 1.0f32, 1.0f32, 0, 0)
+    let out: [f32; 32] = [0.0f32; 32]
+    m.mix_block(mut out, 0, 48_000)
+    // Frames 0..4 are before start_frame.
+    assert out[0] == 0.0f32 && out[6] == 0.0f32
+    // Frame 4 starts at fade_in pos=0 (sqrt(0) == 0).
+    assert out[8] == 0.0f32
+    // Middle frames have full gain 0.5.
+    assert std.f32.abs(out[12] - 0.5f32) < 0.0001f32
+    // Ramp gain & stop (soft_clip(0.8) = 0.5 + 0.3 - 0.5 * 0.09 = 0.755).
+    assert m.start_loop(1, clip.view_of(), 0.2f32, 0.2f32, 0, 0)
+    assert m.ramp_gain(1, 0.8f32, 0.8f32, 0)
+    m.mix_block(mut out, 0, 48_000)
+    assert std.f32.abs(out[0] - 0.755f32) < 0.0001f32
+    // Verify hard saturation above 1.5.
+    assert m.ramp_gain(1, 2.0f32, -2.0f32, 0)
+    m.mix_block(mut out, 0, 48_000)
+    assert out[0] == 1.0f32 && out[1] == -1.0f32
+    assert m.stop(1)
+    assert !m.stop(16)
+}
+
+test "wav float32 and pcm16 round-trip and header validation" {
+    let samples: [f32; 6] = [0.0f32, 0.5f32, -0.5f32, 1.0f32, -1.0f32, 0.25f32]
+    let f32_wav = sf_io.audio.encode_wav_f32(48_000, 2, samples)
+    assert f32_wav.len() == 46 + 24
+    let .Some((fh, fdec)) = sf_io.audio.decode_wav_f32(f32_wav.view_of()) else {
+        assert false
+        return
+    }
+    assert fh.format == sf_io.audio.WAV_FORMAT_FLOAT
+    assert fh.sample_rate == 48_000
+    assert fh.channels == 2
+    assert fh.frames == 3
+    assert fdec.len() == 6
+    for i in 0..6 {
+        assert std.f32.abs(fdec[i] - samples[i]) < 0.000001f32
+    }
+
+    let pcm_wav = sf_io.audio.encode_wav_pcm16(16_000, 1, samples)
+    assert pcm_wav.len() == 44 + 12
+    let .Some((ph, pdec)) = sf_io.audio.decode_wav_pcm16(pcm_wav.view_of()) else {
+        assert false
+        return
+    }
+    assert ph.format == sf_io.audio.WAV_FORMAT_PCM
+    assert ph.sample_rate == 16_000
+    assert ph.channels == 1
+    assert ph.frames == 6
+    for i in 0..6 {
+        assert std.f32.abs(pdec[i] - samples[i]) < 0.001f32
+    }
+
+    // Invalid inputs
+    assert sf_io.audio.encode_wav_f32(0, 2, samples).is_empty()
+    assert sf_io.audio.encode_wav_f32(48_000, 0, samples).is_empty()
+    assert sf_io.audio.decode_wav_header(b"NOPE").is_none()
+    assert sf_io.audio.decode_wav_f32(pcm_wav.view_of()).is_none()
+    assert sf_io.audio.decode_wav_pcm16(f32_wav.view_of()).is_none()
+}
+
+// -- AudioClock, OfflineMixdown, DecodeAhead, AudioDevice tests -------------------------------
+
+test "audio clock clamps rate, advances without drift, seeks, and syncs transport" {
+    let clock = sf_io.audio.AudioClock.new(48_000)
+    assert sf_io.audio.AudioClock.new(1).sample_rate() == sf_io.audio.MIN_SAMPLE_RATE
+    assert sf_io.audio.AudioClock.new(999_999).sample_rate() == sf_io.audio.MAX_SAMPLE_RATE
+
+    clock.start(2.0)
+    assert clock.is_running()
+    assert clock.advance(24_000) == 24_000
+    assert std.f64.abs(clock.time_seconds() - 2.5) < 0.000000000001
+
+    clock.start(1.0)
+    clock.start(3.0)
+    assert clock.frames() == 0
+
+    let transport = sf_core.Transport.new(10.0)
+    transport.play()
+    clock.start(0.0)
+    let frame_step = 1.0 / 60.0
+    let last = sf_io.audio.presentation_time(clock, transport, 0.0)
+    assert last == 0.0
+    for i in 0..180 {
+        clock.advance(800)
+        assert clock.sync_transport(mut transport)
+        let now = sf_io.audio.presentation_time(clock, transport, last)
+        let step = now - last
+        assert step > 0.0 && std.f64.abs(step - frame_step) < 0.000000001
+        last = now
+    }
+    assert std.f64.abs(last - 3.0) < 0.000000001
+    assert transport.time() == last
+
+    clock.seek(4.25)
+    assert clock.frames() == 0
+    assert std.f64.abs(clock.time_seconds() - 4.25) < 0.000000000001
+
+    transport.seek(2.5)
+    clock.stop()
+    assert !clock.is_running()
+    assert !clock.sync_transport(mut transport)
+    assert sf_io.audio.presentation_time(clock, transport, 0.0) == 2.5
+}
+
+test "offline mixdown renders stereo 48kHz f32 and wav" {
+    let m: sf_io.audio.RtMixer = sf_io.audio.RtMixer.new()
+    let clip: Vec<f32> = Vec.with_capacity(512)
+    for i in 0..256 {
+        clip.push(0.4f32)
+        clip.push(0.4f32)
+    }
+    assert m.start_loop(0, clip.view_of(), 0.5f32, 0.5f32, 0, 0)
+    let md = sf_io.audio.OfflineMixdown.default()
+    assert md.sample_rate == 48_000
+    assert md.channels == 2
+
+    let samples = md.render_blocks(mut m, 1024, 256)
+    assert samples.len() == 2048
+    assert std.f32.abs(samples[0] - 0.2f32) < 0.0001f32
+    assert std.f32.abs(samples[2047] - 0.2f32) < 0.0001f32
+
+    let wav = md.render_wav_f32(mut m, 512, 256)
+    let .Some((hdr, decoded)) = sf_io.audio.decode_wav_f32(wav.view_of()) else {
+        assert false
+        return
+    }
+    assert hdr.sample_rate == 48_000
+    assert hdr.channels == 2
+    assert hdr.frames == 512
+    assert decoded.len() == 1024
+    assert std.f32.abs(decoded[0] - 0.2f32) < 0.0001f32
+}
+
+test "decode ahead and mono resample helpers" {
+    let ahead = sf_io.audio.DecodeAhead.new(10.0, 2.5)
+    ahead.reset(0.0)
+    assert ahead.due(0.0) == .Some(0.0)
+    assert ahead.due(0.0).is_none()
+    assert ahead.due(7.4).is_none()
+    assert ahead.due(7.5) == .Some(10.0)
+    assert sf_io.audio.DecodeAhead.new(-1.0, 0.0).chunk_seconds() == sf_io.audio.DEFAULT_CHUNK_SECONDS
+
+    let src: [f32; 4] = [0.0f32, 1.0f32, 0.0f32, -1.0f32]
+    let same = sf_io.audio.resample_mono(src, 48_000, 48_000)
+    assert same.len() == 4
+    let up = sf_io.audio.resample_mono(src, 24_000, 48_000)
+    assert up.len() == 8
+    assert sf_io.audio.resample_mono([], 48_000, 16_000).is_empty()
+}
+
+test "audio FFI probe and device listing" {
+    provide { AudioRaw } {
+        assert audio_probe() == 1
+        let devices = sf_io.audio.list_audio_devices()
+        // Should succeed gracefully even on headless systems with 0 hardware devices.
+        assert devices.len() >= 0
+    }
+}
+
+// -- Capture state machine, clock, errors, devices, telemetry recorder tests ------------------
+
+test "recording phase transitions match reference table" {
+    let p = sf_io.capture.RecordingPhase.Idle
+    assert sf_io.capture.can_transition(p, .Countdown)
+    assert sf_io.capture.can_transition(.Countdown, .Recording)
+    assert sf_io.capture.can_transition(.Recording, .Paused)
+    assert sf_io.capture.can_transition(.Paused, .Recording)
+    assert sf_io.capture.can_transition(.Recording, .Stopping)
+    assert sf_io.capture.can_transition(.Paused, .Stopping)
+    assert sf_io.capture.can_transition(.Stopping, .Stopped)
+    assert sf_io.capture.can_transition(.Stopping, .Cancelled)
+    assert sf_io.capture.can_transition(.Idle, .Idle)
+    assert !sf_io.capture.can_transition(.Idle, .Recording)
+    assert !sf_io.capture.can_transition(.Stopped, .Idle)
+    assert !sf_io.capture.can_transition(.Countdown, .Paused)
+    assert !sf_io.capture.can_transition(.Idle, .Paused)
+}
+
+test "recorder clock excludes paused intervals and formats elapsed" {
+    let clock = sf_io.capture.RecorderClock.begin(10.0)
+    assert std.f64.abs(clock.elapsed(12.5) - 2.5) < 0.000000001
+    clock.pause(13.0)
+    assert std.f64.abs(clock.elapsed(20.0) - 3.0) < 0.000000001
+    // Repeated pause is a no-op.
+    clock.pause(25.0)
+    assert std.f64.abs(clock.elapsed(30.0) - 3.0) < 0.000000001
+    clock.resume(23.0)
+    assert std.f64.abs(clock.elapsed(25.0) - 5.0) < 0.000000001
+    let (frozen, dur) = clock.freeze(26.0)
+    assert std.f64.abs(dur - 6.0) < 0.000000001
+    assert std.f64.abs(frozen.elapsed(26.0) - 6.0) < 0.000000001
+
+    assert sf_io.capture.countdown_remaining(10.0, 10.1, 3.0) == 3
+    assert sf_io.capture.countdown_remaining(10.0, 13.0, 3.0) == 0
+    assert sf_io.capture.countdown_remaining(10.0, 10.0, 0.0) == 0
+
+    assert sf_io.capture.format_elapsed(0.0) == "00:00"
+    assert sf_io.capture.format_elapsed(65.9) == "01:05"
+    assert sf_io.capture.format_elapsed(3661.0) == "1:01:01"
+}
+
+test "recording session full lifecycle and pause-excluding snapshot" {
+    let s = sf_io.capture.RecordingSession.new(10.0)
+    assert s.phase() == .Idle
+    let opts = sf_io.capture.RecordingOptions.default()
+    s.start(opts, 10.0)?
+    assert s.phase() == .Countdown
+    assert s.snapshot().countdown == 3
+
+    // Advance past countdown.
+    s.tick(13.1)
+    assert s.phase() == .Recording
+    assert s.snapshot().countdown == 0
+
+    // Record 2s, pause 10s, resume, record 1s => 3s active elapsed.
+    s.tick(15.1)
+    assert s.toggle_pause(15.1)
+    assert s.phase() == .Paused
+    assert s.snapshot().paused
+    s.tick(25.1)
+    assert std.f64.abs(s.snapshot().elapsed - 2.0) < 0.001
+    assert !s.toggle_pause(25.1)
+    assert s.phase() == .Recording
+    s.tick(26.1)
+    assert std.f64.abs(s.snapshot().elapsed - 3.0) < 0.001
+
+    let dur = s.stop(27.1)?
+    assert s.phase() == .Stopped
+    assert std.f64.abs(dur - 4.0) < 0.001
+
+    // Cancel path from countdown.
+    let s2 = sf_io.capture.RecordingSession.new(0.0)
+    s2.start(opts, 0.0)?
+    s2.cancel(1.0)
+    assert s2.phase() == .Cancelled
+
+    // Double start fails.
+    let s3 = sf_io.capture.RecordingSession.new(0.0)
+    s3.start(opts, 0.0)?
+    let failed = try {
+        s3.start(opts, 1.0)?
+        false
+    } catch {
+        sf_io.capture.CaptureError.State { .. } => true,
+        _ => ?,
+    }
+    assert failed
+}
+
+test "capture error messages classify failures cleanly" {
+    assert sf_io.capture.device_error_message("camera", "Permission denied").contains("blocked")
+    assert sf_io.capture.device_error_message("microphone", "DeviceNotFound").contains("No microphone")
+    assert sf_io.capture.device_error_message("camera", "device busy").contains("in use")
+    assert sf_io.capture.device_error_message("camera", "boom").contains("boom")
+    assert sf_io.capture.device_error_message("camera", "") == "The camera could not be started."
+    assert sf_io.capture.storage_error_message(.None).contains("memory")
+    assert sf_io.capture.storage_error_message(.Some("quota")).contains("quota")
+    assert sf_io.capture.missing_screen_error().message().contains("empty")
+    let tr = sf_io.capture.transition_error(.Idle, .Stopping)
+    assert tr.message().contains("wrong state")
+}
+
+test "capture ALSA plumbing helpers and device probe" {
+    assert sf_io.capture.is_alsa_plumbing("null")
+    assert sf_io.capture.is_alsa_plumbing("Discard all samples")
+    assert sf_io.capture.is_alsa_plumbing("hdmi:CARD=PCH,DEV=0")
+    assert !sf_io.capture.is_alsa_plumbing("Built-in Microphone")
+    assert sf_io.capture.is_alsa_plumbing_id("alsa:dmix:0")
+    assert !sf_io.capture.is_alsa_plumbing_id("alsa:hw:0,0")
+    assert sf_io.capture.alsa_hardware_address("plughw:CARD=PCH,DEV=0") == .Some("hw:PCH,0")
+    assert sf_io.capture.alsa_hardware_label("Mic", "hw:0,1") == "Mic (hw:0,1)"
+
+    provide { CapRaw } {
+        let _ = cap_probe_display()
+        let devices = sf_io.capture.list_capture_devices()
+        assert devices.len() >= 0
+
+        // Stub frame grabber returns valid RGBA buffer.
+        let buf: Vec<u8> = Vec.filled(4 * 4 * 4, 0u8)
+        assert sf_io.capture.grab_stub_frame(4, 4, mut buf.items.slice_mut(0, 64)) == 0
+        assert buf[3] == 255u8
+    }
+}
+
+test "telemetry recorder stamps events relative to take origin and serializes" {
+    let rec = sf_io.capture.TelemetryRecorder.new(.Companion, 100.0, 1000, 500)
+    rec.record(.Move { t: 100.5, x: 0.25, y: 1.0 })
+    rec.set_active(false, 101.0)
+    // Ignored while paused.
+    rec.record(.Down { t: 101.5, x: 0.5, y: 0.5, button: .Left })
+    rec.set_active(true, 106.0)
+    rec.record(.Up { t: 107.0, x: 0.5, y: 0.5, button: .Left })
+    assert rec.len() == 2
+
+    let mapping = sf_io.capture.HudRectMapping { origin_x: 0.0, origin_y: 0.0, width: 1000.0, height: 500.0 }
+    let (hx, hy) = sf_io.capture.hud_position(184.0, 44.0, mapping, 16.0)
+    assert hx == 800.0 && hy == 440.0
+    assert sf_io.capture.is_plausible_hud_rect(184.0, 44.0, mapping)
+    assert !sf_io.capture.is_plausible_hud_rect(900.0, 400.0, mapping)
+
+    let rect = sf_io.capture.HudRect {
+        t: 0.5,
+        x: 800.0,
+        y: 440.0,
+        w: 184.0,
+        h: 44.0,
+        space: .Screen,
+        collapsed: false,
+    }
+    assert rec.sample_hud(rect)
+    // Identical rect within heartbeat is deduplicated.
+    assert !rec.sample_hud(rect)
+
+    let json = rec.to_json()
+    let decoded = sf_core.decode_telemetry_track(json)?
+    assert decoded.source == .Companion
+    assert decoded.width == 1000 && decoded.height == 500
+    assert decoded.events.len() == 2
+    assert std.f64.abs(decoded.events[0].time() - 0.5) < 0.000001
+    // 107.0 - 100.0 - 5.0 paused == 2.0
+    assert std.f64.abs(decoded.events[1].time() - 2.0) < 0.000001
+    assert decoded.hud_rects is .Some(_)
+
+    let track = sf_io.capture.TelemetryRecorder.finish(move rec)
+    assert track.events.len() == 2
+
+    assert sf_io.capture.canonical_telemetry_path("/tmp/Project.ezdit/media", "rec-1-screen")
+        == .Some("/tmp/Project.ezdit/telemetry/rec-1-screen.json")
+    assert sf_io.capture.canonical_telemetry_path("/tmp/Project.ezdit/elsewhere", "x").is_none()
+}
+
+// -- Input permission probe, fix messages, key label formatting tests -------------------------
+
+test "input permissions probe and actionable single-sentence fix messages" {
+    provide { InputRaw } {
+        let report = sf_io.input.probe_permissions()
+        assert report.entries.len() >= 1
+        let ev = input_probe_evdev()
+        assert ev == -1 || ev == 0 || ev == 1
+    }
+    let ax = sf_io.input.permission_fix_message(.Accessibility)
+    let im = sf_io.input.permission_fix_message(.InputMonitoring)
+    let ig = sf_io.input.permission_fix_message(.InputGroup)
+    let rd = sf_io.input.permission_fix_message(.RemoteDesktop)
+    assert ax.contains("Accessibility") && ax.ends_with(".")
+    assert im.contains("Input Monitoring") && im.ends_with(".")
+    assert ig.contains("usermod -aG input") && ig.ends_with(".")
+    assert rd.contains("Remote Desktop") && rd.ends_with(".")
+}
+
+test "key label normalization and cross-os shortcut formatting" {
+    assert sf_io.input.normalize_key_name("KEY_A") == "a"
+    assert sf_io.input.normalize_key_name("KEY_LEFTCTRL") == "Control"
+    assert sf_io.input.normalize_key_name("KeyQ") == "q"
+    assert sf_io.input.normalize_key_name("Escape") == "Escape"
+    assert sf_io.input.normalize_key_name("Space") == " "
+
+    let mods = sf_core.KeyModifiers { ctrl: true, shift: true, alt: false, meta: false }
+    assert sf_io.input.format_shortcut(.MacOs, mods, "k") == "⌃⇧K"
+    assert sf_io.input.format_shortcut(.Linux, mods, "k") == "Ctrl+Shift+K"
+    assert sf_io.input.format_shortcut(.Windows, mods, "k") == "Ctrl+Shift+K"
+
+    let meta_only = sf_core.KeyModifiers { ctrl: false, shift: false, alt: false, meta: true }
+    assert sf_io.input.format_shortcut(.MacOs, meta_only, "s") == "⌘S"
+    assert sf_io.input.format_shortcut(.Linux, meta_only, "s") == "Super+S"
+    assert sf_io.input.format_shortcut(.Windows, meta_only, "s") == "Win+S"
+
+    // Linux evdev key code mappings (KEY_A=30, KEY_LEFTCTRL=29, KEY_LEFTSHIFT=42, unknown=0)
+    assert sf_io.input.evdev_key_info(30) == .Some(sf_io.input.KeyInfo { key: "a", code: "KeyA" })
+    assert sf_io.input.evdev_key_info(29) == .Some(sf_io.input.KeyInfo { key: "Control", code: "ControlLeft" })
+    assert sf_io.input.evdev_key_info(0).is_none()
+    assert sf_io.input.evdev_modifier(42) == .Some(.Shift)
+    assert sf_io.input.evdev_modifier(30).is_none()
+}
+
+// -- ML runtime: ModelManager, HexClient, MaskSmoother, MatteCache tests ----------------------
+
+test "model manager detects missing partial and ready states" {
+    let reg = sf_io.ml.ModelManager.registry()
+    assert reg.len() >= 3
+    let .Some(matte) = sf_io.ml.ModelManager.lookup(sf_io.ml.MATTE_MODEL_ID) else {
+        assert false
+        return
+    }
+    assert matte.kind == .Matte
+    assert matte.file_name == "model.onnx"
+    assert sf_io.ml.ModelManager.lookup("whisper-base.en").is_some()
+    assert sf_io.ml.ModelManager.lookup("whisper-small.en").is_some()
+    assert sf_io.ml.ModelManager.lookup("nonexistent").is_none()
+
+    provide { std.sys.MemFs } {
+        let mgr = sf_io.ml.ModelManager.new("/models")
+        assert mgr.status(sf_io.ml.MATTE_MODEL_ID) == .Missing
+        let miss_ok = try {
+            let _ = mgr.model_path(sf_io.ml.MATTE_MODEL_ID)?
+            false
+        } catch {
+            sf_io.ml.MlError.ModelMissing { .. } => true,
+            _ => ?,
+        }
+        assert miss_ok
+
+        // Write a .part file -> Partial
+        std.sys.Fs.make_dir_all("/models")?
+        std.sys.Fs.write("/models/model.onnx.part", b"partial")?
+        assert mgr.status(sf_io.ml.MATTE_MODEL_ID) == .Partial
+
+        // Write wrong-size final file -> still Partial
+        std.sys.Fs.write("/models/model.onnx", b"tiny")?
+        assert mgr.status(sf_io.ml.MATTE_MODEL_ID) == .Partial
+
+        // Register a tiny test model with known size -> Ready
+        let test_bytes: Vec<u8> = b"ok-bytes".to_vec()
+        std.sys.Fs.write("/models/tiny-test.bin", test_bytes)?
+        assert mgr.status_for_spec("tiny-test.bin", 8) == .Ready
+        assert mgr.status_for_spec("tiny-test.bin", 9) == .Partial
+
+        let unk_ok = try {
+            let _ = mgr.model_path("nope")?
+            false
+        } catch {
+            sf_io.ml.MlError.UnknownModel { .. } => true,
+            _ => ?,
+        }
+        assert unk_ok
+    }
+}
+
+test "hex client parses status and transcript json responses" {
+    let status_json = r#"{"version":6,"status":"status","app_version":"3.7.0","pid":1469,"listener":{"running":true,"status":"Enabled"},"model":{"id":"fluid_speech_pro","name":"Fluid Speech Pro","language":"auto","installed":true,"backend":{"kind":"vulkan","device":"NVIDIA GeForce RTX 3070 Laptop GPU"}}}"#
+    let st = sf_io.ml.HexClient.parse_status_json(status_json, 0, "/usr/bin/hex")?
+    assert st.running
+    assert st.app_version == .Some("3.7.0")
+    assert st.can_transcribe()
+    assert st.summary() == "Hex 3.7.0 · Fluid Speech Pro (Vulkan)"
+    assert st.detail().contains("RTX 3070")
+
+    let stopped = sf_io.ml.HexClient.parse_status_json("", 3, "/usr/bin/hex")?
+    assert !stopped.running && stopped.can_transcribe()
+    assert stopped.summary() == "Hex installed · daemon stopped"
+
+    let t1_json = r#"{"version":6,"status":"transcript","text":"Hello there.","language":"en","model":"fluid_speech_pro","duration":2.4,"words":[{"text":"Hello","start":0.2,"end":0.5},{"text":"there.","start":0.55,"end":0.9}]}"#
+    let t1 = sf_io.ml.HexClient.parse_transcript_json(t1_json)?
+    assert t1.text == "Hello there."
+    assert t1.language == .Some("en")
+    assert t1.duration == .Some(2.4)
+    assert t1.words.len() == 2
+    assert std.f64.abs(t1.words[0].start - 0.2) < 0.000001
+    assert std.f64.abs(t1.words[1].end - 0.9) < 0.000001
+
+    let t2_json = r#"{"version":6,"status":"transcript","text":"Hello there.","segments":[{"text":"Hello there.","start":1.0,"end":2.0}]}"#
+    let t2 = sf_io.ml.HexClient.parse_transcript_json(t2_json)?
+    assert t2.segments.len() == 1
+    assert t2.words.len() == 2
+    assert std.f64.abs(t2.words[0].start - 1.0) < 0.000001
+
+    let err_ok = try {
+        let _ = sf_io.ml.HexClient.parse_transcript_json(r#"{"status":"error","message":"couldn't read clip"}"#)?
+        false
+    } catch {
+        sf_io.ml.MlError.InvalidJson { .. } => true,
+        _ => ?,
+    }
+    assert err_ok
+}
+
+test "transcript helpers filter annotations and estimate durations" {
+    assert sf_io.ml.is_speech_word("hello")
+    assert !sf_io.ml.is_speech_word("   ")
+    assert !sf_io.ml.is_speech_word("<|nospeech|>")
+    assert !sf_io.ml.is_speech_word("[MUSIC]")
+    assert !sf_io.ml.is_speech_word("(blank_audio)")
+    assert std.f64.abs(sf_io.ml.estimate_word_duration("a") - 0.18) < 0.000001
+    assert std.f64.abs(sf_io.ml.estimate_word_duration("hello") - 0.48) < 0.000001
+
+    let words: Vec<sf_core.CaptionWord> = [
+        sf_core.CaptionWord { text: " Hello ", start: 0.0, end: 0.3 },
+        sf_core.CaptionWord { text: "world", start: 0.3, end: 0.6 },
+    ]
+    assert sf_io.ml.words_to_text(words.view_of()) == "Hello world"
+}
+
+test "mask smoother pure and native C23 paths agree" {
+    assert std.f64.abs(sf_io.ml.smoothstep(0.0, 1.0, 0.5) - 0.5) < 0.000001
+    assert sf_io.ml.smoothstep(0.5, 0.5, 0.4) == 0.0
+    assert sf_io.ml.smoothstep(0.5, 0.5, 0.5) == 1.0
+
+    let opts = sf_io.ml.MatteSmoothingOptions { smoothing: 0.5, feather: 0.0, threshold: 0.0, softness: 0.1 }
+    let s = sf_io.ml.MaskSmoother.new(opts)
+    let f0 = s.apply(sf_io.ml.MaskFrame.new(1, 1, [0.0f32]))
+    assert f0.alpha[0] == 0.0f32
+    let f1 = s.apply(sf_io.ml.MaskFrame.new(1, 1, [1.0f32]))
+    assert std.f32.abs(f1.alpha[0] - 0.5f32) < 0.00001f32
+    let f2 = s.apply(sf_io.ml.MaskFrame.new(1, 1, [1.0f32]))
+    assert std.f32.abs(f2.alpha[0] - 0.75f32) < 0.00001f32
+
+    provide { MlRaw } {
+        // Native C23 path matches pure path.
+        let sn = sf_io.ml.MaskSmoother.new(opts)
+        let _ = sn.apply_native(sf_io.ml.MaskFrame.new(1, 1, [0.0f32]))
+        let n1 = sn.apply_native(sf_io.ml.MaskFrame.new(1, 1, [1.0f32]))
+        let n2 = sn.apply_native(sf_io.ml.MaskFrame.new(1, 1, [1.0f32]))
+        assert std.f32.abs(n1.alpha[0] - 0.5f32) < 0.00001f32
+        assert std.f32.abs(n2.alpha[0] - 0.75f32) < 0.00001f32
+
+        // Soft threshold + feather blur.
+        let styled_opts = sf_io.ml.MatteSmoothingOptions { smoothing: 1.0, feather: 1.0, threshold: 0.5, softness: 0.2 }
+        let st = sf_io.ml.MaskSmoother.new(styled_opts)
+        let res = st.apply_native(sf_io.ml.MaskFrame.new(3, 1, [0.1f32, 0.5f32, 0.9f32]))
+        assert res.width == 3 && res.alpha.len() == 3
+        assert res.alpha[1] > 0.2f32
+
+        // Check ORT availability probe doesn't crash.
+        let _ = ml_ort_available()
+    }
+
+    // mask_to_u8
+    let u = sf_io.ml.mask_to_u8([-1.0f32, 0.0f32, 0.5f32, 1.0f32, 2.0f32])
+    assert u.len() == 5 && u[0] == 0u8 && u[2] == 128u8 && u[3] == 255u8 && u[4] == 255u8
+}
+
+test "matte cache enforces preview and export byte budgets with LRU eviction" {
+    let preview = sf_io.ml.MatteCache.for_preview()
+    let export_c = sf_io.ml.MatteCache.for_export()
+    assert preview.max_bytes() == 48 * 1024 * 1024
+    assert export_c.max_bytes() == 24 * 1024 * 1024
+
+    // Small budget test for deterministic LRU eviction.
+    let cache = sf_io.ml.MatteCache.new(12)
+    assert cache.insert(0.0, 2, 2, [10u8, 10u8, 10u8, 10u8])
+    assert cache.insert(1.0, 2, 2, [20u8, 20u8, 20u8, 20u8])
+    assert cache.insert(2.0, 2, 2, [30u8, 30u8, 30u8, 30u8])
+    assert cache.byte_len() == 12 && cache.len() == 3
+
+    // Touch 0.0 so 1.0 becomes LRU.
+    let .Some(hit) = cache.get(0.0) else {
+        assert false
+        return
+    }
+    assert hit.alpha[0] == 10u8
+
+    // Insert 3.0 -> evicts 1.0, keeps 0.0, 2.0, 3.0.
+    assert cache.insert(3.0, 2, 2, [40u8, 40u8, 40u8, 40u8])
+    assert cache.byte_len() == 12
+    assert cache.peek(1.0).is_none()
+    assert cache.peek(0.0).is_some()
+    assert cache.peek(2.0).is_some()
+    assert cache.peek(3.0).is_some()
+
+    // Single frame larger than budget is rejected.
+    let huge = Vec.filled(16, 99u8)
+    assert !cache.insert(4.0, 4, 4, huge)
+    assert cache.len() == 3
+
+    // Plan and downsample helpers.
+    let plan = sf_io.ml.plan_matte_samples(600.0, 24.0, 256 * 256, 64 * 1024 * 1024)
+    assert plan.max_frames == 1024 && plan.count == 1024
+    assert sf_io.ml.matte_sample_index(0.5, 0.0, 24.0, 10) == .Some(9)
+    assert sf_io.ml.matte_sample_index(0.0, 0.0, 0.0, 10).is_none()
+    let down = sf_io.ml.downsample_alpha([1.0f32; 16], 4, 4, 2)
+    assert down.width == 2 && down.height == 2 && down.alpha.len() == 4 && down.alpha[0] == 255u8
+}

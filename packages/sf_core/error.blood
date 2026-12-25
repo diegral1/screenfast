@@ -1,0 +1,61 @@
+namespace sf_core
+
+/// Single user-facing error type shared by every package.
+/// Every formatted message is one actionable sentence safe to show in a toast.
+@derive(Eq)
+pub enum UserError {
+    Project { message: str },
+    Io { path: str, message: str },
+    Media { message: str },
+    Export { message: str },
+    Capture { message: str },
+    Permission { message: str },
+    NotImplemented { feature: str },
+}
+
+pub fn UserError.project(message: str) -> UserError {
+    UserError.Project { message: message.clone() }
+}
+
+pub fn UserError.io(path: str, message: str) -> UserError {
+    UserError.Io { path: path.clone(), message: message.clone() }
+}
+
+pub fn UserError.media(message: str) -> UserError {
+    UserError.Media { message: message.clone() }
+}
+
+pub fn UserError.export_err(message: str) -> UserError {
+    UserError.Export { message: message.clone() }
+}
+
+pub fn UserError.capture(message: str) -> UserError {
+    UserError.Capture { message: message.clone() }
+}
+
+pub fn UserError.permission(message: str) -> UserError {
+    UserError.Permission { message: message.clone() }
+}
+
+pub fn UserError.not_implemented(feature: str) -> UserError {
+    UserError.NotImplemented { feature: feature.clone() }
+}
+
+/// Returns the user-facing single-sentence message.
+pub fn UserError.message(e: UserError) -> str {
+    match e {
+        .Project { message } => "Could not open this project: $message",
+        .Io { path, message } => "Could not access $path: $message",
+        .Media { message } => "Could not use this media: $message",
+        .Export { message } => "Export failed: $message",
+        .Capture { message } => "Recording failed: $message",
+        .Permission { message } => "Permission needed: $message",
+        .NotImplemented { feature } => "$feature is not available in this build yet.",
+    }
+}
+
+impl std.Show for UserError {
+    fn show(e: UserError, mut out: str) {
+        out.push(e.message())
+    }
+}

@@ -1,0 +1,2036 @@
+namespace sf_app.ui
+
+// -- Native X11 Window Host FFI ---------------------------------------------------------------
+
+pub extern service WinRaw {
+    fn probe_display() -> i32 = "sf_win_probe_display"
+    fn open(title: std.ffi.CStr, w: u32, h: u32) -> u64 = "sf_win_open"
+    fn present_rgba(handle: u64, @ptr rgba: [u8], w: u32, h: u32) -> i32 = "sf_win_present_rgba"
+    fn poll_event(
+        handle: u64,
+        @ptr mut out_type: [i32],
+        @ptr mut out_a: [i32],
+        @ptr mut out_b: [i32],
+        @ptr mut out_c: [i32],
+    ) -> i32 = "sf_win_poll_event"
+    fn close(handle: u64) = "sf_win_close"
+}
+
+pub const EV_NONE: i32 = 0
+pub const EV_CLOSE: i32 = 1
+pub const EV_RESIZE: i32 = 2
+pub const EV_CLICK: i32 = 3
+pub const EV_MOVE: i32 = 4
+pub const EV_KEY: i32 = 5
+
+pub const MOD_SHIFT: i32 = 1
+pub const MOD_CTRL: i32 = 2
+pub const MOD_ALT: i32 = 4
+
+// X11 KeySym constants
+pub const KEY_SPACE: i32 = 0x0020
+pub const KEY_ESCAPE: i32 = 0xff1b
+pub const KEY_BACKSPACE: i32 = 0xff08
+pub const KEY_DELETE: i32 = 0xffff
+pub const KEY_LEFT: i32 = 0xff51
+pub const KEY_RIGHT: i32 = 0xff53
+pub const KEY_E: i32 = 0x0065
+pub const KEY_K: i32 = 0x006b
+pub const KEY_R: i32 = 0x0072
+pub const KEY_S: i32 = 0x0073
+pub const KEY_Y: i32 = 0x0079
+pub const KEY_Z: i32 = 0x007a
+
+// -- Dark Studio Theme (packed 0xRRGGBBAA) ----------------------------------------------------
+
+pub const COL_CANVAS: u32 = 0x0b0d12ff
+pub const COL_PANEL: u32 = 0x13161fff
+pub const COL_CONTROL: u32 = 0x1c2130ff
+pub const COL_CONTROL_ALT: u32 = 0x22283aff
+pub const COL_BORDER: u32 = 0x252b3dff
+pub const COL_ACCENT: u32 = 0x10b981ff
+pub const COL_ACCENT_SOFT: u32 = 0x064e3bff
+pub const COL_RED: u32 = 0xf43f5eff
+pub const COL_RED_SOFT: u32 = 0x4c0519ff
+pub const COL_TEXT: u32 = 0xe5e7ebff
+pub const COL_TEXT_MUTED: u32 = 0x9ca3afff
+pub const COL_CLIP_SCREEN: u32 = 0x1e3a5fff
+pub const COL_CLIP_SCREEN_B: u32 = 0x3b82f6ff
+pub const COL_CLIP_WEBCAM: u32 = 0x3b1f6eff
+pub const COL_CLIP_WEBCAM_B: u32 = 0x8b5cf6ff
+pub const COL_CLIP_AUDIO: u32 = 0x064e3bff
+pub const COL_CLIP_AUDIO_B: u32 = 0x10b981ff
+pub const COL_TRACK_BG: u32 = 0x0f121aff
+pub const COL_PREVIEW_BG: u32 = 0x07090dff
+pub const COL_RULER_BG: u32 = 0x10131bff
+pub const COL_TOAST_BG: u32 = 0x1e2538f0
+pub const COL_WHITE: u32 = 0xffffffff
+pub const COL_TRANSPARENT: u32 = 0x00000000
+
+// Layout constants
+priv const HEADER_H: f32 = 48.0
+priv const INSPECTOR_W: f32 = 296.0
+priv const TIMELINE_H: f32 = 216.0
+priv const TIMELINE_BAR_H: f32 = 34.0
+priv const RULER_H: f32 = 24.0
+priv const TRACK_LABEL_W: f32 = 128.0
+priv const TRACK_H: f32 = 34.0
+priv const TRACK_GAP: f32 = 4.0
+
+// -- Geometry & Retained UI Tree --------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct UiRect {
+    pub x: f32 = 0.0,
+    pub y: f32 = 0.0,
+    pub w: f32 = 0.0,
+    pub h: f32 = 0.0,
+}
+
+pub fn UiRect.new(x: f32, y: f32, w: f32, h: f32) -> UiRect {
+    UiRect { x, y, w, h }
+}
+
+pub fn UiRect.contains(r: UiRect, px: f32, py: f32) -> bool {
+    px >= r.x && py >= r.y && px < r.x + r.w && py < r.y + r.h
+}
+
+pub fn UiRect.inset(r: UiRect, pad: f32) -> UiRect {
+    let w = r.w - pad * 2.0
+    let h = r.h - pad * 2.0
+    UiRect {
+        x: r.x + pad,
+        y: r.y + pad,
+        w: if w < 0.0 { 0.0 } else { w },
+        h: if h < 0.0 { 0.0 } else { h },
+    }
+}
+
+/// Flex row layout with explicit item widths and uniform horizontal gap.
+pub fn layout_row(container: UiRect, widths: [f32], gap: f32) -> Vec<UiRect> {
+    let out: Vec<UiRect> = Vec.with_capacity(widths.len())
+    let cx = container.x
+    for w in widths {
+        out.push(UiRect.new(cx, container.y, w, container.h))
+        cx += w + gap
+    }
+    out
+}
+
+/// Flex column layout with explicit item heights and uniform vertical gap.
+pub fn layout_col(container: UiRect, heights: [f32], gap: f32) -> Vec<UiRect> {
+    let out: Vec<UiRect> = Vec.with_capacity(heights.len())
+    let cy = container.y
+    for h in heights {
+        out.push(UiRect.new(container.x, cy, container.w, h))
+        cy += h + gap
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub enum UiKind {
+    Root,
+    Panel,
+    Row,
+    Col,
+    Stack,
+    Button,
+    Label,
+    Badge,
+    Preview,
+    Ruler,
+    Track,
+    Clip,
+    Playhead,
+    Progress,
+    Dialog,
+    Toast,
+}
+
+priv fn ui_kind_name(k: UiKind) -> str {
+    match k {
+        .Root => "root",
+        .Panel => "panel",
+        .Row => "row",
+        .Col => "col",
+        .Stack => "stack",
+        .Button => "button",
+        .Label => "label",
+        .Badge => "badge",
+        .Preview => "preview",
+        .Ruler => "ruler",
+        .Track => "track",
+        .Clip => "clip",
+        .Playhead => "playhead",
+        .Progress => "progress",
+        .Dialog => "dialog",
+        .Toast => "toast",
+    }
+}
+
+@derive(Eq, Show)
+pub struct UiNode {
+    pub id: str,
+    pub kind: UiKind,
+    pub label: str,
+    pub rect: UiRect,
+    pub bg: u32 = 0,
+    pub border: u32 = 0,
+    pub fg: u32 = 0xe5e7ebff,
+    pub radius: f32 = 0.0,
+    pub clickable: bool = false,
+    pub selected: bool = false,
+    pub z: i32 = 0,
+}
+
+pub struct UiTree {
+    pub width: u32,
+    pub height: u32,
+    pub nodes: Vec<UiNode>,
+}
+
+pub fn UiTree.new(width: u32, height: u32) -> UiTree {
+    UiTree {
+        width: if width == 0 { 1280 } else { width },
+        height: if height == 0 { 800 } else { height },
+        nodes: Vec.with_capacity(64),
+    }
+}
+
+pub fn UiTree.clear(mut t: UiTree) {
+    t.nodes.clear()
+}
+
+pub fn UiTree.push(mut t: UiTree, move node: UiNode) -> u64 {
+    let idx = t.nodes.len()
+    t.nodes.push(move node)
+    idx
+}
+
+pub fn UiTree.find(t: UiTree, id: str) -> Option<UiNode> {
+    for n in t.nodes {
+        if n.id == id {
+            return .Some(n.clone())
+        }
+    }
+    .None
+}
+
+/// Z-order hit test returning the highest-z clickable node containing `(px, py)`.
+/// Ties break toward later-inserted nodes.
+pub fn UiTree.hit_test(t: UiTree, px: f32, py: f32) -> Option<str> {
+    let found = false
+    let best_z: i32 = -2_147_483_648
+    let best_id: str = ""
+    for n in t.nodes {
+        if !n.clickable {
+            continue
+        }
+        if !n.rect.contains(px, py) {
+            continue
+        }
+        if !found || n.z >= best_z {
+            found = true
+            best_z = n.z
+            best_id = n.id.clone()
+        }
+    }
+    if found { .Some(best_id) } else { .None }
+}
+
+/// Serializes the retained UI tree deterministically to JSON.
+pub fn UiTree.to_tree_json(t: UiTree, settled: bool) -> str {
+    let w = std.json.Writer.with_capacity(4096)
+    w.begin_object()
+    w.field_u64("nodeCount", t.nodes.len())
+    w.field_u64("width", t.width.to_u64())
+    w.field_u64("height", t.height.to_u64())
+    w.field_bool("settled", settled)
+    w.key("nodes")
+    w.begin_array()
+    for n in t.nodes {
+        w.begin_object()
+        w.field_str("id", n.id)
+        w.field_str("kind", ui_kind_name(n.kind))
+        w.field_str("label", n.label)
+        w.field_f64("x", n.rect.x.to_f64())
+        w.field_f64("y", n.rect.y.to_f64())
+        w.field_f64("w", n.rect.w.to_f64())
+        w.field_f64("h", n.rect.h.to_f64())
+        w.field_bool("clickable", n.clickable)
+        w.field_bool("selected", n.selected)
+        w.field_i64("z", n.z.to_i64())
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+// -- Editor Application State -----------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum ActivePanel {
+    Inspector,
+    Export,
+    Recorder,
+    CommandPalette,
+}
+
+priv fn active_panel_name(p: ActivePanel) -> str {
+    match p {
+        .Inspector => "Inspector",
+        .Export => "Export",
+        .Recorder => "Recorder",
+        .CommandPalette => "Commands",
+    }
+}
+
+priv fn format_timecode(seconds: f64, fps: f64) -> str {
+    let s = if seconds < 0.0 || !seconds.is_finite() { 0.0 } else { seconds }
+    let f = if fps <= 0.0 || !fps.is_finite() { 60.0 } else { fps }
+    let total_secs = s.floor().to_u64()
+    let mins = total_secs / 60
+    let secs = total_secs % 60
+    let frac = s - s.floor()
+    let frame = (frac * f).floor().to_u64()
+    let mm = if mins < 10 { "0$mins" } else { "$mins" }
+    let ss = if secs < 10 { "0$secs" } else { "$secs" }
+    let ff = if frame < 10 { "0$frame" } else { "$frame" }
+    "$mm:$ss:$ff"
+}
+
+priv fn format_secs_short(seconds: f64) -> str {
+    let tenths = (seconds * 10.0).round().to_i64()
+    let whole = tenths / 10
+    let rem = (tenths % 10).abs()
+    "${whole}.${rem}s"
+}
+
+priv fn find_clip_at_time(project: sf_core.Project, time: f64) -> Option<str> {
+    for track in project.tracks {
+        if track.kind != sf_core.TrackKind.Video {
+            continue
+        }
+        for clip in track.clips {
+            if time > clip.start + 0.05 && time < clip.start + clip.duration - 0.05 {
+                return .Some(clip.id.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn first_clip_id(project: sf_core.Project) -> Option<str> {
+    for track in project.tracks {
+        if !track.clips.is_empty() {
+            return .Some(track.clips[0].id.clone())
+        }
+    }
+    .None
+}
+
+priv fn recording_phase_label(phase: sf_io.capture.RecordingPhase) -> str {
+    match phase {
+        .Idle => "IDLE",
+        .Countdown => "COUNTDOWN",
+        .Recording => "RECORDING",
+        .Paused => "PAUSED",
+        .Stopping => "STOPPING",
+        .Stopped => "STOPPED",
+        .Cancelled => "CANCELLED",
+    }
+}
+
+pub struct AppState {
+    pub store: sf_core.Store,
+    pub transport: sf_core.Transport,
+    pub selected_clip_id: Option<str>,
+    pub zoom_level: f64,
+    pub active_panel: ActivePanel,
+    pub toast_message: str,
+    pub recording: sf_io.capture.RecordingSession,
+    pub project_path: Option<str>,
+    pub bundle_paths: sf_storage.BundlePaths,
+    pub width: u32,
+    pub height: u32,
+    pub tick_count: u64,
+    pub cursor_x: f32,
+    pub cursor_y: f32,
+    pub dirty: bool,
+    pub export_preset: str,
+    pub export_format: str,
+}
+
+pub fn AppState.from_project(
+    project: sf_core.Project,
+    bundle_paths: sf_storage.BundlePaths,
+    project_path: Option<str>,
+    width: u32,
+    height: u32,
+) -> AppState {
+    let dur = project.duration()
+    let transport = sf_core.Transport.new(if dur < 1.0 { 10.0 } else { dur })
+    let sel = first_clip_id(project)
+    let store = sf_core.Store.new(project)
+    store.select_clip(sel)
+    AppState {
+        store,
+        transport,
+        selected_clip_id: sel,
+        zoom_level: 1.0,
+        active_panel: .Inspector,
+        toast_message: "",
+        recording: sf_io.capture.RecordingSession.new(0.0),
+        project_path: project_path.clone(),
+        bundle_paths: bundle_paths.clone(),
+        width: if width == 0 { 1280 } else { width },
+        height: if height == 0 { 800 } else { height },
+        tick_count: 0,
+        cursor_x: 0.0,
+        cursor_y: 0.0,
+        dirty: true,
+        export_preset: "1080p60",
+        export_format: "MP4",
+    }
+}
+
+pub fn AppState.new_demo(width: u32, height: u32) -> AppState {
+    let project = sf_core.create_demo_project()
+    AppState.from_project(project, sf_storage.BundlePaths.new("."), .None, width, height)
+}
+
+pub fn AppState.resize(mut a: AppState, width: u32, height: u32) {
+    let nw = if width < 320 { 320 } else { width }
+    let nh = if height < 240 { 240 } else { height }
+    if nw != a.width || nh != a.height {
+        a.width = nw
+        a.height = nh
+        a.dirty = true
+    }
+}
+
+pub fn AppState.step(mut a: AppState, dt_s: f64) {
+    a.tick_count += 1
+    let now_s = a.tick_count.to_f64() * dt_s
+    if a.transport.is_playing() {
+        let _ = a.transport.advance(dt_s)
+        a.dirty = true
+    }
+    let rphase = a.recording.phase()
+    if rphase == .Countdown || rphase == .Recording {
+        a.recording.tick(now_s)
+        a.dirty = true
+    }
+}
+
+pub fn AppState.set_toast(mut a: AppState, msg: str) {
+    a.toast_message = msg.clone()
+    a.dirty = true
+}
+
+priv fn AppState.sync_duration(mut a: AppState) {
+    let dur = a.store.project().duration()
+    a.transport.set_duration(if dur < 1.0 { 1.0 } else { dur })
+}
+
+pub fn AppState.split_at_playhead(mut a: AppState) -> bool {
+    let t = a.transport.time()
+    let proj = a.store.project()
+    let target: Option<str> = match a.selected_clip_id {
+        .Some(cid) => {
+            match proj.find_clip(cid) {
+                .Some(c) if t > c.start + 0.05 && t < c.start + c.duration - 0.05 => .Some(cid.clone()),
+                _ => find_clip_at_time(proj, t),
+            }
+        }
+        .None => find_clip_at_time(proj, t),
+    }
+    let .Some(clip_id) = target else {
+        a.set_toast("Move playhead inside a clip to split")
+        return false
+    }
+    let next = sf_core.split_clip(proj, clip_id, t)
+    if a.store.replace("Split clip", next) {
+        a.sync_duration()
+        a.set_toast("Split clip at ${format_secs_short(t)}")
+        true
+    } else {
+        a.set_toast("Could not split clip at ${format_secs_short(t)}")
+        false
+    }
+}
+
+pub fn AppState.delete_selected(mut a: AppState) -> bool {
+    let sel_copy = a.selected_clip_id.clone()
+    let .Some(clip_id) = sel_copy else {
+        a.set_toast("No clip selected")
+        return false
+    }
+    let next = sf_core.remove_clip(a.store.project(), clip_id)
+    if a.store.replace("Remove clip", next) {
+        let next_sel = first_clip_id(a.store.project())
+        a.selected_clip_id = next_sel.clone()
+        a.store.select_clip(next_sel)
+        a.sync_duration()
+        a.set_toast("Removed clip $clip_id")
+        true
+    } else {
+        false
+    }
+}
+
+pub fn AppState.toggle_recording(mut a: AppState) -> bool {
+    let now_s = a.tick_count.to_f64() / 60.0
+    match a.recording.phase() {
+        .Idle | .Stopped | .Cancelled => {
+            let opts = sf_io.capture.RecordingOptions {
+                countdown_seconds: 0.0,
+                mic: true,
+                webcam: false,
+                system_audio: false,
+                surface_width: a.width,
+                surface_height: a.height,
+                source_id: "screen:x11:0",
+            }
+            let started = try {
+                a.recording.start(opts, now_s)?
+                true
+            } catch {
+                err => {
+                    a.set_toast(err.message())
+                    false
+                }
+            }
+            if started {
+                a.set_toast("Recording started")
+            }
+            started
+        }
+        .Countdown | .Recording | .Paused => {
+            let stopped = try {
+                let dur = a.recording.stop(now_s)?
+                a.set_toast("Recording stopped (${format_secs_short(dur)})")
+                true
+            } catch {
+                err => {
+                    a.set_toast(err.message())
+                    false
+                }
+            }
+            stopped
+        }
+        .Stopping => false,
+    }
+}
+
+pub fn AppState.handle_key(mut a: AppState, keysym: i32, mods: i32) -> bool {
+    let ctrl = (mods & MOD_CTRL) != 0
+    let shift = (mods & MOD_SHIFT) != 0
+    let lower = if keysym >= 65 && keysym <= 90 { keysym + 32 } else { keysym }
+
+    if lower == KEY_SPACE && !ctrl {
+        a.transport.toggle()
+        a.set_toast(if a.transport.is_playing() { "Playing" } else { "Paused" })
+        return true
+    }
+    if lower == KEY_Z && ctrl && !shift {
+        if a.store.undo() {
+            a.sync_duration()
+            a.set_toast("Undid last edit")
+        } else {
+            a.set_toast("Nothing to undo")
+        }
+        return true
+    }
+    if ((lower == KEY_Z && ctrl && shift) || (lower == KEY_Y && ctrl)) {
+        if a.store.redo() {
+            a.sync_duration()
+            a.set_toast("Redid edit")
+        } else {
+            a.set_toast("Nothing to redo")
+        }
+        return true
+    }
+    if lower == KEY_S && !ctrl {
+        return a.split_at_playhead()
+    }
+    if keysym == KEY_DELETE || keysym == KEY_BACKSPACE {
+        return a.delete_selected()
+    }
+    if keysym == KEY_LEFT {
+        let fps = a.store.project().canvas.fps
+        let step = 1.0 / (if fps > 0.0 { fps } else { 60.0 })
+        a.transport.seek(a.transport.time() - step)
+        a.dirty = true
+        return true
+    }
+    if keysym == KEY_RIGHT {
+        let fps = a.store.project().canvas.fps
+        let step = 1.0 / (if fps > 0.0 { fps } else { 60.0 })
+        a.transport.seek(a.transport.time() + step)
+        a.dirty = true
+        return true
+    }
+    if lower == KEY_R && !ctrl {
+        a.active_panel = if a.active_panel == .Recorder { .Inspector } else { .Recorder }
+        a.set_toast("Switched to ${active_panel_name(a.active_panel)}")
+        return true
+    }
+    if lower == KEY_E && !ctrl {
+        a.active_panel = if a.active_panel == .Export { .Inspector } else { .Export }
+        a.set_toast("Switched to ${active_panel_name(a.active_panel)}")
+        return true
+    }
+    if lower == KEY_K && !ctrl {
+        a.active_panel = if a.active_panel == .CommandPalette { .Inspector } else { .CommandPalette }
+        a.set_toast("Command palette")
+        return true
+    }
+    if keysym == KEY_ESCAPE {
+        a.active_panel = .Inspector
+        a.toast_message = ""
+        a.dirty = true
+        return true
+    }
+    false
+}
+
+priv fn compute_timeline_track_area(w: f32, h: f32) -> (f32, f32, f32, f32) {
+    let tl_y = h - TIMELINE_H
+    let content_x = TRACK_LABEL_W + 12.0
+    let content_w = w - content_x - 16.0
+    (content_x, tl_y + TIMELINE_BAR_H, if content_w < 80.0 { 80.0 } else { content_w }, h - (tl_y + TIMELINE_BAR_H))
+}
+
+pub fn AppState.handle_click(mut a: AppState, x: f32, y: f32, _button: i32) -> bool {
+    a.cursor_x = x
+    a.cursor_y = y
+    let tree = a.build_tree()
+    let .Some(hit_id) = tree.hit_test(x, y) else {
+        return false
+    }
+    if hit_id == "btn-play" {
+        a.transport.toggle()
+        a.set_toast(if a.transport.is_playing() { "Playing" } else { "Paused" })
+        return true
+    }
+    if hit_id == "btn-step-back" {
+        return a.handle_key(KEY_LEFT, 0)
+    }
+    if hit_id == "btn-step-fwd" {
+        return a.handle_key(KEY_RIGHT, 0)
+    }
+    if hit_id == "btn-undo" {
+        return a.handle_key(KEY_Z, MOD_CTRL)
+    }
+    if hit_id == "btn-redo" {
+        return a.handle_key(KEY_Z, MOD_CTRL | MOD_SHIFT)
+    }
+    if hit_id == "btn-split" {
+        return a.split_at_playhead()
+    }
+    if hit_id == "btn-delete" {
+        return a.delete_selected()
+    }
+    if hit_id == "btn-zoom-in" {
+        a.zoom_level = std.num.clamp(a.zoom_level * 1.25, 0.25, 8.0)
+        a.set_toast("Zoom ${(a.zoom_level * 100.0).round().to_u64()}%")
+        return true
+    }
+    if hit_id == "btn-zoom-out" {
+        a.zoom_level = std.num.clamp(a.zoom_level / 1.25, 0.25, 8.0)
+        a.set_toast("Zoom ${(a.zoom_level * 100.0).round().to_u64()}%")
+        return true
+    }
+    if hit_id == "btn-panel-inspector" {
+        a.active_panel = .Inspector
+        a.dirty = true
+        return true
+    }
+    if hit_id == "btn-panel-export" {
+        a.active_panel = .Export
+        a.dirty = true
+        return true
+    }
+    if hit_id == "btn-panel-recorder" {
+        a.active_panel = .Recorder
+        a.dirty = true
+        return true
+    }
+    if hit_id == "btn-panel-palette" {
+        a.active_panel = .CommandPalette
+        a.dirty = true
+        return true
+    }
+    if hit_id == "btn-rec-toggle" {
+        return a.toggle_recording()
+    }
+    if hit_id == "btn-export-preset" {
+        a.export_preset = match a.export_preset {
+            "1080p60" => "4K60",
+            "4K60" => "720p30",
+            _ => "1080p60",
+        }
+        a.set_toast("Preset: ${a.export_preset}")
+        return true
+    }
+    if hit_id == "btn-export-format" {
+        a.export_format = match a.export_format {
+            "MP4" => "WEBM",
+            "WEBM" => "GIF",
+            _ => "MP4",
+        }
+        a.set_toast("Format: ${a.export_format}")
+        return true
+    }
+    if hit_id == "btn-export-start" {
+        a.set_toast("Ready: run screenfast export --preset ${a.export_preset}")
+        return true
+    }
+    if hit_id == "timeline-ruler" {
+        let (rx, _, rw, _) = compute_timeline_track_area(a.width.to_f32(), a.height.to_f32())
+        let ratio = ((x - rx) / rw).to_f64()
+        let clamped = sf_core.clamp_f64(ratio, 0.0, 1.0)
+        let target_t = clamped * a.transport.duration() / a.zoom_level
+        a.transport.seek(target_t)
+        a.dirty = true
+        return true
+    }
+    if hit_id.starts_with("clip:") {
+        let cid = hit_id[5..hit_id.len()].clone()
+        a.selected_clip_id = .Some(cid.clone())
+        a.store.select_clip(.Some(cid.clone()))
+        a.set_toast("Selected $cid")
+        return true
+    }
+    if hit_id == "cmd-play" {
+        return a.handle_key(KEY_SPACE, 0)
+    }
+    if hit_id == "cmd-split" {
+        return a.split_at_playhead()
+    }
+    if hit_id == "cmd-undo" {
+        return a.handle_key(KEY_Z, MOD_CTRL)
+    }
+    if hit_id == "cmd-export" {
+        a.active_panel = .Export
+        a.dirty = true
+        return true
+    }
+    if hit_id == "cmd-record" {
+        a.active_panel = .Recorder
+        a.dirty = true
+        return true
+    }
+    false
+}
+
+priv fn push_button(
+    mut tree: UiTree,
+    id: str,
+    label: str,
+    rect: UiRect,
+    bg: u32,
+    border: u32,
+    fg: u32,
+    selected: bool,
+    z: i32,
+) {
+    let _ = tree.push(UiNode {
+        id: id.clone(),
+        kind: .Button,
+        label: label.clone(),
+        rect,
+        bg,
+        border,
+        fg,
+        radius: 5.0,
+        clickable: true,
+        selected,
+        z,
+    })
+}
+
+priv fn push_label(mut tree: UiTree, id: str, label: str, rect: UiRect, fg: u32, z: i32) {
+    let _ = tree.push(UiNode {
+        id: id.clone(),
+        kind: .Label,
+        label: label.clone(),
+        rect,
+        bg: COL_TRANSPARENT,
+        border: COL_TRANSPARENT,
+        fg,
+        radius: 0.0,
+        clickable: false,
+        selected: false,
+        z,
+    })
+}
+
+/// Builds the complete retained UI tree for the current editor state.
+pub fn AppState.build_tree(a: AppState) -> UiTree {
+    let w = a.width.to_f32()
+    let h = a.height.to_f32()
+    let insp_w = if w < 900.0 { w * 0.34 } else { INSPECTOR_W }
+    let tl_h = if h < 520.0 { h * 0.34 } else { TIMELINE_H }
+    let mid_h = if h > HEADER_H + tl_h + 60.0 { h - HEADER_H - tl_h } else { 60.0 }
+    let preview_w = if w > insp_w + 160.0 { w - insp_w } else { 160.0 }
+
+    let tree = UiTree.new(a.width, a.height)
+    let project = a.store.project()
+    let fps = if project.canvas.fps > 0.0 { project.canvas.fps } else { 60.0 }
+    let dur = a.transport.duration()
+    let play_t = a.transport.time()
+
+    // Root canvas
+    tree.push(UiNode {
+        id: "root",
+        kind: .Root,
+        label: project.name.clone(),
+        rect: UiRect.new(0.0, 0.0, w, h),
+        bg: COL_CANVAS,
+        border: COL_TRANSPARENT,
+        fg: COL_TEXT,
+        radius: 0.0,
+        clickable: false,
+        selected: false,
+        z: 0,
+    })
+
+    // Header bar
+    tree.push(UiNode {
+        id: "header",
+        kind: .Panel,
+        label: "ScreenFast Studio",
+        rect: UiRect.new(0.0, 0.0, w, HEADER_H),
+        bg: COL_PANEL,
+        border: COL_BORDER,
+        fg: COL_TEXT,
+        radius: 0.0,
+        clickable: false,
+        selected: false,
+        z: 10,
+    })
+    tree.push(UiNode {
+        id: "brand-badge",
+        kind: .Badge,
+        label: "SCREENFAST",
+        rect: UiRect.new(12.0, 10.0, 96.0, 28.0),
+        bg: COL_ACCENT_SOFT,
+        border: COL_ACCENT,
+        fg: COL_ACCENT,
+        radius: 5.0,
+        clickable: false,
+        selected: false,
+        z: 12,
+    })
+    push_label(mut tree, "project-title", project.name.clone(), UiRect.new(118.0, 16.0, 220.0, 18.0), COL_TEXT, 12)
+
+    // Transport cluster (centered in header)
+    let tc_str = format_timecode(play_t, fps)
+    let play_lbl = if a.transport.is_playing() { "PAUSE" } else { "PLAY" }
+    let t_x = if w * 0.5 - 150.0 > 240.0 { w * 0.5 - 150.0 } else { 240.0 }
+    let t_rects = layout_row(UiRect.new(t_x, 9.0, 300.0, 30.0), [32.0, 68.0, 32.0, 96.0], 6.0)
+    push_button(mut tree, "btn-step-back", "<|", t_rects[0], COL_CONTROL, COL_BORDER, COL_TEXT, false, 15)
+    push_button(
+        mut tree,
+        "btn-play",
+        play_lbl,
+        t_rects[1],
+        if a.transport.is_playing() { COL_RED_SOFT } else { COL_ACCENT_SOFT },
+        if a.transport.is_playing() { COL_RED } else { COL_ACCENT },
+        if a.transport.is_playing() { COL_RED } else { COL_ACCENT },
+        a.transport.is_playing(),
+        15,
+    )
+    push_button(mut tree, "btn-step-fwd", "|>", t_rects[2], COL_CONTROL, COL_BORDER, COL_TEXT, false, 15)
+    tree.push(UiNode {
+        id: "timecode",
+        kind: .Badge,
+        label: tc_str,
+        rect: t_rects[3],
+        bg: COL_CANVAS,
+        border: COL_BORDER,
+        fg: COL_TEXT,
+        radius: 5.0,
+        clickable: false,
+        selected: false,
+        z: 14,
+    })
+
+    // Right-side panel switcher tabs
+    let tab_total = 4.0 * 66.0 + 3.0 * 6.0
+    let tab_x = if w - tab_total - 12.0 > t_x + 252.0 { w - tab_total - 12.0 } else { t_x + 252.0 }
+    let tabs = layout_row(UiRect.new(tab_x, 9.0, tab_total, 30.0), [66.0, 66.0, 66.0, 66.0], 6.0)
+    push_button(
+        mut tree,
+        "btn-panel-inspector",
+        "INSP",
+        tabs[0],
+        if a.active_panel == .Inspector { COL_ACCENT_SOFT } else { COL_CONTROL },
+        if a.active_panel == .Inspector { COL_ACCENT } else { COL_BORDER },
+        if a.active_panel == .Inspector { COL_ACCENT } else { COL_TEXT_MUTED },
+        a.active_panel == .Inspector,
+        15,
+    )
+    push_button(
+        mut tree,
+        "btn-panel-export",
+        "EXPORT",
+        tabs[1],
+        if a.active_panel == .Export { COL_ACCENT_SOFT } else { COL_CONTROL },
+        if a.active_panel == .Export { COL_ACCENT } else { COL_BORDER },
+        if a.active_panel == .Export { COL_ACCENT } else { COL_TEXT_MUTED },
+        a.active_panel == .Export,
+        15,
+    )
+    let rec_active = a.recording.phase() == .Recording
+    push_button(
+        mut tree,
+        "btn-panel-recorder",
+        if rec_active { "REC*" } else { "REC" },
+        tabs[2],
+        if a.active_panel == .Recorder || rec_active { COL_RED_SOFT } else { COL_CONTROL },
+        if a.active_panel == .Recorder || rec_active { COL_RED } else { COL_BORDER },
+        if a.active_panel == .Recorder || rec_active { COL_RED } else { COL_TEXT_MUTED },
+        a.active_panel == .Recorder,
+        15,
+    )
+    push_button(
+        mut tree,
+        "btn-panel-palette",
+        "CMD",
+        tabs[3],
+        if a.active_panel == .CommandPalette { COL_ACCENT_SOFT } else { COL_CONTROL },
+        if a.active_panel == .CommandPalette { COL_ACCENT } else { COL_BORDER },
+        if a.active_panel == .CommandPalette { COL_ACCENT } else { COL_TEXT_MUTED },
+        a.active_panel == .CommandPalette,
+        15,
+    )
+
+    // Preview stage
+    tree.push(UiNode {
+        id: "preview-stage",
+        kind: .Panel,
+        label: "Preview Stage",
+        rect: UiRect.new(0.0, HEADER_H, preview_w, mid_h),
+        bg: COL_CANVAS,
+        border: COL_BORDER,
+        fg: COL_TEXT,
+        radius: 0.0,
+        clickable: false,
+        selected: false,
+        z: 2,
+    })
+
+    // Inner 16:9 viewport inside preview stage
+    let pad = 24.0
+    let avail_w = if preview_w - pad * 2.0 > 64.0 { preview_w - pad * 2.0 } else { 64.0 }
+    let avail_h = if mid_h - pad * 2.0 - 24.0 > 36.0 { mid_h - pad * 2.0 - 24.0 } else { 36.0 }
+    let aspect: f32 = project.canvas.width.to_f32() / (if project.canvas.height > 0 { project.canvas.height.to_f32() } else { 1.0 })
+    let vp_w = avail_w
+    let vp_h = vp_w / aspect
+    if vp_h > avail_h {
+        vp_h = avail_h
+        vp_w = vp_h * aspect
+    }
+    let vp_x = (preview_w - vp_w) * 0.5
+    let vp_y = HEADER_H + (mid_h - 24.0 - vp_h) * 0.5
+    tree.push(UiNode {
+        id: "preview-viewport",
+        kind: .Preview,
+        label: "${project.canvas.width}x${project.canvas.height} @ ${fps.round().to_u64()}fps",
+        rect: UiRect.new(vp_x, vp_y, vp_w, vp_h),
+        bg: COL_PREVIEW_BG,
+        border: COL_BORDER,
+        fg: COL_TEXT_MUTED,
+        radius: 8.0,
+        clickable: false,
+        selected: false,
+        z: 4,
+    })
+
+    // Preview progress bar
+    let prog_y = HEADER_H + mid_h - 18.0
+    tree.push(UiNode {
+        id: "preview-meta",
+        kind: .Label,
+        label: "${project.canvas.width}x${project.canvas.height}  ${format_secs_short(play_t)} / ${format_secs_short(dur)}",
+        rect: UiRect.new(vp_x, prog_y - 4.0, vp_w, 16.0),
+        bg: COL_TRANSPARENT,
+        border: COL_TRANSPARENT,
+        fg: COL_TEXT_MUTED,
+        radius: 0.0,
+        clickable: false,
+        selected: false,
+        z: 5,
+    })
+
+    // Right panel (Inspector / Export / Recorder / CommandPalette)
+    let insp_x = preview_w
+    tree.push(UiNode {
+        id: "inspector-panel",
+        kind: .Panel,
+        label: active_panel_name(a.active_panel),
+        rect: UiRect.new(insp_x, HEADER_H, insp_w, mid_h),
+        bg: COL_PANEL,
+        border: COL_BORDER,
+        fg: COL_TEXT,
+        radius: 0.0,
+        clickable: false,
+        selected: false,
+        z: 10,
+    })
+    let px = insp_x + 16.0
+    let pw = if insp_w - 32.0 > 60.0 { insp_w - 32.0 } else { 60.0 }
+    let py = HEADER_H + 16.0
+    push_label(mut tree, "panel-title", active_panel_name(a.active_panel), UiRect.new(px, py, pw, 20.0), COL_TEXT, 12)
+    let cy = py + 28.0
+
+    match a.active_panel {
+        .Inspector => {
+            let sel_clip_opt: Option<sf_core.Clip> = match a.selected_clip_id {
+                .Some(cid) => project.find_clip(cid),
+                .None => .None,
+            }
+            match sel_clip_opt {
+                .Some(clip) => {
+                    tree.push(UiNode {
+                        id: "insp-card-clip",
+                        kind: .Panel,
+                        label: "CLIP: ${clip.name}",
+                        rect: UiRect.new(px, cy, pw, 92.0),
+                        bg: COL_CONTROL,
+                        border: COL_BORDER,
+                        fg: COL_TEXT,
+                        radius: 6.0,
+                        clickable: false,
+                        selected: false,
+                        z: 12,
+                    })
+                    push_label(mut tree, "insp-clip-id", "ID: ${clip.id}", UiRect.new(px + 10.0, cy + 28.0, pw - 20.0, 14.0), COL_TEXT_MUTED, 13)
+                    push_label(mut tree, "insp-clip-start", "START: ${format_secs_short(clip.start)}", UiRect.new(px + 10.0, cy + 48.0, pw - 20.0, 14.0), COL_TEXT, 13)
+                    push_label(mut tree, "insp-clip-dur", "LEN: ${format_secs_short(clip.duration)}", UiRect.new(px + 10.0, cy + 68.0, pw - 20.0, 14.0), COL_TEXT, 13)
+
+                    let ty = cy + 106.0
+                    tree.push(UiNode {
+                        id: "insp-card-xform",
+                        kind: .Panel,
+                        label: "TRANSFORM",
+                        rect: UiRect.new(px, ty, pw, 96.0),
+                        bg: COL_CONTROL,
+                        border: COL_BORDER,
+                        fg: COL_TEXT,
+                        radius: 6.0,
+                        clickable: false,
+                        selected: false,
+                        z: 12,
+                    })
+                    push_label(mut tree, "insp-xform-pos", "XY: ${clip.transform.x.round().to_i64()}, ${clip.transform.y.round().to_i64()}", UiRect.new(px + 10.0, ty + 28.0, pw - 20.0, 14.0), COL_TEXT, 13)
+                    push_label(mut tree, "insp-xform-size", "WH: ${clip.transform.width.round().to_i64()}x${clip.transform.height.round().to_i64()}", UiRect.new(px + 10.0, ty + 48.0, pw - 20.0, 14.0), COL_TEXT, 13)
+                    push_label(mut tree, "insp-xform-op", "OPAC: ${(clip.transform.opacity * 100.0).round().to_u64()}%  RAD: ${clip.transform.radius.round().to_u64()}", UiRect.new(px + 10.0, ty + 68.0, pw - 20.0, 14.0), COL_TEXT_MUTED, 13)
+
+                    let ay = ty + 112.0
+                    let act = layout_row(UiRect.new(px, ay, pw, 30.0), [(pw - 8.0) * 0.5, (pw - 8.0) * 0.5], 8.0)
+                    push_button(mut tree, "btn-split", "SPLIT [S]", act[0], COL_CONTROL_ALT, COL_BORDER, COL_TEXT, false, 15)
+                    push_button(mut tree, "btn-delete", "DEL", act[1], COL_RED_SOFT, COL_RED, COL_RED, false, 15)
+                }
+                .None => {
+                    push_label(mut tree, "insp-empty", "Select a clip on timeline", UiRect.new(px, cy + 12.0, pw, 18.0), COL_TEXT_MUTED, 13)
+                }
+            }
+            let sy = HEADER_H + mid_h - 46.0
+            if sy > cy + 250.0 {
+                let hist = layout_row(UiRect.new(px, sy, pw, 30.0), [(pw - 8.0) * 0.5, (pw - 8.0) * 0.5], 8.0)
+                push_button(mut tree, "btn-undo", "UNDO", hist[0], COL_CONTROL, COL_BORDER, if a.store.can_undo() { COL_TEXT } else { COL_TEXT_MUTED }, false, 15)
+                push_button(mut tree, "btn-redo", "REDO", hist[1], COL_CONTROL, COL_BORDER, if a.store.can_redo() { COL_TEXT } else { COL_TEXT_MUTED }, false, 15)
+            }
+        }
+        .Export => {
+            tree.push(UiNode {
+                id: "dialog-export",
+                kind: .Dialog,
+                label: "EXPORT VIDEO",
+                rect: UiRect.new(px, cy, pw, 180.0),
+                bg: COL_CONTROL,
+                border: COL_BORDER,
+                fg: COL_TEXT,
+                radius: 6.0,
+                clickable: false,
+                selected: false,
+                z: 12,
+            })
+            push_button(mut tree, "btn-export-preset", "PRESET: ${a.export_preset}", UiRect.new(px + 12.0, cy + 34.0, pw - 24.0, 32.0), COL_CONTROL_ALT, COL_BORDER, COL_TEXT, false, 15)
+            push_button(mut tree, "btn-export-format", "FORMAT: ${a.export_format}", UiRect.new(px + 12.0, cy + 76.0, pw - 24.0, 32.0), COL_CONTROL_ALT, COL_BORDER, COL_TEXT, false, 15)
+            push_button(mut tree, "btn-export-start", "EXPORT PROJECT", UiRect.new(px + 12.0, cy + 126.0, pw - 24.0, 34.0), COL_ACCENT_SOFT, COL_ACCENT, COL_ACCENT, true, 15)
+        }
+        .Recorder => {
+            let snap = a.recording.snapshot()
+            let is_rec = snap.phase == .Recording
+            tree.push(UiNode {
+                id: "dialog-recorder",
+                kind: .Dialog,
+                label: "CAPTURE SESSION",
+                rect: UiRect.new(px, cy, pw, 176.0),
+                bg: COL_CONTROL,
+                border: if is_rec { COL_RED } else { COL_BORDER },
+                fg: COL_TEXT,
+                radius: 6.0,
+                clickable: false,
+                selected: false,
+                z: 12,
+            })
+            push_label(mut tree, "rec-phase", "STATE: ${recording_phase_label(snap.phase)}", UiRect.new(px + 12.0, cy + 34.0, pw - 24.0, 16.0), if is_rec { COL_RED } else { COL_TEXT }, 13)
+            push_label(mut tree, "rec-elapsed", "TIME: ${format_secs_short(snap.elapsed)}", UiRect.new(px + 12.0, cy + 56.0, pw - 24.0, 16.0), COL_TEXT_MUTED, 13)
+            push_label(mut tree, "rec-src", "SRC: PRIMARY DISPLAY", UiRect.new(px + 12.0, cy + 78.0, pw - 24.0, 16.0), COL_TEXT_MUTED, 13)
+            push_button(
+                mut tree,
+                "btn-rec-toggle",
+                if is_rec { "STOP RECORDING" } else { "START RECORDING" },
+                UiRect.new(px + 12.0, cy + 122.0, pw - 24.0, 34.0),
+                COL_RED_SOFT,
+                COL_RED,
+                COL_RED,
+                is_rec,
+                15,
+            )
+        }
+        .CommandPalette => {
+            tree.push(UiNode {
+                id: "dialog-palette",
+                kind: .Dialog,
+                label: "COMMANDS",
+                rect: UiRect.new(px, cy, pw, 224.0),
+                bg: COL_CONTROL,
+                border: COL_ACCENT,
+                fg: COL_TEXT,
+                radius: 6.0,
+                clickable: false,
+                selected: false,
+                z: 12,
+            })
+            let cmd_rects = layout_col(UiRect.new(px + 12.0, cy + 32.0, pw - 24.0, 30.0), [30.0, 30.0, 30.0, 30.0, 30.0], 6.0)
+            push_button(mut tree, "cmd-play", "PLAY / PAUSE [SPC]", cmd_rects[0], COL_CONTROL_ALT, COL_BORDER, COL_TEXT, false, 15)
+            push_button(mut tree, "cmd-split", "SPLIT CLIP [S]", cmd_rects[1], COL_CONTROL_ALT, COL_BORDER, COL_TEXT, false, 15)
+            push_button(mut tree, "cmd-undo", "UNDO [CTRL+Z]", cmd_rects[2], COL_CONTROL_ALT, COL_BORDER, COL_TEXT, false, 15)
+            push_button(mut tree, "cmd-export", "OPEN EXPORT [E]", cmd_rects[3], COL_CONTROL_ALT, COL_BORDER, COL_TEXT, false, 15)
+            push_button(mut tree, "cmd-record", "OPEN RECORDER [R]", cmd_rects[4], COL_CONTROL_ALT, COL_BORDER, COL_TEXT, false, 15)
+        }
+    }
+
+    // Bottom Timeline Panel
+    let tl_y = h - tl_h
+    tree.push(UiNode {
+        id: "timeline-panel",
+        kind: .Panel,
+        label: "Timeline",
+        rect: UiRect.new(0.0, tl_y, w, tl_h),
+        bg: COL_PANEL,
+        border: COL_BORDER,
+        fg: COL_TEXT,
+        radius: 0.0,
+        clickable: false,
+        selected: false,
+        z: 10,
+    })
+
+    // Timeline toolbar
+    push_label(mut tree, "timeline-label", "TIMELINE", UiRect.new(14.0, tl_y + 10.0, 88.0, 14.0), COL_TEXT_MUTED, 12)
+    let tb_btns = layout_row(UiRect.new(112.0, tl_y + 5.0, 280.0, 24.0), [56.0, 56.0, 46.0, 46.0], 6.0)
+    push_button(mut tree, "btn-undo", "UNDO", tb_btns[0], COL_CONTROL, COL_BORDER, if a.store.can_undo() { COL_TEXT } else { COL_TEXT_MUTED }, false, 15)
+    push_button(mut tree, "btn-redo", "REDO", tb_btns[1], COL_CONTROL, COL_BORDER, if a.store.can_redo() { COL_TEXT } else { COL_TEXT_MUTED }, false, 15)
+    push_button(mut tree, "btn-zoom-out", "-", tb_btns[2], COL_CONTROL, COL_BORDER, COL_TEXT, false, 15)
+    push_button(mut tree, "btn-zoom-in", "+", tb_btns[3], COL_CONTROL, COL_BORDER, COL_TEXT, false, 15)
+    push_label(mut tree, "zoom-readout", "${(a.zoom_level * 100.0).round().to_u64()}%", UiRect.new(330.0, tl_y + 10.0, 64.0, 14.0), COL_TEXT_MUTED, 12)
+
+    // Ruler
+    let content_x = TRACK_LABEL_W + 12.0
+    let content_w = if w - content_x - 16.0 > 80.0 { w - content_x - 16.0 } else { 80.0 }
+    let ruler_y = tl_y + TIMELINE_BAR_H
+    tree.push(UiNode {
+        id: "timeline-ruler",
+        kind: .Ruler,
+        label: "Ruler",
+        rect: UiRect.new(content_x, ruler_y, content_w, RULER_H),
+        bg: COL_RULER_BG,
+        border: COL_BORDER,
+        fg: COL_TEXT_MUTED,
+        radius: 0.0,
+        clickable: true,
+        selected: false,
+        z: 12,
+    })
+
+    // Tracks & clips
+    let track_y = ruler_y + RULER_H + 6.0
+    let px_per_sec = (content_w / (if dur > 0.1 { dur.to_f32() } else { 1.0 })) * a.zoom_level.to_f32()
+    for ti in 0..project.tracks.len() {
+        let ty = track_y + ti.to_f32() * (TRACK_H + TRACK_GAP)
+        if ty + TRACK_H > h - 4.0 {
+            break
+        }
+        let track = project.tracks[ti]
+        tree.push(UiNode {
+            id: "track-hdr:${track.id}",
+            kind: .Label,
+            label: if track.muted { "${track.name} [M]" } else { track.name.clone() },
+            rect: UiRect.new(10.0, ty, TRACK_LABEL_W - 8.0, TRACK_H),
+            bg: COL_CONTROL,
+            border: COL_BORDER,
+            fg: if track.muted { COL_TEXT_MUTED } else { COL_TEXT },
+            radius: 4.0,
+            clickable: false,
+            selected: false,
+            z: 11,
+        })
+        tree.push(UiNode {
+            id: "track:${track.id}",
+            kind: .Track,
+            label: track.name.clone(),
+            rect: UiRect.new(content_x, ty, content_w, TRACK_H),
+            bg: COL_TRACK_BG,
+            border: COL_BORDER,
+            fg: COL_TEXT_MUTED,
+            radius: 4.0,
+            clickable: false,
+            selected: false,
+            z: 11,
+        })
+        for clip in track.clips {
+            let cx = content_x + clip.start.to_f32() * px_per_sec
+            let cw = clip.duration.to_f32() * px_per_sec
+            if cx >= content_x + content_w || cx + cw <= content_x {
+                continue
+            }
+            let draw_x = if cx < content_x { content_x } else { cx }
+            let draw_r = if cx + cw > content_x + content_w { content_x + content_w } else { cx + cw }
+            let draw_w = draw_r - draw_x
+            if draw_w < 2.0 {
+                continue
+            }
+            let (cbg, cbd) = match clip.kind {
+                .Screen => (COL_CLIP_SCREEN, COL_CLIP_SCREEN_B),
+                .Webcam => (COL_CLIP_WEBCAM, COL_CLIP_WEBCAM_B),
+                .Audio => (COL_CLIP_AUDIO, COL_CLIP_AUDIO_B),
+                _ => (COL_CONTROL_ALT, COL_ACCENT),
+            }
+            let is_sel = match a.selected_clip_id {
+                .Some(sid) => sid == clip.id,
+                .None => false,
+            }
+            tree.push(UiNode {
+                id: "clip:${clip.id}",
+                kind: .Clip,
+                label: clip.name.clone(),
+                rect: UiRect.new(draw_x, ty + 3.0, draw_w, TRACK_H - 6.0),
+                bg: cbg,
+                border: if is_sel { COL_WHITE } else { cbd },
+                fg: COL_TEXT,
+                radius: 4.0,
+                clickable: true,
+                selected: is_sel,
+                z: 14,
+            })
+        }
+    }
+
+    // Playhead vertical line
+    let ph_x = content_x + play_t.to_f32() * px_per_sec
+    if ph_x >= content_x && ph_x <= content_x + content_w {
+        tree.push(UiNode {
+            id: "playhead",
+            kind: .Playhead,
+            label: format_secs_short(play_t),
+            rect: UiRect.new(ph_x - 1.0, ruler_y, 2.0, h - ruler_y - 4.0),
+            bg: COL_RED,
+            border: COL_RED,
+            fg: COL_WHITE,
+            radius: 0.0,
+            clickable: false,
+            selected: false,
+            z: 20,
+        })
+    }
+
+    // Toast notification
+    if !a.toast_message.is_empty() {
+        let tw: f32 = if a.toast_message.len().to_f32() * 7.0 + 28.0 < 360.0 {
+            a.toast_message.len().to_f32() * 7.0 + 28.0
+        } else {
+            360.0
+        }
+        tree.push(UiNode {
+            id: "toast",
+            kind: .Toast,
+            label: a.toast_message.clone(),
+            rect: UiRect.new(preview_w - tw - 16.0, tl_y - 40.0, tw, 30.0),
+            bg: COL_TOAST_BG,
+            border: COL_ACCENT,
+            fg: COL_TEXT,
+            radius: 6.0,
+            clickable: false,
+            selected: false,
+            z: 30,
+        })
+    }
+
+    tree
+}
+
+// -- Built-in 5x7 Bitmap ASCII Font -----------------------------------------------------------
+// Packs 7 rows of 5 bits (row 0 in bits 0..4, bit 4 is leftmost pixel of each row).
+
+priv fn p57(r0: u8, r1: u8, r2: u8, r3: u8, r4: u8, r5: u8, r6: u8) -> u64 {
+    r0.to_u64()
+        | (r1.to_u64() << 5)
+        | (r2.to_u64() << 10)
+        | (r3.to_u64() << 15)
+        | (r4.to_u64() << 20)
+        | (r5.to_u64() << 25)
+        | (r6.to_u64() << 30)
+}
+
+priv fn glyph_5x7(raw_ch: u8) -> u64 {
+    let ch = if raw_ch >= 97 && raw_ch <= 122 { raw_ch - 32 } else { raw_ch }
+    match ch {
+        32 => 0,
+        33 => p57(0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04), // !
+        34 => p57(0x0a, 0x0a, 0x00, 0x00, 0x00, 0x00, 0x00), // "
+        35 => p57(0x0a, 0x1f, 0x0a, 0x0a, 0x1f, 0x0a, 0x00), // #
+        36 => p57(0x04, 0x0f, 0x14, 0x0e, 0x05, 0x1e, 0x04), // $
+        37 => p57(0x18, 0x19, 0x02, 0x04, 0x08, 0x13, 0x03), // %
+        38 => p57(0x0c, 0x12, 0x14, 0x08, 0x15, 0x12, 0x0d), // &
+        39 => p57(0x04, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00), // '
+        40 => p57(0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02), // (
+        41 => p57(0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08), // )
+        42 => p57(0x00, 0x04, 0x15, 0x0e, 0x15, 0x04, 0x00), // *
+        43 => p57(0x00, 0x04, 0x04, 0x1f, 0x04, 0x04, 0x00), // +
+        44 => p57(0x00, 0x00, 0x00, 0x00, 0x0c, 0x04, 0x08), // ,
+        45 => p57(0x00, 0x00, 0x00, 0x1f, 0x00, 0x00, 0x00), // -
+        46 => p57(0x00, 0x00, 0x00, 0x00, 0x00, 0x0c, 0x0c), // .
+        47 => p57(0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10), // /
+        48 => p57(0x0e, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0e), // 0
+        49 => p57(0x04, 0x0c, 0x04, 0x04, 0x04, 0x04, 0x0e), // 1
+        50 => p57(0x0e, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1f), // 2
+        51 => p57(0x1f, 0x02, 0x04, 0x06, 0x01, 0x11, 0x0e), // 3
+        52 => p57(0x02, 0x06, 0x0a, 0x12, 0x1f, 0x02, 0x02), // 4
+        53 => p57(0x1f, 0x10, 0x1e, 0x01, 0x01, 0x11, 0x0e), // 5
+        54 => p57(0x06, 0x08, 0x10, 0x1e, 0x11, 0x11, 0x0e), // 6
+        55 => p57(0x1f, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08), // 7
+        56 => p57(0x0e, 0x11, 0x11, 0x0e, 0x11, 0x11, 0x0e), // 8
+        57 => p57(0x0e, 0x11, 0x11, 0x0f, 0x01, 0x02, 0x0c), // 9
+        58 => p57(0x00, 0x0c, 0x0c, 0x00, 0x0c, 0x0c, 0x00), // :
+        59 => p57(0x00, 0x0c, 0x0c, 0x00, 0x0c, 0x04, 0x08), // ;
+        60 => p57(0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02), // <
+        61 => p57(0x00, 0x00, 0x1f, 0x00, 0x1f, 0x00, 0x00), // =
+        62 => p57(0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08), // >
+        63 => p57(0x0e, 0x11, 0x01, 0x02, 0x04, 0x00, 0x04), // ?
+        64 => p57(0x0e, 0x11, 0x17, 0x15, 0x17, 0x10, 0x0e), // @
+        65 => p57(0x0e, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11), // A
+        66 => p57(0x1e, 0x11, 0x11, 0x1e, 0x11, 0x11, 0x1e), // B
+        67 => p57(0x0e, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0e), // C
+        68 => p57(0x1e, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1e), // D
+        69 => p57(0x1f, 0x10, 0x10, 0x1e, 0x10, 0x10, 0x1f), // E
+        70 => p57(0x1f, 0x10, 0x10, 0x1e, 0x10, 0x10, 0x10), // F
+        71 => p57(0x0e, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0f), // G
+        72 => p57(0x11, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11), // H
+        73 => p57(0x0e, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0e), // I
+        74 => p57(0x07, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0c), // J
+        75 => p57(0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11), // K
+        76 => p57(0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1f), // L
+        77 => p57(0x11, 0x1b, 0x15, 0x15, 0x11, 0x11, 0x11), // M
+        78 => p57(0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11), // N
+        79 => p57(0x0e, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0e), // O
+        80 => p57(0x1e, 0x11, 0x11, 0x1e, 0x10, 0x10, 0x10), // P
+        81 => p57(0x0e, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0d), // Q
+        82 => p57(0x1e, 0x11, 0x11, 0x1e, 0x14, 0x12, 0x11), // R
+        83 => p57(0x0f, 0x10, 0x10, 0x0e, 0x01, 0x01, 0x1e), // S
+        84 => p57(0x1f, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04), // T
+        85 => p57(0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0e), // U
+        86 => p57(0x11, 0x11, 0x11, 0x11, 0x11, 0x0a, 0x04), // V
+        87 => p57(0x11, 0x11, 0x11, 0x15, 0x15, 0x1b, 0x11), // W
+        88 => p57(0x11, 0x11, 0x0a, 0x04, 0x0a, 0x11, 0x11), // X
+        89 => p57(0x11, 0x11, 0x0a, 0x04, 0x04, 0x04, 0x04), // Y
+        90 => p57(0x1f, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1f), // Z
+        91 => p57(0x0e, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0e), // [
+        92 => p57(0x10, 0x08, 0x08, 0x04, 0x02, 0x02, 0x01), // backslash
+        93 => p57(0x0e, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0e), // ]
+        95 => p57(0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1f), // _
+        124 => p57(0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04), // |
+        _ => p57(0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00),
+    }
+}
+
+// -- Software RGBA8 Rasterizer ----------------------------------------------------------------
+
+priv fn blend_pixel(mut dst: Vec<u8>, idx: u64, color: u32) {
+    let sa = color & 0xff
+    if sa == 0 {
+        return
+    }
+    let sr = (color >> 24) & 0xff
+    let sg = (color >> 16) & 0xff
+    let sb = (color >> 8) & 0xff
+    if sa == 255 {
+        dst[idx] = sr.to_u8()
+        dst[idx + 1] = sg.to_u8()
+        dst[idx + 2] = sb.to_u8()
+        dst[idx + 3] = 255u8
+        return
+    }
+    let inv = 255 - sa
+    let dr = dst[idx].to_u32()
+    let dg = dst[idx + 1].to_u32()
+    let db = dst[idx + 2].to_u32()
+    dst[idx] = ((sr * sa + dr * inv) / 255).to_u8()
+    dst[idx + 1] = ((sg * sa + dg * inv) / 255).to_u8()
+    dst[idx + 2] = ((sb * sa + db * inv) / 255).to_u8()
+    dst[idx + 3] = 255u8
+}
+
+priv fn fill_rect_px(mut buf: Vec<u8>, sw: i32, sh: i32, x0: i32, y0: i32, w: i32, h: i32, color: u32) {
+    if (color & 0xff) == 0 || w <= 0 || h <= 0 {
+        return
+    }
+    let lx = if x0 < 0 { 0 } else { x0 }
+    let ly = if y0 < 0 { 0 } else { y0 }
+    let rx = if x0 + w > sw { sw } else { x0 + w }
+    let ry = if y0 + h > sh { sh } else { y0 + h }
+    if lx >= rx || ly >= ry {
+        return
+    }
+    let stride = sw.to_u64() * 4
+    let sa = color & 0xff
+    let sr = ((color >> 24) & 0xff).to_u8()
+    let sg = ((color >> 16) & 0xff).to_u8()
+    let sb = ((color >> 8) & 0xff).to_u8()
+    let y = ly
+    while y < ry {
+        let row_base = y.to_u64() * stride
+        let x = lx
+        if sa == 255 {
+            while x < rx {
+                let idx = row_base + x.to_u64() * 4
+                buf[idx] = sr
+                buf[idx + 1] = sg
+                buf[idx + 2] = sb
+                buf[idx + 3] = 255u8
+                x += 1
+            }
+        } else {
+            while x < rx {
+                blend_pixel(mut buf, row_base + x.to_u64() * 4, color)
+                x += 1
+            }
+        }
+        y += 1
+    }
+}
+
+priv fn corner_inset(dy: i32, r: i32) -> i32 {
+    if r <= 0 || dy >= r {
+        return 0
+    }
+    let y = r - dy - 1
+    let inside = (r * r - y * y).to_f64()
+    if inside <= 0.0 {
+        return r
+    }
+    let dx = inside.sqrt().to_i32()
+    let inset = r - dx
+    if inset < 0 { 0 } else { inset }
+}
+
+priv fn fill_rounded_rect_px(mut buf: Vec<u8>, sw: i32, sh: i32, x0: i32, y0: i32, w: i32, h: i32, radius: i32, color: u32) {
+    if (color & 0xff) == 0 || w <= 0 || h <= 0 {
+        return
+    }
+    let max_r = (if w < h { w } else { h }) / 2
+    let r = if radius > max_r { max_r } else if radius < 0 { 0 } else { radius }
+    if r == 0 {
+        fill_rect_px(mut buf, sw, sh, x0, y0, w, h, color)
+        return
+    }
+    let dy = 0
+    while dy < h {
+        let top_d = dy
+        let bot_d = h - 1 - dy
+        let d = if top_d < bot_d { top_d } else { bot_d }
+        let inset = corner_inset(d, r)
+        fill_rect_px(mut buf, sw, sh, x0 + inset, y0 + dy, w - inset * 2, 1, color)
+        dy += 1
+    }
+}
+
+priv fn stroke_rect_px(mut buf: Vec<u8>, sw: i32, sh: i32, x0: i32, y0: i32, w: i32, h: i32, color: u32) {
+    if (color & 0xff) == 0 || w <= 1 || h <= 1 {
+        return
+    }
+    fill_rect_px(mut buf, sw, sh, x0, y0, w, 1, color)
+    fill_rect_px(mut buf, sw, sh, x0, y0 + h - 1, w, 1, color)
+    fill_rect_px(mut buf, sw, sh, x0, y0, 1, h, color)
+    fill_rect_px(mut buf, sw, sh, x0 + w - 1, y0, 1, h, color)
+}
+
+priv fn draw_text_px(mut buf: Vec<u8>, sw: i32, sh: i32, x: i32, y: i32, max_w: i32, text: str, color: u32, scale: i32) {
+    if text.is_empty() || (color & 0xff) == 0 || scale <= 0 {
+        return
+    }
+    let adv = 6 * scale
+    let cx = x
+    let limit = if max_w > 0 { x + max_w } else { sw }
+    for i in 0..text.len() {
+        if cx + 5 * scale > limit {
+            break
+        }
+        let bits = glyph_5x7(text.byte(i))
+        if bits != 0 {
+            for row in 0..7u64 {
+                let row_bits = (bits >> (row * 5)) & 0x1f
+                if row_bits == 0 {
+                    continue
+                }
+                for col in 0..5u64 {
+                    if ((row_bits >> (4 - col)) & 1) != 0 {
+                        fill_rect_px(
+                            mut buf,
+                            sw,
+                            sh,
+                            cx + col.to_i32() * scale,
+                            y + row.to_i32() * scale,
+                            scale,
+                            scale,
+                            color,
+                        )
+                    }
+                }
+            }
+        }
+        cx += adv
+    }
+}
+
+priv fn blit_rgba_scaled(
+    mut dst: Vec<u8>,
+    dw: i32,
+    dh: i32,
+    dx0: i32,
+    dy0: i32,
+    box_w: i32,
+    box_h: i32,
+    src: [u8],
+    sw: u32,
+    sh: u32,
+) {
+    if sw == 0 || sh == 0 || box_w <= 0 || box_h <= 0 {
+        return
+    }
+    let expected = sw.to_u64() * sh.to_u64() * 4
+    if src.len() < expected {
+        return
+    }
+    let lx = if dx0 < 0 { 0 } else { dx0 }
+    let ly = if dy0 < 0 { 0 } else { dy0 }
+    let rx = if dx0 + box_w > dw { dw } else { dx0 + box_w }
+    let ry = if dy0 + box_h > dh { dh } else { dy0 + box_h }
+    let y = ly
+    while y < ry {
+        let sy = ((y - dy0).to_u64() * sh.to_u64()) / box_h.to_u64()
+        let src_row = sy * sw.to_u64() * 4
+        let dst_row = y.to_u64() * dw.to_u64() * 4
+        let x = lx
+        while x < rx {
+            let sx = ((x - dx0).to_u64() * sw.to_u64()) / box_w.to_u64()
+            let si = src_row + sx * 4
+            let di = dst_row + x.to_u64() * 4
+            dst[di] = src[si]
+            dst[di + 1] = src[si + 1]
+            dst[di + 2] = src[si + 2]
+            dst[di + 3] = 255u8
+            x += 1
+        }
+        y += 1
+    }
+}
+
+priv fn draw_clip_wave(mut buf: Vec<u8>, sw: i32, sh: i32, x0: i32, y0: i32, w: i32, h: i32, color: u32) {
+    let x = x0 + 4
+    let end_x = x0 + w - 4
+    let mid_y = y0 + h - 8
+    while x < end_x {
+        let phase = ((x * 37) % 11) + 2
+        let bh = if phase > h - 14 { h - 14 } else { phase }
+        if bh > 1 {
+            fill_rect_px(mut buf, sw, sh, x, mid_y - bh, 2, bh, color)
+        }
+        x += 4
+    }
+}
+
+/// Rasterizes the full retained UI tree into `out_rgba` (`width * height * 4` bytes).
+pub fn render_ui_frame(
+    tree: UiTree,
+    app: AppState,
+    preview_rgba: [u8],
+    preview_w: u32,
+    preview_h: u32,
+    mut out_rgba: Vec<u8>,
+) {
+    let sw = tree.width.to_i32()
+    let sh = tree.height.to_i32()
+    let need = tree.width.to_u64() * tree.height.to_u64() * 4
+    if out_rgba.len() != need {
+        out_rgba = Vec.filled<u8>(need, 0u8)
+    }
+
+    // Clear with studio canvas color
+    fill_rect_px(mut out_rgba, sw, sh, 0, 0, sw, sh, COL_CANVAS)
+
+    for n in tree.nodes {
+        let x = n.rect.x.round().to_i32()
+        let y = n.rect.y.round().to_i32()
+        let w = n.rect.w.round().to_i32()
+        let h = n.rect.h.round().to_i32()
+        let rad = n.radius.round().to_i32()
+
+        match n.kind {
+            .Root => (),
+            .Preview => {
+                fill_rounded_rect_px(mut out_rgba, sw, sh, x, y, w, h, rad, n.bg)
+                if preview_w > 0 && preview_h > 0 && !preview_rgba.is_empty() {
+                    blit_rgba_scaled(mut out_rgba, sw, sh, x + 1, y + 1, w - 2, h - 2, preview_rgba, preview_w, preview_h)
+                } else {
+                    draw_text_px(mut out_rgba, sw, sh, x + 16, y + h / 2 - 4, w - 32, n.label, n.fg, 1)
+                }
+                stroke_rect_px(mut out_rgba, sw, sh, x, y, w, h, n.border)
+            }
+            .Ruler => {
+                fill_rect_px(mut out_rgba, sw, sh, x, y, w, h, n.bg)
+                stroke_rect_px(mut out_rgba, sw, sh, x, y, w, h, n.border)
+                let dur = app.transport.duration()
+                let total_secs = if dur > 1.0 { dur.ceil().to_u64() } else { 1 }
+                let px_per_sec = (w.to_f64() / (if dur > 0.1 { dur } else { 1.0 })) * app.zoom_level
+                let step_s: u64 = if px_per_sec >= 55.0 { 1 } else if px_per_sec >= 25.0 { 2 } else { 5 }
+                let s: u64 = 0
+                while s <= total_secs {
+                    let tx = x + (s.to_f64() * px_per_sec).round().to_i32()
+                    if tx >= x + w - 2 {
+                        break
+                    }
+                    fill_rect_px(mut out_rgba, sw, sh, tx, y + h - 8, 1, 8, COL_BORDER)
+                    draw_text_px(mut out_rgba, sw, sh, tx + 3, y + 5, 40, "${s}s", COL_TEXT_MUTED, 1)
+                    s += step_s
+                }
+            }
+            .Playhead => {
+                fill_rect_px(mut out_rgba, sw, sh, x, y, w, h, COL_RED)
+                fill_rounded_rect_px(mut out_rgba, sw, sh, x - 5, y - 2, 12, 10, 2, COL_RED)
+            }
+            .Clip => {
+                fill_rounded_rect_px(mut out_rgba, sw, sh, x, y, w, h, rad, n.bg)
+                if n.bg == COL_CLIP_AUDIO {
+                    draw_clip_wave(mut out_rgba, sw, sh, x, y, w, h, 0x10b98170)
+                }
+                stroke_rect_px(mut out_rgba, sw, sh, x, y, w, h, n.border)
+                if n.selected {
+                    stroke_rect_px(mut out_rgba, sw, sh, x + 1, y + 1, w - 2, h - 2, COL_ACCENT)
+                }
+                draw_text_px(mut out_rgba, sw, sh, x + 6, y + 6, w - 12, n.label, n.fg, 1)
+            }
+            .Button | .Badge | .Toast => {
+                fill_rounded_rect_px(mut out_rgba, sw, sh, x, y, w, h, rad, n.bg)
+                stroke_rect_px(mut out_rgba, sw, sh, x, y, w, h, n.border)
+                let text_w = n.label.len().to_i32() * 6
+                let tx = if w > text_w + 8 { x + (w - text_w) / 2 } else { x + 4 }
+                let ty = y + (h - 7) / 2
+                draw_text_px(mut out_rgba, sw, sh, tx, ty, w - 6, n.label, n.fg, 1)
+            }
+            .Dialog => {
+                fill_rounded_rect_px(mut out_rgba, sw, sh, x, y, w, h, rad, n.bg)
+                stroke_rect_px(mut out_rgba, sw, sh, x, y, w, h, n.border)
+                draw_text_px(mut out_rgba, sw, sh, x + 12, y + 10, w - 24, n.label, COL_ACCENT, 1)
+            }
+            .Panel | .Track => {
+                fill_rounded_rect_px(mut out_rgba, sw, sh, x, y, w, h, rad, n.bg)
+                stroke_rect_px(mut out_rgba, sw, sh, x, y, w, h, n.border)
+                if n.id.starts_with("insp-card") {
+                    draw_text_px(mut out_rgba, sw, sh, x + 10, y + 8, w - 20, n.label, COL_ACCENT, 1)
+                }
+            }
+            .Label => {
+                if (n.bg & 0xff) != 0 {
+                    fill_rounded_rect_px(mut out_rgba, sw, sh, x, y, w, h, rad, n.bg)
+                    stroke_rect_px(mut out_rgba, sw, sh, x, y, w, h, n.border)
+                }
+                let ty = y + (h - 7) / 2
+                draw_text_px(mut out_rgba, sw, sh, x + 6, ty, w - 10, n.label, n.fg, 1)
+            }
+            _ => {
+                fill_rounded_rect_px(mut out_rgba, sw, sh, x, y, w, h, rad, n.bg)
+            }
+        }
+    }
+}
+
+priv fn compute_preview_size(tree: UiTree) -> (u32, u32) {
+    match tree.find("preview-viewport") {
+        .Some(n) => {
+            let pw = n.rect.w.round().to_u32()
+            let ph = n.rect.h.round().to_u32()
+            (if pw < 160 { 160 } else { pw }, if ph < 90 { 90 } else { ph })
+        }
+        .None => (640, 360),
+    }
+}
+
+priv fn load_app_state(project_path: Option<str>, width: u32, height: u32) -> AppState needs { std.sys.Fs, std.sys.Stdio } {
+    if project_path is .Some(p) {
+        let loaded: Option<(sf_core.Project, sf_storage.BundlePaths)> = try {
+            let bundle = sf_storage.Bundle.open(p)?
+            let proj = bundle.load()?
+            .Some((proj, bundle.paths()))
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("Could not open project $p: ${err.message()}; using demo project")
+                .None
+            }
+        }
+        if loaded is .Some((proj, paths)) {
+            return AppState.from_project(proj, paths, .Some(p.clone()), width, height)
+        }
+    }
+    AppState.new_demo(width, height)
+}
+
+// -- Script Runner Parsing --------------------------------------------------------------------
+
+priv fn parse_keysym_name(name: str) -> i32 {
+    match name {
+        "Space" | "space" | " " => KEY_SPACE,
+        "Escape" | "Esc" | "esc" => KEY_ESCAPE,
+        "Delete" | "Del" => KEY_DELETE,
+        "Backspace" => KEY_BACKSPACE,
+        "Left" | "ArrowLeft" => KEY_LEFT,
+        "Right" | "ArrowRight" => KEY_RIGHT,
+        "R" | "r" => KEY_R,
+        "E" | "e" => KEY_E,
+        "K" | "k" => KEY_K,
+        "S" | "s" => KEY_S,
+        "Z" | "z" => KEY_Z,
+        "Y" | "y" => KEY_Y,
+        _ => if !name.is_empty() { name.byte(0).to_i32() } else { 0 },
+    }
+}
+
+priv fn json_u64_opt(v: std.json.Value, key: str) -> u64 {
+    match v.get_view(key) {
+        .Some(f) => f.as_u64() ?? 0,
+        .None => 0,
+    }
+}
+
+priv fn json_f64_opt(v: std.json.Value, key: str) -> f64 {
+    match v.get_view(key) {
+        .Some(f) => f.as_f64() ?? 0.0,
+        .None => 0.0,
+    }
+}
+
+priv fn json_str_opt(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(f) => f.as_str() ?? "",
+        .None => "",
+    }
+}
+
+// -- Public Entry Points (matching sf_app.ui contract) ----------------------------------------
+
+/// Launches the native X11 ScreenFast GUI shell and runs the interactive event/render loop.
+pub fn launch_gui(project_path: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, sf_media.FfRaw, sf_render.GpuRaw, WinRaw } {
+    if WinRaw.probe_display() == 0 {
+        std.sys.Stdio.eprintln("No X11 display is available; set DISPLAY or run headless commands (--tree, --snap, --script).")
+        return 1
+    }
+    let width: u32 = 1280
+    let height: u32 = 800
+    let handle = WinRaw.open(c"ScreenFast Studio", width, height)
+    if handle == 0 {
+        std.sys.Stdio.eprintln("Could not open native X11 window; verify your display server and try again.")
+        return 1
+    }
+
+    let app = load_app_state(project_path, width, height)
+    let ev_type: [i32; 1] = [0]
+    let ev_a: [i32; 1] = [0]
+    let ev_b: [i32; 1] = [0]
+    let ev_c: [i32; 1] = [0]
+    let frame_buf: Vec<u8> = Vec.filled<u8>(width.to_u64() * height.to_u64() * 4, 0u8)
+    let preview_rgba: Vec<u8> = []
+    let preview_w: u32 = 0
+    let preview_h: u32 = 0
+    let last_preview_t: f64 = -1.0
+    let last_ns = std.sys.Clock.now()
+
+    let running = true
+    while running {
+        // Pump pending non-blocking X11 events
+        let ev_kind = WinRaw.poll_event(handle, mut ev_type, mut ev_a, mut ev_b, mut ev_c)
+        while ev_kind != EV_NONE {
+            match ev_kind {
+                EV_CLOSE => {
+                    running = false
+                    break
+                }
+                EV_RESIZE => {
+                    let nw = if ev_a[0] > 0 { ev_a[0].to_u32() } else { width }
+                    let nh = if ev_b[0] > 0 { ev_b[0].to_u32() } else { height }
+                    app.resize(nw, nh)
+                }
+                EV_CLICK => {
+                    let _ = app.handle_click(ev_a[0].to_f32(), ev_b[0].to_f32(), ev_c[0])
+                }
+                EV_MOVE => {
+                    app.cursor_x = ev_a[0].to_f32()
+                    app.cursor_y = ev_b[0].to_f32()
+                }
+                EV_KEY => {
+                    let _ = app.handle_key(ev_a[0], ev_b[0])
+                }
+                _ => (),
+            }
+            ev_kind = WinRaw.poll_event(handle, mut ev_type, mut ev_a, mut ev_b, mut ev_c)
+        }
+        if !running {
+            break
+        }
+
+        let now_ns = std.sys.Clock.now()
+        let dt_s = if now_ns > last_ns { (now_ns - last_ns).to_f64() / 1_000_000_000.0 } else { 1.0 / 60.0 }
+        let clamped_dt = sf_core.clamp_f64(dt_s, 0.0, 0.1)
+        last_ns = now_ns
+        app.step(clamped_dt)
+
+        if app.dirty {
+            let tree = app.build_tree()
+            let (pw, ph) = compute_preview_size(tree)
+            let cur_t = app.transport.time()
+            if (cur_t - last_preview_t).abs() > 0.008 || preview_w != pw || preview_h != ph || preview_rgba.is_empty() {
+                let rendered = try {
+                    sf_app.render_project_frame_rgba(app.store.project(), app.bundle_paths, cur_t, pw, ph)?
+                } catch {
+                    sf_app.BridgeError { message } => {
+                        std.sys.Stdio.eprintln("Preview render failed: $message")
+                        []
+                    }
+                }
+                if !rendered.is_empty() {
+                    preview_rgba = rendered
+                    preview_w = pw
+                    preview_h = ph
+                    last_preview_t = cur_t
+                }
+            }
+            let need = app.width.to_u64() * app.height.to_u64() * 4
+            if frame_buf.len() != need {
+                frame_buf = Vec.filled<u8>(need, 0u8)
+            }
+            render_ui_frame(tree, app, preview_rgba.view_of(), preview_w, preview_h, mut frame_buf)
+            let _ = WinRaw.present_rgba(handle, frame_buf.view_of(), app.width, app.height)
+            app.dirty = false
+        }
+    }
+
+    WinRaw.close(handle)
+    0
+}
+
+/// Dumps the settled 1280x800 headless UI widget tree as deterministic JSON to `out_path`.
+pub fn run_tree(out_path: str, settle: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let app = AppState.new_demo(1280, 800)
+    if settle {
+        app.step(1.0 / 60.0)
+        app.step(1.0 / 60.0)
+    }
+    let tree = app.build_tree()
+    let json = tree.to_tree_json(settle)
+    let ok = try {
+        sf_storage.write_atomic_text(out_path, json)?
+        true
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("Could not write UI tree to $out_path: ${err.message()}")
+            false
+        }
+    }
+    if ok { 0 } else { 1 }
+}
+
+/// Renders the full headless editor UI with a live GPU-composited preview frame at `at_s` and writes a PNG to `out_path`.
+pub fn run_snap(out_path: str, at_s: f64, width: u32, height: u32) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, sf_media.FfRaw, sf_render.GpuRaw } {
+    let w = if width == 0 { 1280 } else { width }
+    let h = if height == 0 { 800 } else { height }
+    let app = AppState.new_demo(w, h)
+    app.transport.seek(at_s)
+    let tree = app.build_tree()
+    let (pw, ph) = compute_preview_size(tree)
+
+    let preview_rgba: Vec<u8> = try {
+        sf_app.render_project_frame_rgba(app.store.project(), app.bundle_paths, at_s, pw, ph)?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("Preview render warning: ${err.message}")
+            []
+        }
+    }
+    let actual_pw = if preview_rgba.is_empty() { 0 } else { pw }
+    let actual_ph = if preview_rgba.is_empty() { 0 } else { ph }
+
+    let out_rgba: Vec<u8> = Vec.filled<u8>(w.to_u64() * h.to_u64() * 4, 0u8)
+    render_ui_frame(tree, app, preview_rgba.view_of(), actual_pw, actual_ph, mut out_rgba)
+    let png = sf_render.png.encode_rgba_png(w, h, out_rgba.view_of())
+    if png.is_empty() {
+        std.sys.Stdio.eprintln("Could not encode UI snapshot PNG for ${w}x${h}.")
+        return 1
+    }
+    let ok = try {
+        sf_storage.write_atomic_bytes(out_path, png)?
+        true
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("Could not write UI snapshot to $out_path: ${err.message()}")
+            false
+        }
+    }
+    if ok { 0 } else { 1 }
+}
+
+/// Runs a headless scripted UI session and writes a horizontal contact-sheet PNG strip to `strip_path`.
+pub fn run_script(script_path: str, frames: u32, every: u32, strip_path: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, sf_media.FfRaw, sf_render.GpuRaw } {
+    let script_text = try {
+        std.sys.Fs.read_text(script_path)?
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("Could not read script file $script_path.")
+            return 1
+        }
+    }
+    let parsed = try {
+        std.json.Value.parse(script_text)?
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("Script file $script_path is not valid JSON.")
+            return 1
+        }
+    }
+    let events = match parsed {
+        .List { items } => items,
+        _ => {
+            std.sys.Stdio.eprintln("Script JSON must be an array of event objects.")
+            return 1
+        }
+    }
+
+    let total_frames = if frames == 0 { 1 } else { frames }
+    let step_every = if every == 0 { 1 } else { every }
+    let tile_w: u32 = 320
+    let tile_h: u32 = 200
+    let app_w: u32 = 640
+    let app_h: u32 = 400
+    let app = AppState.new_demo(app_w, app_h)
+
+    let tiles: Vec<Vec<u8>> = []
+    let frame_rgba: Vec<u8> = Vec.filled<u8>(app_w.to_u64() * app_h.to_u64() * 4, 0u8)
+
+    for fi in 0..total_frames {
+        let f_u64 = fi.to_u64()
+        for ei in 0..events.len() {
+            let ev = events[ei]
+            if json_u64_opt(ev, "frame") != f_u64 {
+                continue
+            }
+            let kind = json_str_opt(ev, "kind")
+            if kind == "click" {
+                let x = json_f64_opt(ev, "x").to_f32()
+                let y = json_f64_opt(ev, "y").to_f32()
+                let _ = app.handle_click(x, y, 1)
+            } else if kind == "key" {
+                let key_name = json_str_opt(ev, "key")
+                let ks = parse_keysym_name(key_name)
+                let mods = json_u64_opt(ev, "mods").to_i32()
+                if ks != 0 {
+                    let _ = app.handle_key(ks, mods)
+                }
+            }
+        }
+        app.step(1.0 / 60.0)
+        if (fi % step_every) == 0 {
+            let tree = app.build_tree()
+            let (pw, ph) = compute_preview_size(tree)
+            let preview_rgba: Vec<u8> = try {
+                sf_app.render_project_frame_rgba(app.store.project(), app.bundle_paths, app.transport.time(), pw, ph)?
+            } catch {
+                sf_app.BridgeError { message } => {
+                    std.sys.Stdio.eprintln("Preview render warning on frame $fi: $message")
+                    []
+                }
+            }
+            let apw = if preview_rgba.is_empty() { 0 } else { pw }
+            let aph = if preview_rgba.is_empty() { 0 } else { ph }
+            render_ui_frame(tree, app, preview_rgba.view_of(), apw, aph, mut frame_rgba)
+            let tile: Vec<u8> = Vec.filled<u8>(tile_w.to_u64() * tile_h.to_u64() * 4, 0u8)
+            blit_rgba_scaled(
+                mut tile,
+                tile_w.to_i32(),
+                tile_h.to_i32(),
+                0,
+                0,
+                tile_w.to_i32(),
+                tile_h.to_i32(),
+                frame_rgba.view_of(),
+                app_w,
+                app_h,
+            )
+            tiles.push(tile)
+        }
+    }
+
+    if tiles.is_empty() {
+        std.sys.Stdio.eprintln("Script produced no captured frames.")
+        return 1
+    }
+
+    let strip_w = tile_w * tiles.len().to_u32()
+    let strip_h = tile_h
+    let strip_rgba: Vec<u8> = Vec.filled<u8>(strip_w.to_u64() * strip_h.to_u64() * 4, 0u8)
+    let tile_stride = tile_w.to_u64() * 4
+    let strip_stride = strip_w.to_u64() * 4
+    for ti in 0..tiles.len() {
+        let tile = tiles[ti]
+        let dst_x_off = ti * tile_stride
+        for y in 0..tile_h.to_u64() {
+            let src_off = y * tile_stride
+            let dst_off = y * strip_stride + dst_x_off
+            for b in 0..tile_stride {
+                strip_rgba[dst_off + b] = tile[src_off + b]
+            }
+        }
+    }
+
+    let png = sf_render.png.encode_rgba_png(strip_w, strip_h, strip_rgba.view_of())
+    if png.is_empty() {
+        std.sys.Stdio.eprintln("Could not encode contact sheet PNG for ${strip_w}x${strip_h}.")
+        return 1
+    }
+    let ok = try {
+        sf_storage.write_atomic_bytes(strip_path, png)?
+        true
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("Could not write contact sheet to $strip_path: ${err.message()}")
+            false
+        }
+    }
+    if ok { 0 } else { 1 }
+}

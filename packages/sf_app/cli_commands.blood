@@ -1,0 +1,2504 @@
+namespace sf_app
+
+// -- Shared JSON serializers ------------------------------------------------------------------
+
+priv fn write_transform_json(mut w: std.json.Writer, t: sf_core.Transform) {
+    w.begin_object()
+    w.field_f64("x", t.x)
+    w.field_f64("y", t.y)
+    w.field_f64("width", t.width)
+    w.field_f64("height", t.height)
+    w.field_f64("scale", t.scale)
+    w.field_f64("rotation", t.rotation)
+    w.field_f64("opacity", t.opacity)
+    w.field_f64("radius", t.radius)
+    w.end_object()
+}
+
+priv fn write_clip_json(mut w: std.json.Writer, track: sf_core.Track, clip: sf_core.Clip) {
+    let speed = match clip.extra.get_view("speed") {
+        .Some(v) => v.as_f64() ?? 1.0,
+        .None => 1.0,
+    }
+    w.begin_object()
+    w.field_str("id", clip.id)
+    w.field_str("name", clip.name)
+    w.field_str("kind", clip.kind.as_str())
+    w.field_str("trackId", track.id)
+    w.field_str("trackKind", track.kind.as_str())
+    w.field_f64("start", clip.start)
+    w.field_f64("duration", clip.duration)
+    w.field_f64("end", clip.start + clip.duration)
+    w.field_f64("sourceIn", clip.source_in)
+    write_opt_json_str(mut w, "mediaId", clip.media_id)
+    w.field_f64("volume", clip.volume)
+    w.field_bool("muted", clip.muted)
+    w.field_f64("speed", speed)
+    w.field_f64("fadeIn", clip.fade_in)
+    w.field_f64("fadeOut", clip.fade_out)
+    w.field_f64("videoFadeIn", clip.video_fade_in)
+    w.field_f64("videoFadeOut", clip.video_fade_out)
+    write_opt_json_f64(mut w, "crossfade", clip.crossfade)
+    w.key("transform")
+    write_transform_json(mut w, clip.transform)
+    w.key("effects")
+    w.begin_object()
+    w.field_bool("cursor", clip.effects.cursor)
+    match clip.effects.cursor_style {
+        .Some(cs) => w.field_str("cursorStyle", cs.as_str()),
+        .None => w.field_null("cursorStyle"),
+    }
+    write_opt_json_f64(mut w, "cursorSize", clip.effects.cursor_size)
+    write_opt_json_f64(mut w, "cursorIdleHide", clip.effects.cursor_idle_hide)
+    w.field_f64("motionBlur", clip.effects.motion_blur)
+    write_opt_json_bool(mut w, "matte", clip.effects.matte)
+    write_opt_json_f64(mut w, "matteSoftness", clip.effects.matte_softness)
+    w.end_object()
+    match clip.shadow {
+        .Some(s) => {
+            w.key("shadow")
+            w.begin_object()
+            write_opt_json_f64(mut w, "opacity", s.opacity)
+            write_opt_json_f64(mut w, "blur", s.blur)
+            write_opt_json_f64(mut w, "offsetY", s.offset_y)
+            w.end_object()
+        }
+        .None => w.field_null("shadow"),
+    }
+    match clip.mask {
+        .Some(m) => {
+            w.key("mask")
+            w.begin_object()
+            w.field_str("shape", m.shape.as_str())
+            write_opt_json_f64(mut w, "radius", m.radius)
+            write_opt_json_f64(mut w, "feather", m.feather)
+            w.end_object()
+        }
+        .None => w.field_null("mask"),
+    }
+    match clip.frame {
+        .Some(fr) => {
+            w.key("frame")
+            w.begin_object()
+            w.field_str("type", fr.kind.as_str())
+            write_opt_json_str(mut w, "color", fr.color)
+            w.end_object()
+        }
+        .None => w.field_null("frame"),
+    }
+    w.end_object()
+}
+
+priv fn write_track_json(mut w: std.json.Writer, track: sf_core.Track) {
+    w.begin_object()
+    w.field_str("id", track.id)
+    w.field_str("kind", track.kind.as_str())
+    w.field_str("name", track.name)
+    w.field_bool("muted", track.muted)
+    w.field_bool("locked", track.locked)
+    w.field_u64("clipCount", track.clips.len())
+    w.key("clips")
+    w.begin_array()
+    for c in track.clips {
+        write_clip_json(mut w, track, c)
+    }
+    w.end_array()
+    w.end_object()
+}
+
+priv fn write_asset_metadata_json(mut w: std.json.Writer, m: sf_core.AssetMetadata) {
+    w.begin_object()
+    w.field_str("kind", m.kind.as_str())
+    w.field_f64("duration", m.duration)
+    w.field_u64("width", m.width.to_u64())
+    w.field_u64("height", m.height.to_u64())
+    write_opt_json_f64(mut w, "fps", m.fps)
+    write_opt_json_str(mut w, "videoCodec", m.video_codec)
+    write_opt_json_str(mut w, "audioCodec", m.audio_codec)
+    w.field_bool("hasVideo", m.has_video)
+    w.field_bool("hasAudio", m.has_audio)
+    w.field_u64("rotation", m.rotation.to_u64())
+    match m.sample_rate {
+        .Some(sr) => w.field_u64("sampleRate", sr.to_u64()),
+        .None => w.field_null("sampleRate"),
+    }
+    match m.channels {
+        .Some(ch) => w.field_u64("channels", ch.to_u64()),
+        .None => w.field_null("channels"),
+    }
+    w.field_u64("fileSize", m.file_size)
+    w.field_str("mimeType", m.mime_type)
+    w.end_object()
+}
+
+priv fn write_asset_json(mut w: std.json.Writer, a: sf_core.ProjectAsset) {
+    w.begin_object()
+    w.field_str("id", a.id)
+    w.field_str("name", a.name)
+    write_opt_json_str(mut w, "relPath", a.rel_path)
+    write_opt_json_str(mut w, "absPath", a.abs_path)
+    w.field_str("fingerprint", a.fingerprint)
+    w.key("metadata")
+    write_asset_metadata_json(mut w, a.metadata)
+    w.end_object()
+}
+
+priv fn write_background_json(mut w: std.json.Writer, bg: sf_core.Background) {
+    w.begin_object()
+    w.field_str("type", bg.kind.as_str())
+    w.field_str("from", bg.from)
+    w.field_str("to", bg.to)
+    w.field_f64("angle", bg.angle)
+    w.field_f64("blur", bg.blur)
+    match bg.gradient {
+        .Some(g) => w.field_str("gradient", g.as_str()),
+        .None => w.field_null("gradient"),
+    }
+    match bg.preset {
+        .Some(p) => w.field_str("preset", p.as_str()),
+        .None => w.field_null("preset"),
+    }
+    write_opt_json_str(mut w, "assetId", bg.asset_id)
+    write_opt_json_f64(mut w, "padding", bg.padding)
+    w.end_object()
+}
+
+priv fn write_zoom_json(mut w: std.json.Writer, z: sf_core.ZoomSegment) {
+    w.begin_object()
+    w.field_str("id", z.id)
+    w.field_f64("start", z.start)
+    w.field_f64("end", z.end)
+    w.field_f64("scale", z.scale)
+    w.key("focus")
+    w.begin_object()
+    w.field_str("mode", z.focus.mode.as_str())
+    w.field_f64("x", z.focus.x)
+    w.field_f64("y", z.focus.y)
+    w.end_object()
+    match z.ease {
+        .Some(e) => w.field_str("ease", e.as_str()),
+        .None => w.field_null("ease"),
+    }
+    match z.effect {
+        .Some(ef) => w.field_str("effect", ef.as_str()),
+        .None => w.field_null("effect"),
+    }
+    w.end_object()
+}
+
+priv fn write_blur_json(mut w: std.json.Writer, b: sf_core.BlurBlock) {
+    let style = match b.extra.get_view("style") {
+        .Some(v) => v.as_str() ?? "gaussian",
+        .None => "gaussian",
+    }
+    w.begin_object()
+    w.field_str("id", b.id)
+    w.field_f64("start", b.start)
+    w.field_f64("end", b.start + b.duration)
+    w.field_f64("duration", b.duration)
+    w.field_f64("x", b.x)
+    w.field_f64("y", b.y)
+    w.field_f64("width", b.width)
+    w.field_f64("height", b.height)
+    w.field_f64("intensity", b.strength)
+    w.field_f64("strength", b.strength)
+    w.field_str("style", style)
+    w.field_str("follow", b.follow.as_str())
+    w.end_object()
+}
+
+priv fn write_caption_json(mut w: std.json.Writer, c: sf_core.Caption) {
+    w.begin_object()
+    w.field_str("id", c.id)
+    w.field_f64("start", c.start)
+    w.field_f64("end", c.end)
+    w.field_str("text", c.text)
+    w.field_u64("wordCount", c.words.len())
+    match c.style {
+        .Some(st) => {
+            w.key("style")
+            w.begin_object()
+            w.field_str("font", st.font.as_str())
+            w.field_f64("size", st.size)
+            w.field_str("position", st.position.as_str())
+            w.field_bool("highlightWord", st.highlight_word)
+            w.end_object()
+        }
+        .None => w.field_null("style"),
+    }
+    w.end_object()
+}
+
+priv fn write_keystroke_json(mut w: std.json.Writer, k: sf_core.KeystrokeChip) {
+    w.begin_object()
+    w.field_str("id", k.id)
+    w.field_f64("start", k.start)
+    w.field_f64("end", k.end)
+    w.field_str("label", k.text)
+    w.field_str("text", k.text)
+    w.field_str("kind", k.kind.as_str())
+    w.end_object()
+}
+
+priv fn project_clip_count(p: sf_core.Project) -> u64 {
+    let n: u64 = 0
+    for t in p.tracks {
+        n += t.clips.len()
+    }
+    n
+}
+
+priv fn write_project_summary_json(mut w: std.json.Writer, p: sf_core.Project, path: str) {
+    let asset_count: u64 = match p.assets { .Some(a) => a.len(), .None => 0 }
+    let zoom_count: u64 = match p.zooms { .Some(z) => z.len(), .None => 0 }
+    let blur_count: u64 = match p.blurs { .Some(b) => b.len(), .None => 0 }
+    let key_count: u64 = match p.keystrokes { .Some(k) => k.len(), .None => 0 }
+    w.begin_object()
+    w.field_str("id", p.id)
+    w.field_str("name", p.name)
+    w.field_str("path", path)
+    w.field_u64("version", p.version.to_u64())
+    w.field_str("createdAt", p.created_at)
+    w.field_str("updatedAt", p.updated_at)
+    w.field_f64("duration", p.duration())
+    w.key("canvas")
+    w.begin_object()
+    w.field_u64("width", p.canvas.width.to_u64())
+    w.field_u64("height", p.canvas.height.to_u64())
+    w.field_f64("fps", p.canvas.fps)
+    w.end_object()
+    w.key("background")
+    write_background_json(mut w, p.background)
+    w.field_u64("trackCount", p.tracks.len())
+    w.field_u64("clipCount", project_clip_count(p))
+    w.field_u64("assetCount", asset_count)
+    w.field_u64("zoomCount", zoom_count)
+    w.field_u64("blurCount", blur_count)
+    w.field_u64("captionCount", p.captions.len())
+    w.field_u64("keystrokeCount", key_count)
+    w.key("tracks")
+    w.begin_array()
+    for t in p.tracks {
+        write_track_json(mut w, t)
+    }
+    w.end_array()
+    w.end_object()
+}
+
+priv fn fresh_cli_id(prefix: str, seed_tag: str) -> str needs { std.sys.Clock } {
+    let ns = std.sys.Clock.now()
+    let h = sf_core.hash_str("$prefix-$seed_tag") ^ ns
+    let hex = sf_core.fresh_id_from(h)
+    let short = hex[0..8].clone()
+    "$prefix-$short"
+}
+
+priv fn require_track(p: sf_core.Project, track_id: str) -> sf_core.Track fails { CliError } {
+    for t in p.tracks {
+        if t.id == track_id {
+            return t.clone()
+        }
+    }
+    fail cli_err("no track '$track_id' exists; run `screenfast track list`")
+}
+
+priv fn require_clip(p: sf_core.Project, clip_id: str) -> (sf_core.Track, sf_core.Clip) fails { CliError } {
+    for t in p.tracks {
+        for c in t.clips {
+            if c.id == clip_id {
+                return (t.clone(), c.clone())
+            }
+        }
+    }
+    fail cli_err("no clip '$clip_id' exists in this project; run `screenfast clip list`")
+}
+
+priv fn ensure_project_extra_obj(project: sf_core.Project, key: str) -> Map<str, std.json.Value> {
+    let out: Map<str, std.json.Value> = Map.new()
+    if project.extra.get_view(key) is .Some(v) {
+        if v is .Object { keys, values } {
+            let ks = std.buf.view_of(keys)
+            let vs = std.buf.view_of(values)
+            for i in 0..ks.len() {
+                out.insert(ks[i].clone(), vs[i].clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn map_to_json_value(m: Map<str, std.json.Value>) -> std.json.Value {
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_object()
+    for k in m.keys_view() {
+        if m.get_view(k) is .Some(v) {
+            write_raw_json(mut w, k, v.encode())
+        }
+    }
+    w.end_object()
+    std.json.Value.parse(w.finish()) ?? std.json.Value.Null
+}
+
+priv fn parse_anchor9(raw: str, flag: str) -> (sf_core.CaptionPosition, sf_core.KeystrokePosition) fails { CliError } {
+    match ascii_lower_str(raw.trim()) {
+        "tl" | "topleft" | "top-left" => (.TopLeft, .TopLeft),
+        "tc" | "top" | "topcenter" | "top-center" => (.Top, .TopCenter),
+        "tr" | "topright" | "top-right" => (.TopRight, .TopRight),
+        "ml" | "middleleft" | "middle-left" => (.MiddleLeft, .MiddleLeft),
+        "c" | "middle" | "center" | "middlecenter" => (.Middle, .MiddleCenter),
+        "mr" | "middleright" | "middle-right" => (.MiddleRight, .MiddleRight),
+        "bl" | "bottomleft" | "bottom-left" => (.BottomLeft, .BottomLeft),
+        "bc" | "bottom" | "bottomcenter" | "bottom-center" => (.Bottom, .BottomCenter),
+        "br" | "bottomright" | "bottom-right" => (.BottomRight, .BottomRight),
+        _ => fail cli_usage("invalid value '$raw' for --$flag; expected tl|tc|tr|ml|c|mr|bl|bc|br"),
+    }
+}
+
+// -- Top-level router -------------------------------------------------------------------------
+
+pub fn route_command(
+    globals: Globals,
+    rest: [str],
+) -> CliOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Clock, sf_media.FfRaw, sf_render.GpuRaw, sf_io.CapRaw, sf_io.InputRaw } fails { CliError } {
+    if rest.is_empty() {
+        fail cli_usage("no command given; run `screenfast --help` for usage (or launch screenfast with no arguments for the GUI)")
+    }
+    let cmd = rest[0]
+    let tail = rest[1..rest.len()]
+    match cmd {
+        "project" => cmd_project(globals, tail)?,
+        "media" => cmd_media(globals, tail)?,
+        "track" => cmd_track(globals, tail)?,
+        "clip" => cmd_clip(globals, tail)?,
+        "canvas" => cmd_canvas(globals, tail)?,
+        "zoom" => cmd_zoom(globals, tail)?,
+        "blur" => cmd_blur(globals, tail)?,
+        "cursor" => cmd_cursor(globals, tail)?,
+        "audio" => cmd_audio(globals, tail)?,
+        "captions" => cmd_captions(globals, tail)?,
+        "keys" => cmd_keys(globals, tail)?,
+        "export" => cmd_export(globals, tail)?,
+        "record" => cmd_record(globals, tail)?,
+        _ => fail cli_usage("unknown command '$cmd'; run `screenfast --help` for usage"),
+    }
+}
+
+// -- 1. project -------------------------------------------------------------------------------
+
+priv fn cmd_project(globals: Globals, tail: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { CliError } {
+    if tail.is_empty() {
+        fail cli_usage("`project` needs a subcommand: list, create, info, rename, delete, dump")
+    }
+    let sub = tail[0]
+    let args = parse_args(tail[1..tail.len()])?
+    let app_data = resolve_app_data(globals)
+    match sub {
+        "list" => {
+            let lib = open_library(app_data)?
+            let entries = lib.newest_first()
+            let w = std.json.Writer.with_capacity(256)
+            w.begin_object()
+            w.key("projects")
+            w.begin_array()
+            let lines: Vec<str> = []
+            for e in entries {
+                w.begin_object()
+                w.field_str("id", e.id)
+                w.field_str("name", e.name)
+                w.field_str("path", e.path)
+                w.field_str("updatedAt", e.updated_at)
+                w.end_object()
+                lines.push("${e.id}  ${e.name}  ${e.path}")
+            }
+            w.end_array()
+            w.field_u64("count", entries.len())
+            w.end_object()
+            let human = if lines.is_empty() { "No projects found." } else { std.text.join(lines, "\n") }
+            CliOutcome.new(human, w.finish())
+        }
+        "create" => {
+            let name = args.pos(0, "name")?
+            let width = args.opt_pos_u32("width")? ?? 1920
+            let height = args.opt_pos_u32("height")? ?? 1080
+            let fps = args.opt_pos_f64("fps")? ?? 60.0
+            let now = sf_storage.now_iso8601()
+            let project = sf_core.create_empty_project_at(name, now)
+            project.id = fresh_cli_id("proj", name)
+            project.canvas = sf_core.Canvas { width, height, fps }
+            let slug = slugify_name(name)
+            let bundle_dir = match args.get("path") {
+                .Some(p) => if p.ends_with(".ezdit") { p } else { std.path.join(p, "$slug.ezdit") },
+                .None => std.path.join(projects_root(app_data), "$slug.ezdit"),
+            }
+            let bundle = try {
+                sf_storage.Bundle.create(bundle_dir, project)?
+            } catch {
+                e => fail cli_err(e.message()),
+            }
+            record_in_library(app_data, project, bundle.root())
+            let w = std.json.Writer.with_capacity(512)
+            write_project_summary_json(mut w, project, bundle.root())
+            CliOutcome.new("Created ${project.name} at ${bundle.root()}", w.finish())
+        }
+        "info" => {
+            let ctx = CliCtx.load(globals)?
+            let w = std.json.Writer.with_capacity(512)
+            write_project_summary_json(mut w, ctx.project, ctx.root)
+            let human = "${ctx.project.name} (${ctx.project.id}) · ${ctx.project.canvas.width}x${ctx.project.canvas.height}@${ctx.project.canvas.fps} · ${ctx.project.tracks.len()} tracks, ${project_clip_count(ctx.project)} clips\n${ctx.root}"
+            CliOutcome.new(human, w.finish())
+        }
+        "rename" => {
+            let new_name = args.pos(0, "new-name")?
+            let ctx = CliCtx.load(globals)?
+            let next = ctx.project.clone()
+            next.name = new_name.clone()
+            ctx.save(next)?
+            let w = std.json.Writer.with_capacity(128)
+            w.begin_object()
+            w.field_str("id", ctx.project.id)
+            w.field_str("name", new_name)
+            w.field_str("path", ctx.root)
+            w.end_object()
+            CliOutcome.new("Renamed project to $new_name", w.finish())
+        }
+        "delete" => {
+            if !args.has("yes") {
+                fail cli_usage("`project delete` requires --yes to confirm deleting the bundle")
+            }
+            let target = args.pos(0, "project")?
+            let root = resolve_project_root(app_data, .Some(target))?
+            let id_opt: Option<str> = try {
+                let b = sf_storage.Bundle.open(root)?
+                .Some(b.load()?.id)
+            } catch {
+                sf_storage.StorageError.Io { .. }
+                | sf_storage.StorageError.InvalidLibrary { .. }
+                | sf_storage.StorageError.InvalidProject { .. }
+                | sf_storage.StorageError.InvalidTelemetry { .. }
+                | sf_storage.StorageError.NotFound { .. }
+                | sf_storage.StorageError.AlreadyExists { .. }
+                | sf_storage.StorageError.MissingMedia { .. }
+                | sf_storage.StorageError.Quota
+                | sf_storage.StorageError.Permission { .. } => .None,
+            }
+            try {
+                sf_storage.delete_bundle(root)?
+            } catch {
+                e => fail cli_err(e.message()),
+            }
+            let lib_opt: Option<sf_storage.LibraryStore> = try {
+                .Some(open_library(app_data)?)
+            } catch {
+                CliError { .. } => .None,
+            }
+            if lib_opt is .Some(lib) {
+                if id_opt is .Some(id) {
+                    let _ = lib.remove(id)
+                }
+                let kept: Vec<sf_storage.LibraryEntry> = []
+                for e in lib.data.entries {
+                    if e.path != root {
+                        kept.push(e.clone())
+                    }
+                }
+                lib.data.entries = kept
+                let saved = try {
+                    lib.save()?
+                    true
+                } catch {
+                    sf_storage.StorageError.Io { .. }
+                    | sf_storage.StorageError.InvalidLibrary { .. }
+                    | sf_storage.StorageError.InvalidProject { .. }
+                    | sf_storage.StorageError.InvalidTelemetry { .. }
+                    | sf_storage.StorageError.NotFound { .. }
+                    | sf_storage.StorageError.AlreadyExists { .. }
+                    | sf_storage.StorageError.MissingMedia { .. }
+                    | sf_storage.StorageError.Quota
+                    | sf_storage.StorageError.Permission { .. } => false,
+                }
+                let _ = saved
+            }
+            let w = std.json.Writer.with_capacity(128)
+            w.begin_object()
+            w.field_str("path", root)
+            w.field_bool("deleted", true)
+            w.end_object()
+            CliOutcome.new("Deleted $root", w.finish())
+        }
+        "dump" => {
+            let ctx = CliCtx.load(globals)?
+            let json = sf_core.encode_project_json(ctx.project)
+            CliOutcome.new(pretty_json(json), json)
+        }
+        _ => fail cli_usage("unknown project subcommand '$sub'; expected list, create, info, rename, delete, dump"),
+    }
+}
+
+// -- 2. media ---------------------------------------------------------------------------------
+
+priv fn meta_from_probe(path: str, m: sf_media.MediaMeta, file_size: u64) -> sf_core.AssetMetadata {
+    let ext = sf_storage.extension_of(path)
+    let is_image = ext == "png" || ext == "jpg" || ext == "jpeg" || ext == "webp"
+    let kind = if is_image {
+        sf_core.MediaKind.Image
+    } else if m.has_video {
+        sf_core.MediaKind.Video
+    } else {
+        sf_core.MediaKind.Audio
+    }
+    let mime = match ext {
+        "mp4" => "video/mp4",
+        "mov" => "video/quicktime",
+        "webm" => "video/webm",
+        "mkv" => "video/x-matroska",
+        "gif" => "image/gif",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "wav" => "audio/wav",
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "flac" => "audio/flac",
+        "ogg" => "audio/ogg",
+        _ => "application/octet-stream",
+    }
+    sf_core.AssetMetadata {
+        kind,
+        duration: if m.duration > 0.0 { m.duration } else { 0.0 },
+        width: m.width,
+        height: m.height,
+        fps: if m.fps > 0.0 { .Some(m.fps) } else { .None },
+        video_codec: if m.has_video { .Some("auto") } else { .None },
+        audio_codec: if m.has_audio { .Some("auto") } else { .None },
+        has_video: m.has_video,
+        has_audio: m.has_audio,
+        rotation: 0,
+        sample_rate: if m.sample_rate > 0 { .Some(m.sample_rate) } else { .None },
+        channels: if m.channels > 0 { .Some(m.channels) } else { .None },
+        bitrate: .None,
+        file_size,
+        mime_type: mime,
+    }
+}
+
+priv fn cmd_media(globals: Globals, tail: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Clock, sf_media.FfRaw } fails { CliError } {
+    if tail.is_empty() {
+        fail cli_usage("`media` needs a subcommand: import, list, remove, probe")
+    }
+    let sub = tail[0]
+    let args = parse_args(tail[1..tail.len()])?
+    match sub {
+        "probe" => {
+            let path = args.pos(0, "file")?
+            let meta = try {
+                sf_media.probe(path)?
+            } catch {
+                e => fail cli_err("could not probe $path: $e"),
+            }
+            let fsize: u64 = try {
+                std.sys.Fs.stat(path)?.len
+            } catch {
+                std.sys.IoError { .. } => 0,
+            }
+            let am = meta_from_probe(path, meta, fsize)
+            let w = std.json.Writer.with_capacity(256)
+            w.begin_object()
+            w.field_str("path", path)
+            w.key("metadata")
+            write_asset_metadata_json(mut w, am)
+            w.end_object()
+            let human = "$path · ${meta.width}x${meta.height} · ${meta.duration}s · fps ${meta.fps} · video=${meta.has_video} audio=${meta.has_audio}"
+            CliOutcome.new(human, w.finish())
+        }
+        "list" => {
+            let ctx = CliCtx.load(globals)?
+            let assets = ctx.project.assets ?? []
+            let w = std.json.Writer.with_capacity(256)
+            w.begin_object()
+            w.key("assets")
+            w.begin_array()
+            let lines: Vec<str> = []
+            for a in assets {
+                write_asset_json(mut w, a)
+                lines.push("${a.id}  ${a.name}  ${a.metadata.kind.as_str()}  ${a.metadata.width}x${a.metadata.height}  ${a.metadata.duration}s")
+            }
+            w.end_array()
+            w.field_u64("count", assets.len())
+            w.end_object()
+            let human = if lines.is_empty() { "No assets in project." } else { std.text.join(lines, "\n") }
+            CliOutcome.new(human, w.finish())
+        }
+        "import" => {
+            let file = args.pos(0, "file")?
+            let ctx = CliCtx.load(globals)?
+            let exists = std.sys.Fs.exists(file) ?? false
+            if !exists {
+                fail cli_err("media file not found: $file")
+            }
+            let probed = try {
+                sf_media.probe(file)?
+            } catch {
+                e => fail cli_err("could not probe $file: $e"),
+            }
+            let fsize: u64 = try {
+                std.sys.Fs.stat(file)?.len
+            } catch {
+                std.sys.IoError { .. } => 0,
+            }
+            let fp = try {
+                sf_storage.fingerprint_file(file)?
+            } catch {
+                e => fail cli_err(e.message()),
+            }
+            let asset_id = fresh_cli_id("asset", file)
+            let outcome = try {
+                ctx.bundle.import_media(file, asset_id, true)?
+            } catch {
+                e => fail cli_err(e.message()),
+            }
+            let ext = sf_storage.extension_of(file)
+            let rel_path: Option<str> = match outcome {
+                .Copied(_) => .Some("media/$asset_id.$ext"),
+                .Linked(_) => .None,
+            }
+            let abs_path: Option<str> = match outcome {
+                .Copied(_) => .None,
+                .Linked(p) => .Some(p),
+            }
+            let name = std.path.file_name_in(std.path.host_flavor(), file) ?? file.clone()
+            let metadata = meta_from_probe(file, probed, fsize)
+            let asset = sf_core.ProjectAsset {
+                id: asset_id.clone(),
+                name: name.clone(),
+                rel_path,
+                abs_path,
+                fingerprint: fp,
+                metadata: metadata.clone(),
+                extra: Map.new(),
+            }
+            let next = ctx.project.clone()
+            let list = next.assets ?? []
+            list.push(asset.clone())
+            next.assets = .Some(list)
+
+            let placed_clip: Option<(sf_core.Track, sf_core.Clip)> = .None
+            if !args.has("no-place") {
+                let is_audio = metadata.kind == sf_core.MediaKind.Audio
+                let wanted_kind = if is_audio { sf_core.TrackKind.Audio } else { sf_core.TrackKind.Video }
+                let track_id = match args.get("track") {
+                    .Some(tid) => {
+                        let _ = require_track(next, tid)?
+                        tid
+                    }
+                    .None => {
+                        let found: Option<str> = .None
+                        for t in next.tracks {
+                            if t.kind == wanted_kind && !t.locked {
+                                found = .Some(t.id.clone())
+                                break
+                            }
+                        }
+                        match found {
+                            .Some(tid) => tid,
+                            .None => {
+                                next = sf_core.add_track(next, wanted_kind, .None)
+                                let added_id = ""
+                                for t in next.tracks {
+                                    if t.kind == wanted_kind {
+                                        added_id = t.id.clone()
+                                    }
+                                }
+                                added_id
+                            }
+                        }
+                    }
+                }
+                let start_at = match args.opt_f64("at")? {
+                    .Some(s) => if s < 0.0 { 0.0 } else { s },
+                    .None => {
+                        let end_t: f64 = 0.0
+                        for t in next.tracks {
+                            if t.id == track_id {
+                                for c in t.clips {
+                                    let ce = c.start + c.duration
+                                    if ce > end_t { end_t = ce }
+                                }
+                            }
+                        }
+                        end_t
+                    }
+                }
+                let clip_kind = match metadata.kind {
+                    .Image => sf_core.ClipKind.Image,
+                    .Audio => sf_core.ClipKind.Audio,
+                    .Video => sf_core.ClipKind.Screen,
+                }
+                let clip_dur = if metadata.duration >= sf_core.MIN_CLIP_DURATION {
+                    metadata.duration
+                } else if metadata.kind == sf_core.MediaKind.Image {
+                    5.0
+                } else {
+                    1.0
+                }
+                let cw = std.num.max(next.canvas.width, 1).to_f64()
+                let ch = std.num.max(next.canvas.height, 1).to_f64()
+                let clip = sf_core.Clip.default()
+                clip.id = fresh_cli_id("clip", name)
+                clip.name = name.clone()
+                clip.kind = clip_kind
+                clip.start = start_at
+                clip.duration = clip_dur
+                clip.media_id = .Some(asset_id.clone())
+                clip.transform = sf_core.Transform {
+                    x: 0.0,
+                    y: 0.0,
+                    width: if is_audio { 0.0 } else { cw },
+                    height: if is_audio { 0.0 } else { ch },
+                    scale: 1.0,
+                    rotation: 0.0,
+                    opacity: 1.0,
+                    radius: 0.0,
+                }
+                next = sf_core.add_clip(next, track_id, clip)
+                if next.find_track_of_clip(clip.id) is .Some(tr) {
+                    placed_clip = .Some((tr, clip))
+                }
+            }
+
+            ctx.save(next)?
+            let w = std.json.Writer.with_capacity(512)
+            w.begin_object()
+            w.field_str("id", asset_id)
+            w.field_str("name", name)
+            w.key("metadata")
+            write_asset_metadata_json(mut w, metadata)
+            match placed_clip {
+                .Some((tr, cl)) => {
+                    w.field_str("trackId", tr.id)
+                    w.key("clip")
+                    write_clip_json(mut w, tr, cl)
+                }
+                .None => {
+                    w.field_null("trackId")
+                    w.field_null("clip")
+                }
+            }
+            w.end_object()
+            let human = "Imported $name ($asset_id)"
+            CliOutcome.new(human, w.finish())
+        }
+        "remove" => {
+            let asset_id = args.pos(0, "asset-id")?
+            let ctx = CliCtx.load(globals)?
+            let assets = ctx.project.assets ?? []
+            let found = false
+            let kept_assets: Vec<sf_core.ProjectAsset> = []
+            for a in assets {
+                if a.id == asset_id {
+                    found = true
+                } else {
+                    kept_assets.push(a.clone())
+                }
+            }
+            if !found {
+                fail cli_err("no asset '$asset_id' exists; run `screenfast media list`")
+            }
+            let next = ctx.project.clone()
+            next.assets = .Some(kept_assets)
+            let removed_clips: u64 = 0
+            for tr in mut next.tracks {
+                let kept_clips: Vec<sf_core.Clip> = []
+                for c in tr.clips.clone() {
+                    if c.media_id == .Some(asset_id.clone()) {
+                        removed_clips += 1
+                    } else {
+                        kept_clips.push(c.clone())
+                    }
+                }
+                tr.clips = kept_clips
+            }
+            if next.background.asset_id == .Some(asset_id.clone()) {
+                next.background.asset_id = .None
+                next.background.kind = sf_core.BackgroundType.Gradient
+            }
+            ctx.save(next)?
+            let w = std.json.Writer.with_capacity(128)
+            w.begin_object()
+            w.field_str("id", asset_id)
+            w.field_bool("removed", true)
+            w.field_u64("removedClips", removed_clips)
+            w.end_object()
+            CliOutcome.new("Removed asset $asset_id ($removed_clips clip(s))", w.finish())
+        }
+        _ => fail cli_usage("unknown media subcommand '$sub'; expected import, list, remove, probe"),
+    }
+}
+
+// -- 3. track ---------------------------------------------------------------------------------
+
+priv fn cmd_track(globals: Globals, tail: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { CliError } {
+    if tail.is_empty() {
+        fail cli_usage("`track` needs a subcommand: list, add, remove, set")
+    }
+    let sub = tail[0]
+    let args = parse_args(tail[1..tail.len()])?
+    let ctx = CliCtx.load(globals)?
+    match sub {
+        "list" => {
+            let w = std.json.Writer.with_capacity(256)
+            w.begin_object()
+            w.key("tracks")
+            w.begin_array()
+            let lines: Vec<str> = []
+            for t in ctx.project.tracks {
+                write_track_json(mut w, t)
+                lines.push("${t.id}  ${t.kind.as_str()}  ${t.name}  clips=${t.clips.len()}  muted=${t.muted}  locked=${t.locked}")
+            }
+            w.end_array()
+            w.field_u64("count", ctx.project.tracks.len())
+            w.end_object()
+            let human = if lines.is_empty() { "No tracks." } else { std.text.join(lines, "\n") }
+            CliOutcome.new(human, w.finish())
+        }
+        "add" => {
+            let kind_raw = ascii_lower_str(args.pos(0, "kind")?)
+            let (kind, default_name) = match kind_raw {
+                "video" => (sf_core.TrackKind.Video, ""),
+                "audio" => (sf_core.TrackKind.Audio, ""),
+                "webcam" => (sf_core.TrackKind.Video, "Webcam"),
+                "sfx" => (sf_core.TrackKind.Audio, "SFX"),
+                _ => fail cli_usage("invalid track kind '$kind_raw'; expected video|audio|webcam|sfx"),
+            }
+            let next = sf_core.add_track(ctx.project, kind, .None)
+            let created_id = ""
+            for t in next.tracks {
+                let existed = false
+                for old in ctx.project.tracks {
+                    if old.id == t.id { existed = true }
+                }
+                if !existed {
+                    created_id = t.id.clone()
+                }
+            }
+            let custom_name = args.get("name") ?? default_name
+            if !custom_name.is_empty() && !created_id.is_empty() {
+                next = sf_core.update_track(next, created_id, sf_core.TrackPatch {
+                    name: .Some(custom_name),
+                    muted: .None,
+                    locked: .None,
+                })
+            }
+            ctx.save(next)?
+            let tr = require_track(ctx.project, created_id)?
+            let w = std.json.Writer.with_capacity(256)
+            w.begin_object()
+            w.key("track")
+            write_track_json(mut w, tr)
+            w.end_object()
+            CliOutcome.new("Added track ${tr.name} (${tr.id})", w.finish())
+        }
+        "remove" => {
+            let tid = args.pos(0, "track-id")?
+            let _ = require_track(ctx.project, tid)?
+            let next = ctx.project.clone()
+            let kept: Vec<sf_core.Track> = []
+            for t in next.tracks {
+                if t.id != tid { kept.push(t.clone()) }
+            }
+            next.tracks = kept
+            ctx.save(next)?
+            let w = std.json.Writer.with_capacity(64)
+            w.begin_object()
+            w.field_str("id", tid)
+            w.field_bool("removed", true)
+            w.end_object()
+            CliOutcome.new("Removed track $tid", w.finish())
+        }
+        "set" => {
+            let tid = args.pos(0, "track-id")?
+            let _ = require_track(ctx.project, tid)?
+            let mute = args.opt_bool("mute")?
+            let lock = args.opt_bool("lock")?
+            let name = args.get("name")
+            if mute.is_none() && lock.is_none() && name.is_none() {
+                fail cli_usage("`track set` needs at least one of --mute, --lock, or --name")
+            }
+            let next = sf_core.update_track(ctx.project, tid, sf_core.TrackPatch {
+                name,
+                muted: mute,
+                locked: lock,
+            })
+            ctx.save(next)?
+            let tr = require_track(ctx.project, tid)?
+            let w = std.json.Writer.with_capacity(256)
+            w.begin_object()
+            w.key("track")
+            write_track_json(mut w, tr)
+            w.end_object()
+            CliOutcome.new("Updated track ${tr.id}", w.finish())
+        }
+        _ => fail cli_usage("unknown track subcommand '$sub'; expected list, add, remove, set"),
+    }
+}
+
+// -- 4. clip ----------------------------------------------------------------------------------
+
+priv fn cmd_clip(globals: Globals, tail: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { CliError } {
+    if tail.is_empty() {
+        fail cli_usage("`clip` needs a subcommand: list, info, move, trim, split, remove, duplicate, set, fade, transform, crossfade, fill, center")
+    }
+    let sub = tail[0]
+    let args = parse_args(tail[1..tail.len()])?
+    let ctx = CliCtx.load(globals)?
+    match sub {
+        "list" => {
+            let w = std.json.Writer.with_capacity(512)
+            w.begin_object()
+            w.key("clips")
+            w.begin_array()
+            let lines: Vec<str> = []
+            let count: u64 = 0
+            for t in ctx.project.tracks {
+                for c in t.clips {
+                    write_clip_json(mut w, t, c)
+                    lines.push("${c.id}  ${c.kind.as_str()}  ${c.start}s..${c.start + c.duration}s  ${c.name}")
+                    count += 1
+                }
+            }
+            w.end_array()
+            w.field_u64("count", count)
+            w.end_object()
+            let human = if lines.is_empty() { "No clips." } else { std.text.join(lines, "\n") }
+            CliOutcome.new(human, w.finish())
+        }
+        "info" => {
+            let cid = args.pos(0, "clip-id")?
+            let (tr, cl) = require_clip(ctx.project, cid)?
+            let w = std.json.Writer.with_capacity(256)
+            write_clip_json(mut w, tr, cl)
+            let human = "${cl.id} (${cl.kind.as_str()}) on ${tr.name} · ${cl.start}s..${cl.start + cl.duration}s · vol=${cl.volume}"
+            CliOutcome.new(human, w.finish())
+        }
+        "move" => {
+            let cid = args.pos(0, "clip-id")?
+            let (tr, _) = require_clip(ctx.project, cid)?
+            let start = args.opt_f64("start")? ?? fail cli_usage("--start <sec> is required for clip move")
+            let target_track = args.get("track") ?? tr.id.clone()
+            let _ = require_track(ctx.project, target_track)?
+            let next = sf_core.move_clip(ctx.project, cid, target_track, start)
+            ctx.save(next)?
+            let (nt, nc) = require_clip(ctx.project, cid)?
+            let w = std.json.Writer.with_capacity(256)
+            w.begin_object()
+            w.key("clip")
+            write_clip_json(mut w, nt, nc)
+            w.end_object()
+            CliOutcome.new("Moved clip $cid to ${nc.start}s", w.finish())
+        }
+        "trim" => {
+            let cid = args.pos(0, "clip-id")?
+            let (_, cur) = require_clip(ctx.project, cid)?
+            let next = ctx.project.clone()
+            if args.opt_f64("in")? is .Some(t_in) {
+                next = sf_core.trim_clip(next, cid, .Start, t_in)
+            }
+            if args.opt_f64("out")? is .Some(t_out) {
+                next = sf_core.trim_clip(next, cid, .End, t_out)
+            } else if args.opt_f64("duration")? is .Some(dur) {
+                let target_end = (next.find_clip(cid) ?? cur).start + dur
+                next = sf_core.trim_clip(next, cid, .End, target_end)
+            }
+            ctx.save(next)?
+            let (nt, nc) = require_clip(ctx.project, cid)?
+            let w = std.json.Writer.with_capacity(256)
+            w.begin_object()
+            w.key("clip")
+            write_clip_json(mut w, nt, nc)
+            w.end_object()
+            CliOutcome.new("Trimmed clip $cid to ${nc.start}s..${nc.start + nc.duration}s", w.finish())
+        }
+        "split" => {
+            let cid = args.pos(0, "clip-id")?
+            let (tr, cur) = require_clip(ctx.project, cid)?
+            let at = args.opt_f64("at")? ?? fail cli_usage("--at <sec> is required for clip split")
+            let next = sf_core.split_clip(ctx.project, cid, at)
+            let after_count = project_clip_count(next)
+            if after_count == project_clip_count(ctx.project) {
+                fail cli_err("cannot split clip $cid at ${at}s (must be inside ${cur.start}..${cur.start + cur.duration} with ${sf_core.MIN_CLIP_DURATION}s minimum)")
+            }
+            ctx.save(next)?
+            let w = std.json.Writer.with_capacity(256)
+            w.begin_object()
+            w.field_str("clipId", cid)
+            w.field_f64("at", at)
+            w.field_str("trackId", tr.id)
+            w.field_u64("clipCount", after_count)
+            w.end_object()
+            CliOutcome.new("Split clip $cid at ${at}s", w.finish())
+        }
+        "remove" | "delete" => {
+            let cid = args.pos(0, "clip-id")?
+            let _ = require_clip(ctx.project, cid)?
+            let next = sf_core.remove_clip(ctx.project, cid)
+            ctx.save(next)?
+            let w = std.json.Writer.with_capacity(64)
+            w.begin_object()
+            w.field_str("id", cid)
+            w.field_bool("removed", true)
+            w.end_object()
+            CliOutcome.new("Removed clip $cid", w.finish())
+        }
+        "duplicate" => {
+            let cid = args.pos(0, "clip-id")?
+            let _ = require_clip(ctx.project, cid)?
+            let next = sf_core.duplicate_clip(ctx.project, cid)
+            let dup_opt: Option<(sf_core.Track, sf_core.Clip)> = .None
+            for t in next.tracks {
+                for c in t.clips {
+                    if ctx.project.find_clip(c.id).is_none() {
+                        dup_opt = .Some((t.clone(), c.clone()))
+                    }
+                }
+            }
+            ctx.save(next)?
+            let w = std.json.Writer.with_capacity(256)
+            w.begin_object()
+            match dup_opt {
+                .Some((nt, nc)) => {
+                    w.key("clip")
+                    write_clip_json(mut w, nt, nc)
+                    w.end_object()
+                    CliOutcome.new("Duplicated clip $cid -> ${nc.id}", w.finish())
+                }
+                .None => {
+                    w.field_str("id", cid)
+                    w.end_object()
+                    CliOutcome.new("Duplicated clip $cid", w.finish())
+                }
+            }
+        }
+        "fade" => {
+            let cid = args.pos(0, "clip-id")?
+            let _ = require_clip(ctx.project, cid)?
+            let fi: Option<f64> = match args.opt_f64("in")? {
+                .Some(v) => .Some(v),
+                .None => args.opt_f64("fade-in")?,
+            }
+            let fo: Option<f64> = match args.opt_f64("out")? {
+                .Some(v) => .Some(v),
+                .None => args.opt_f64("fade-out")?,
+            }
+            let next = sf_core.set_clip_fades(ctx.project, cid, sf_core.ClipFades { fade_in: fi, fade_out: fo })
+            ctx.save(next)?
+            let (nt, nc) = require_clip(ctx.project, cid)?
+            let w = std.json.Writer.with_capacity(256)
+            w.begin_object()
+            w.key("clip")
+            write_clip_json(mut w, nt, nc)
+            w.end_object()
+            CliOutcome.new("Updated fades on clip $cid", w.finish())
+        }
+        "transform" => {
+            let cid = args.pos(0, "clip-id")?
+            let _ = require_clip(ctx.project, cid)?
+            let patch = sf_core.TransformPatch {
+                x: args.opt_f64("x")?,
+                y: args.opt_f64("y")?,
+                width: args.opt_f64("width")?,
+                height: args.opt_f64("height")?,
+                scale: args.opt_f64("scale")?,
+                rotation: args.opt_f64("rotate")?,
+                opacity: args.opt_f64("opacity")?,
+                radius: args.opt_f64("radius")?,
+            }
+            let next = sf_core.set_clip_transform(ctx.project, cid, patch)
+            ctx.save(next)?
+            let (nt, nc) = require_clip(ctx.project, cid)?
+            let w = std.json.Writer.with_capacity(256)
+            w.begin_object()
+            w.key("clip")
+            write_clip_json(mut w, nt, nc)
+            w.end_object()
+            CliOutcome.new("Updated transform on clip $cid", w.finish())
+        }
+        "crossfade" => {
+            let left_id = args.pos(0, "left-clip-id")?
+            let right_id = args.pos(1, "right-clip-id")?
+            let (tr, _) = require_clip(ctx.project, left_id)?
+            let dur = args.opt_f64("duration")? ?? 0.5
+            let next = sf_core.add_crossfade(ctx.project, tr.id, left_id, right_id, dur)
+            ctx.save(next)?
+            let w = std.json.Writer.with_capacity(128)
+            w.begin_object()
+            w.field_str("left", left_id)
+            w.field_str("right", right_id)
+            w.field_f64("duration", dur)
+            w.end_object()
+            CliOutcome.new("Added ${dur}s crossfade between $left_id and $right_id", w.finish())
+        }
+        "fill" => {
+            let cid = args.pos(0, "clip-id")?
+            let _ = require_clip(ctx.project, cid)?
+            let cw = ctx.project.canvas.width.to_f64()
+            let ch = ctx.project.canvas.height.to_f64()
+            let next = sf_core.set_clip_transform(ctx.project, cid, sf_core.TransformPatch {
+                x: .Some(0.0),
+                y: .Some(0.0),
+                width: .Some(cw),
+                height: .Some(ch),
+                scale: .Some(1.0),
+                rotation: .None,
+                opacity: .None,
+                radius: .None,
+            })
+            ctx.save(next)?
+            let (nt, nc) = require_clip(ctx.project, cid)?
+            let w = std.json.Writer.with_capacity(256)
+            w.begin_object()
+            w.key("clip")
+            write_clip_json(mut w, nt, nc)
+            w.end_object()
+            CliOutcome.new("Filled canvas with clip $cid", w.finish())
+        }
+        "center" => {
+            let cid = args.pos(0, "clip-id")?
+            let (_, cur) = require_clip(ctx.project, cid)?
+            let cw = ctx.project.canvas.width.to_f64()
+            let ch = ctx.project.canvas.height.to_f64()
+            let nx = (cw - cur.transform.width) * 0.5
+            let ny = (ch - cur.transform.height) * 0.5
+            let next = sf_core.set_clip_transform(ctx.project, cid, sf_core.TransformPatch {
+                x: .Some(nx),
+                y: .Some(ny),
+                width: .None,
+                height: .None,
+                scale: .None,
+                rotation: .None,
+                opacity: .None,
+                radius: .None,
+            })
+            ctx.save(next)?
+            let (nt, nc) = require_clip(ctx.project, cid)?
+            let w = std.json.Writer.with_capacity(256)
+            w.begin_object()
+            w.key("clip")
+            write_clip_json(mut w, nt, nc)
+            w.end_object()
+            CliOutcome.new("Centered clip $cid", w.finish())
+        }
+        "set" => {
+            let cid = args.pos(0, "clip-id")?
+            let (_, cur) = require_clip(ctx.project, cid)?
+            let next = ctx.project.clone()
+            if args.opt_f64("volume")? is .Some(vol) {
+                next = sf_core.set_clip_volume(next, cid, vol)
+            }
+            let fi = args.opt_f64("fade-in")?
+            let fo = args.opt_f64("fade-out")?
+            if fi.is_some() || fo.is_some() {
+                next = sf_core.set_clip_fades(next, cid, sf_core.ClipFades { fade_in: fi, fade_out: fo })
+            }
+            let t_patch = sf_core.TransformPatch {
+                x: args.opt_f64("x")?,
+                y: args.opt_f64("y")?,
+                width: args.opt_f64("width")?,
+                height: args.opt_f64("height")?,
+                scale: args.opt_f64("scale")?,
+                rotation: args.opt_f64("rotate")?,
+                opacity: args.opt_f64("opacity")?,
+                radius: args.opt_f64("radius")?,
+            }
+            next = sf_core.set_clip_transform(next, cid, t_patch)
+
+            let patch = sf_core.ClipPatch.default()
+            if args.opt_bool("mute")? is .Some(m) {
+                patch.muted = .Some(m)
+            }
+            if args.opt_f64("shadow")? is .Some(sh) {
+                let s = cur.shadow ?? sf_core.Shadow.default()
+                s.opacity = .Some(sf_core.clamp_f64(sh, 0.0, 1.0))
+                patch.shadow = .Some(.Some(s))
+            }
+            if args.get("frame") is .Some(fr_raw) {
+                match ascii_lower_str(fr_raw) {
+                    "none" => patch.frame = .Some(.None),
+                    "browser" => patch.frame = .Some(.Some(sf_core.DeviceFrame { kind: .Browser, color: .None })),
+                    "window" | "macos" => patch.frame = .Some(.Some(sf_core.DeviceFrame { kind: .Macos, color: .None })),
+                    "phone" => patch.frame = .Some(.Some(sf_core.DeviceFrame { kind: .Phone, color: .None })),
+                    "laptop" => patch.frame = .Some(.Some(sf_core.DeviceFrame { kind: .Laptop, color: .None })),
+                    _ => fail cli_usage("invalid --frame '$fr_raw'; expected none|browser|window|macos|phone|laptop"),
+                }
+            }
+            if args.get("webcam-shape") is .Some(sh_raw) {
+                let shape = match ascii_lower_str(sh_raw) {
+                    "rect" | "rectangle" => sf_core.MaskShape.Rectangle,
+                    "rounded" => sf_core.MaskShape.Rounded,
+                    "circle" => sf_core.MaskShape.Circle,
+                    "square" => sf_core.MaskShape.Square,
+                    "full" => sf_core.MaskShape.Full,
+                    _ => fail cli_usage("invalid --webcam-shape '$sh_raw'; expected rect|rounded|circle|square|full"),
+                }
+                let m = cur.mask ?? sf_core.MaskStyle.default()
+                m.shape = shape
+                patch.mask = .Some(.Some(m))
+            }
+            if args.opt_bool("webcam-matte")? is .Some(mat) {
+                let eff = cur.effects.clone()
+                eff.matte = .Some(mat)
+                eff.background_blur = .Some(mat)
+                patch.effects = .Some(eff)
+            }
+            if !patch.is_empty() {
+                next = sf_core.update_clip(next, cid, patch)
+            }
+            if args.opt_pos_f64("speed")? is .Some(sp) {
+                for tr in mut next.tracks {
+                    for c in mut tr.clips {
+                        if c.id == cid {
+                            c.extra.insert("speed", std.json.Value.from_f64(sp))
+                        }
+                    }
+                }
+            }
+            ctx.save(next)?
+            let (nt, nc) = require_clip(ctx.project, cid)?
+            let w = std.json.Writer.with_capacity(256)
+            w.begin_object()
+            w.key("clip")
+            write_clip_json(mut w, nt, nc)
+            w.end_object()
+            CliOutcome.new("Updated clip $cid", w.finish())
+        }
+        _ => fail cli_usage("unknown clip subcommand '$sub'; expected list, info, move, trim, split, remove, duplicate, set, fade, transform, crossfade, fill, center"),
+    }
+}
+
+// -- 5. canvas --------------------------------------------------------------------------------
+
+priv fn cmd_canvas(globals: Globals, tail: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { CliError } {
+    if tail.is_empty() {
+        fail cli_usage("`canvas` needs a subcommand: get, set, background, presets")
+    }
+    let sub = tail[0]
+    let args = parse_args(tail[1..tail.len()])?
+    if sub == "presets" {
+        let w = std.json.Writer.with_capacity(256)
+        w.begin_object()
+        w.key("animated")
+        w.begin_array()
+        for p in ["aurora", "mesh", "waves", "plasma", "sunset", "silk"] { w.str(p) }
+        w.end_array()
+        w.key("gradient")
+        w.begin_array()
+        for p in ["aurora", "mesh", "waves", "plasma", "sunset", "silk"] { w.str(p) }
+        w.end_array()
+        w.key("image")
+        w.begin_array()
+        w.end_array()
+        w.key("video")
+        w.begin_array()
+        w.end_array()
+        w.key("solid")
+        w.begin_array()
+        w.str("#151513")
+        w.str("#0b0f14")
+        w.str("#ffffff")
+        w.end_array()
+        w.end_object()
+        return CliOutcome.new("Animated/gradient presets: aurora, mesh, waves, plasma, sunset, silk", w.finish())
+    }
+    let ctx = CliCtx.load(globals)?
+    match sub {
+        "get" => {
+            let w = std.json.Writer.with_capacity(256)
+            w.begin_object()
+            w.field_u64("width", ctx.project.canvas.width.to_u64())
+            w.field_u64("height", ctx.project.canvas.height.to_u64())
+            w.field_f64("fps", ctx.project.canvas.fps)
+            w.key("background")
+            write_background_json(mut w, ctx.project.background)
+            w.end_object()
+            let human = "${ctx.project.canvas.width}x${ctx.project.canvas.height}@${ctx.project.canvas.fps} · bg=${ctx.project.background.kind.as_str()}"
+            CliOutcome.new(human, w.finish())
+        }
+        "set" => {
+            let next = ctx.project.clone()
+            if args.get("aspect") is .Some(asp) {
+                match asp {
+                    "16:9" => { next.canvas.width = 1920; next.canvas.height = 1080 },
+                    "9:16" => { next.canvas.width = 1080; next.canvas.height = 1920 },
+                    "1:1" => { next.canvas.width = 1080; next.canvas.height = 1080 },
+                    "4:3" => { next.canvas.width = 1440; next.canvas.height = 1080 },
+                    _ => fail cli_usage("invalid --aspect '$asp'; expected 16:9|9:16|1:1|4:3"),
+                }
+            }
+            if args.opt_pos_u32("width")? is .Some(cw) { next.canvas.width = cw }
+            if args.opt_pos_u32("height")? is .Some(ch) { next.canvas.height = ch }
+            if args.opt_pos_f64("fps")? is .Some(fps) { next.canvas.fps = fps }
+            ctx.save(next)?
+            let w = std.json.Writer.with_capacity(128)
+            w.begin_object()
+            w.field_u64("width", ctx.project.canvas.width.to_u64())
+            w.field_u64("height", ctx.project.canvas.height.to_u64())
+            w.field_f64("fps", ctx.project.canvas.fps)
+            w.end_object()
+            CliOutcome.new("Canvas set to ${ctx.project.canvas.width}x${ctx.project.canvas.height}@${ctx.project.canvas.fps}", w.finish())
+        }
+        "background" => {
+            let next = ctx.project.clone()
+            if args.get("kind") is .Some(k) {
+                match ascii_lower_str(k) {
+                    "solid" | "color" => next.background.kind = sf_core.BackgroundType.Color,
+                    "gradient" => next.background.kind = sf_core.BackgroundType.Gradient,
+                    "animated" => {
+                        next.background.kind = sf_core.BackgroundType.Gradient
+                        if next.background.preset.is_none() {
+                            next.background.preset = .Some(sf_core.GradientPreset.Aurora)
+                        }
+                    }
+                    "image" => next.background.kind = sf_core.BackgroundType.Image,
+                    "video" => next.background.kind = sf_core.BackgroundType.Video,
+                    _ => fail cli_usage("invalid --kind '$k'; expected solid|gradient|animated|image|video"),
+                }
+            }
+            if args.get("color") is .Some(c) {
+                next.background.kind = sf_core.BackgroundType.Color
+                next.background.from = c.clone()
+                next.background.to = c
+            }
+            if args.get("from") is .Some(f) { next.background.from = f }
+            if args.get("to") is .Some(t) { next.background.to = t }
+            if args.get("preset") is .Some(p) {
+                let pr = sf_core.GradientPreset.from_str(ascii_lower_str(p)) ?? fail cli_usage("invalid --preset '$p'; expected aurora|mesh|waves|plasma|sunset|silk")
+                next.background.kind = sf_core.BackgroundType.Gradient
+                next.background.preset = .Some(pr)
+            }
+            if args.get("asset") is .Some(a) { next.background.asset_id = .Some(a) }
+            if args.opt_f64("padding")? is .Some(pad) { next.background.padding = .Some(sf_core.clamp_f64(pad, 0.0, 100.0)) }
+            if args.opt_f64("blur")? is .Some(b) { next.background.blur = sf_core.clamp_f64(b, 0.0, 100.0) }
+            ctx.save(next)?
+            let w = std.json.Writer.with_capacity(256)
+            w.begin_object()
+            w.key("background")
+            write_background_json(mut w, ctx.project.background)
+            w.end_object()
+            CliOutcome.new("Updated canvas background", w.finish())
+        }
+        _ => fail cli_usage("unknown canvas subcommand '$sub'; expected get, set, background, presets"),
+    }
+}
+
+// -- 6. zoom ----------------------------------------------------------------------------------
+
+priv fn cmd_zoom(globals: Globals, tail: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { CliError } {
+    if tail.is_empty() {
+        fail cli_usage("`zoom` needs a subcommand: list, add, update, remove, generate, settings")
+    }
+    let sub = tail[0]
+    let args = parse_args(tail[1..tail.len()])?
+    let ctx = CliCtx.load(globals)?
+    match sub {
+        "list" => {
+            let zooms = ctx.project.zooms ?? []
+            let w = std.json.Writer.with_capacity(256)
+            w.begin_object()
+            w.key("zooms")
+            w.begin_array()
+            let lines: Vec<str> = []
+            for z in zooms {
+                write_zoom_json(mut w, z)
+                lines.push("${z.id}  ${z.start}s..${z.end}s  ${z.scale}x  (${z.focus.x}, ${z.focus.y})")
+            }
+            w.end_array()
+            w.field_u64("count", zooms.len())
+            w.end_object()
+            let human = if lines.is_empty() { "No zooms." } else { std.text.join(lines, "\n") }
+            CliOutcome.new(human, w.finish())
+        }
+        "add" => {
+            let start = args.opt_f64("start")? ?? fail cli_usage("--start <sec> is required for zoom add")
+            let end = args.opt_f64("end")? ?? fail cli_usage("--end <sec> is required for zoom add")
+            if end <= start {
+                fail cli_usage("--end must be greater than --start")
+            }
+            let scale = args.opt_pos_f64("scale")? ?? 1.5
+            let x = sf_core.clamp_f64(args.opt_f64("x")? ?? 0.5, 0.0, 1.0)
+            let y = sf_core.clamp_f64(args.opt_f64("y")? ?? 0.5, 0.0, 1.0)
+            let z = sf_core.ZoomSegment {
+                id: fresh_cli_id("zoom", "$start-$end"),
+                start,
+                end,
+                scale: sf_core.clamp_f64(scale, 1.0, 8.0),
+                focus: sf_core.ZoomFocus { mode: .Fixed, x, y },
+                spotlight: .None,
+                ease: .Some(.Spring),
+                effect: .None,
+                ramp_in: .None,
+                ramp_out: .None,
+                clicks: .None,
+                focus_width: .None,
+                focus_height: .None,
+                extra: Map.new(),
+            }
+            let next = ctx.project.clone()
+            let list = next.zooms ?? []
+            list.push(z.clone())
+            list.sort_by { (a: sf_core.ZoomSegment, b: sf_core.ZoomSegment) -> Ordering => sf_engine.autoedit.f64_cmp(a.start, b.start) }
+            next.zooms = .Some(list)
+            ctx.save(next)?
+            let w = std.json.Writer.with_capacity(256)
+            w.begin_object()
+            w.key("zoom")
+            write_zoom_json(mut w, z)
+            w.end_object()
+            CliOutcome.new("Added zoom ${z.id} (${z.start}s..${z.end}s at ${z.scale}x)", w.finish())
+        }
+        "update" => {
+            let zid = args.pos(0, "zoom-id")?
+            let list = match ctx.project.zooms { .Some(zs) => zs.clone(), .None => [] }
+            let found_idx: Option<u64> = .None
+            for i in 0..list.len() {
+                if list[i].id == zid { found_idx = .Some(i) }
+            }
+            let .Some(idx) = found_idx else {
+                fail cli_err("no zoom '$zid' exists; run `screenfast zoom list`")
+            }
+            let z = list[idx].clone()
+            if args.opt_f64("start")? is .Some(s) { z.start = s }
+            if args.opt_f64("end")? is .Some(e) { z.end = e }
+            if z.end <= z.start { fail cli_usage("--end must be greater than --start") }
+            if args.opt_pos_f64("scale")? is .Some(sc) { z.scale = sf_core.clamp_f64(sc, 1.0, 8.0) }
+            if args.opt_f64("x")? is .Some(x) { z.focus.x = sf_core.clamp_f64(x, 0.0, 1.0) }
+            if args.opt_f64("y")? is .Some(y) { z.focus.y = sf_core.clamp_f64(y, 0.0, 1.0) }
+            list[idx] = z.clone()
+            list.sort_by { (a: sf_core.ZoomSegment, b: sf_core.ZoomSegment) -> Ordering => sf_engine.autoedit.f64_cmp(a.start, b.start) }
+            let next = ctx.project.clone()
+            next.zooms = .Some(list)
+            ctx.save(next)?
+            let w = std.json.Writer.with_capacity(256)
+            w.begin_object()
+            w.key("zoom")
+            write_zoom_json(mut w, z)
+            w.end_object()
+            CliOutcome.new("Updated zoom $zid", w.finish())
+        }
+        "remove" => {
+            let zid = args.pos(0, "zoom-id")?
+            let list = ctx.project.zooms ?? []
+            let kept: Vec<sf_core.ZoomSegment> = []
+            let found = false
+            for z in list {
+                if z.id == zid { found = true } else { kept.push(z.clone()) }
+            }
+            if !found { fail cli_err("no zoom '$zid' exists; run `screenfast zoom list`") }
+            let next = ctx.project.clone()
+            next.zooms = .Some(kept)
+            ctx.save(next)?
+            let w = std.json.Writer.with_capacity(64)
+            w.begin_object()
+            w.field_str("id", zid)
+            w.field_bool("removed", true)
+            w.end_object()
+            CliOutcome.new("Removed zoom $zid", w.finish())
+        }
+        "generate" | "auto" => {
+            let paths = ctx.paths()
+            let screen_ids: Vec<str> = []
+            for t in ctx.project.tracks {
+                for c in t.clips {
+                    if c.kind == sf_core.ClipKind.Screen {
+                        screen_ids.push(c.id.clone())
+                    }
+                }
+            }
+            if screen_ids.is_empty() {
+                fail cli_err("no screen clip exists to generate zooms from; import a screen recording with telemetry first")
+            }
+            let next = ctx.project.clone()
+            let total_added: u64 = 0
+            let with_telemetry: u64 = 0
+            for cid in screen_ids {
+                if sf_storage.telemetry_for_clip(next, cid, paths) is .Some(tel) {
+                    with_telemetry += 1
+                    let plan = sf_engine.autoedit.plan_auto_zoom(tel, sf_engine.autoedit.AutoZoomOptions.default())
+                    let res = try {
+                        sf_engine.autoedit.apply_auto_zoom_with_options(next, cid, plan, sf_engine.autoedit.ApplyAutoZoomOptions.default())?
+                    } catch {
+                        sf_engine.autoedit.AutoZoomError.UnknownClip { .. } => continue,
+                    }
+                    next = res.project
+                    total_added += res.added
+                }
+            }
+            if with_telemetry == 0 {
+                fail cli_err("no telemetry was found for any screen clip; record with ScreenFast or place a telemetry sidecar in the bundle first")
+            }
+            ctx.save(next)?
+            let w = std.json.Writer.with_capacity(128)
+            w.begin_object()
+            w.field_u64("added", total_added)
+            w.field_u64("clips", with_telemetry)
+            w.end_object()
+            CliOutcome.new("Generated $total_added zoom(s) from $with_telemetry clip(s)", w.finish())
+        }
+        "settings" => {
+            let obj = ensure_project_extra_obj(ctx.project, "zoomSettings")
+            let changed = false
+            if args.opt_bool("enabled")? is .Some(v) { obj.insert("enabled", std.json.Value.Bool(v)); changed = true }
+            if args.opt_pos_f64("default-scale")? is .Some(v) { obj.insert("defaultScale", std.json.Value.from_f64(v)); changed = true }
+            if args.opt_bool("spotlight")? is .Some(v) { obj.insert("spotlight", std.json.Value.Bool(v)); changed = true }
+            if args.opt_f64("motion-blur")? is .Some(v) { obj.insert("motionBlur", std.json.Value.from_f64(v)); changed = true }
+            if changed {
+                let next = ctx.project.clone()
+                next.extra.insert("zoomSettings", map_to_json_value(obj))
+                ctx.save(next)?
+            }
+            let val = map_to_json_value(obj)
+            let w = std.json.Writer.with_capacity(128)
+            w.begin_object()
+            write_raw_json(mut w, "settings", val.encode())
+            w.end_object()
+            CliOutcome.new(pretty_json(val.encode()), w.finish())
+        }
+        _ => fail cli_usage("unknown zoom subcommand '$sub'; expected list, add, update, remove, generate, settings"),
+    }
+}
+
+// -- 7. blur ----------------------------------------------------------------------------------
+
+priv fn cmd_blur(globals: Globals, tail: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { CliError } {
+    if tail.is_empty() {
+        fail cli_usage("`blur` needs a subcommand: list, add, update, remove")
+    }
+    let sub = tail[0]
+    let args = parse_args(tail[1..tail.len()])?
+    let ctx = CliCtx.load(globals)?
+    match sub {
+        "list" => {
+            let blurs = ctx.project.blurs ?? []
+            let w = std.json.Writer.with_capacity(256)
+            w.begin_object()
+            w.key("blurs")
+            w.begin_array()
+            let lines: Vec<str> = []
+            for b in blurs {
+                write_blur_json(mut w, b)
+                lines.push("${b.id}  ${b.start}s..${b.start + b.duration}s  (${b.x}, ${b.y}, ${b.width}x${b.height})  strength=${b.strength}")
+            }
+            w.end_array()
+            w.field_u64("count", blurs.len())
+            w.end_object()
+            let human = if lines.is_empty() { "No blur blocks." } else { std.text.join(lines, "\n") }
+            CliOutcome.new(human, w.finish())
+        }
+        "add" => {
+            let start = args.opt_f64("start")? ?? fail cli_usage("--start <sec> is required for blur add")
+            let end = args.opt_f64("end")? ?? fail cli_usage("--end <sec> is required for blur add")
+            if end <= start { fail cli_usage("--end must be greater than --start") }
+            let x = args.opt_f64("x")? ?? fail cli_usage("--x <0..1> is required for blur add")
+            let y = args.opt_f64("y")? ?? fail cli_usage("--y <0..1> is required for blur add")
+            let bw = args.opt_f64("width")? ?? fail cli_usage("--width <0..1> is required for blur add")
+            let bh = args.opt_f64("height")? ?? fail cli_usage("--height <0..1> is required for blur add")
+            let intensity = args.opt_f64("intensity")? ?? 0.85
+            let style = args.get("style") ?? "gaussian"
+            let block = sf_engine.scene.create_blur_block(sf_engine.scene.BlurBlockInit {
+                id: .Some(fresh_cli_id("blur", "$start-$end")),
+                start: .Some(start),
+                duration: .Some(end - start),
+                x: .Some(x),
+                y: .Some(y),
+                width: .Some(bw),
+                height: .Some(bh),
+                strength: .Some(intensity),
+                ..sf_engine.scene.BlurBlockInit.default()
+            })
+            block.extra.insert("style", std.json.Value.Str(style))
+            let next = ctx.project.clone()
+            let list = next.blurs ?? []
+            list.push(block.clone())
+            next.blurs = .Some(list)
+            ctx.save(next)?
+            let w = std.json.Writer.with_capacity(256)
+            w.begin_object()
+            w.key("blur")
+            write_blur_json(mut w, block)
+            w.end_object()
+            CliOutcome.new("Added blur ${block.id}", w.finish())
+        }
+        "update" => {
+            let bid = args.pos(0, "blur-id")?
+            let list = match ctx.project.blurs { .Some(bs) => bs.clone(), .None => [] }
+            let found_idx: Option<u64> = .None
+            for i in 0..list.len() {
+                if list[i].id == bid { found_idx = .Some(i) }
+            }
+            let .Some(idx) = found_idx else {
+                fail cli_err("no blur '$bid' exists; run `screenfast blur list`")
+            }
+            let b = list[idx].clone()
+            let start = args.opt_f64("start")? ?? b.start
+            let end = args.opt_f64("end")? ?? (b.start + b.duration)
+            if end <= start { fail cli_usage("--end must be greater than --start") }
+            b.start = start
+            b.duration = end - start
+            if args.opt_f64("x")? is .Some(v) { b.x = sf_core.clamp_f64(v, 0.0, 1.0) }
+            if args.opt_f64("y")? is .Some(v) { b.y = sf_core.clamp_f64(v, 0.0, 1.0) }
+            if args.opt_f64("width")? is .Some(v) { b.width = sf_core.clamp_f64(v, 0.005, 2.0) }
+            if args.opt_f64("height")? is .Some(v) { b.height = sf_core.clamp_f64(v, 0.005, 2.0) }
+            if args.opt_f64("intensity")? is .Some(v) { b.strength = sf_core.clamp_f64(v, 0.0, 1.0) }
+            if args.get("style") is .Some(st) { b.extra.insert("style", std.json.Value.Str(st)) }
+            list[idx] = b.clone()
+            let next = ctx.project.clone()
+            next.blurs = .Some(list)
+            ctx.save(next)?
+            let w = std.json.Writer.with_capacity(256)
+            w.begin_object()
+            w.key("blur")
+            write_blur_json(mut w, b)
+            w.end_object()
+            CliOutcome.new("Updated blur $bid", w.finish())
+        }
+        "remove" => {
+            let bid = args.pos(0, "blur-id")?
+            let list = ctx.project.blurs ?? []
+            let kept: Vec<sf_core.BlurBlock> = []
+            let found = false
+            for b in list {
+                if b.id == bid { found = true } else { kept.push(b.clone()) }
+            }
+            if !found { fail cli_err("no blur '$bid' exists; run `screenfast blur list`") }
+            let next = ctx.project.clone()
+            next.blurs = .Some(kept)
+            ctx.save(next)?
+            let w = std.json.Writer.with_capacity(64)
+            w.begin_object()
+            w.field_str("id", bid)
+            w.field_bool("removed", true)
+            w.end_object()
+            CliOutcome.new("Removed blur $bid", w.finish())
+        }
+        _ => fail cli_usage("unknown blur subcommand '$sub'; expected list, add, update, remove"),
+    }
+}
+
+// -- 8. cursor --------------------------------------------------------------------------------
+
+priv fn cmd_cursor(globals: Globals, tail: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { CliError } {
+    if tail.is_empty() {
+        fail cli_usage("`cursor` needs a subcommand: get, set")
+    }
+    let sub = tail[0]
+    let args = parse_args(tail[1..tail.len()])?
+    let ctx = CliCtx.load(globals)?
+    let obj = ensure_project_extra_obj(ctx.project, "cursorSettings")
+    match sub {
+        "get" => {
+            let val = map_to_json_value(obj)
+            let json = val.encode()
+            CliOutcome.new(pretty_json(json), json)
+        }
+        "set" => {
+            if args.opt_bool("enabled")? is .Some(v) { obj.insert("enabled", std.json.Value.Bool(v)) }
+            if args.get("style") is .Some(s) {
+                let _ = sf_core.CursorStyle.from_str(ascii_lower_str(s)) ?? fail cli_usage("invalid --style '$s'; expected precise|soft|outline|native")
+                obj.insert("style", std.json.Value.Str(ascii_lower_str(s)))
+            }
+            if args.opt_pos_f64("size")? is .Some(v) { obj.insert("size", std.json.Value.from_f64(v)) }
+            if args.opt_f64("smoothing")? is .Some(v) { obj.insert("smoothing", std.json.Value.from_f64(v)) }
+            if args.opt_bool("click-highlight")? is .Some(v) { obj.insert("clickHighlight", std.json.Value.Bool(v)) }
+            if args.get("hide-idle") is .Some(raw) {
+                let num_opt: Option<f64> = try {
+                    .Some(std.num.parse_f64(raw.trim())?)
+                } catch {
+                    std.Malformed { .. } => .None,
+                }
+                match num_opt {
+                    .Some(sec) => obj.insert("hideIdle", std.json.Value.from_f64(sec)),
+                    .None => obj.insert("hideIdle", std.json.Value.Bool(parse_bool_val(raw, "hide-idle")?)),
+                }
+            }
+            if args.opt_f64("motion-blur")? is .Some(v) { obj.insert("motionBlur", std.json.Value.from_f64(v)) }
+            let next = ctx.project.clone()
+            let val = map_to_json_value(obj)
+            next.extra.insert("cursorSettings", val.clone())
+            ctx.save(next)?
+            let w = std.json.Writer.with_capacity(128)
+            w.begin_object()
+            write_raw_json(mut w, "cursor", val.encode())
+            w.end_object()
+            CliOutcome.new("Updated cursor settings", w.finish())
+        }
+        _ => fail cli_usage("unknown cursor subcommand '$sub'; expected get, set"),
+    }
+}
+
+// -- 9. audio ---------------------------------------------------------------------------------
+
+priv fn cmd_audio(globals: Globals, tail: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { CliError } {
+    if tail.is_empty() {
+        fail cli_usage("`audio` needs a subcommand: get, set, sfx-generate")
+    }
+    let sub = tail[0]
+    let args = parse_args(tail[1..tail.len()])?
+    let ctx = CliCtx.load(globals)?
+    let obj = ensure_project_extra_obj(ctx.project, "audioSettings")
+    match sub {
+        "get" => {
+            let val = map_to_json_value(obj)
+            let json = val.encode()
+            CliOutcome.new(pretty_json(json), json)
+        }
+        "set" => {
+            if args.opt_f64("master-volume")? is .Some(v) { obj.insert("masterVolume", std.json.Value.from_f64(sf_core.clamp_f64(v, 0.0, 2.0))) }
+            if args.opt_f64("click-volume")? is .Some(v) { obj.insert("clickVolume", std.json.Value.from_f64(sf_core.clamp_f64(v, 0.0, 2.0))) }
+            if args.opt_bool("click-mute")? is .Some(v) { obj.insert("clickMute", std.json.Value.Bool(v)) }
+            if args.opt_f64("typing-volume")? is .Some(v) { obj.insert("typingVolume", std.json.Value.from_f64(sf_core.clamp_f64(v, 0.0, 2.0))) }
+            if args.opt_bool("typing-mute")? is .Some(v) { obj.insert("typingMute", std.json.Value.Bool(v)) }
+            let next = ctx.project.clone()
+            let val = map_to_json_value(obj)
+            next.extra.insert("audioSettings", val.clone())
+            ctx.save(next)?
+            let w = std.json.Writer.with_capacity(128)
+            w.begin_object()
+            write_raw_json(mut w, "audio", val.encode())
+            w.end_object()
+            CliOutcome.new("Updated audio settings", w.finish())
+        }
+        "sfx-generate" => {
+            let paths = ctx.paths()
+            let screen_ids: Vec<str> = []
+            for t in ctx.project.tracks {
+                for c in t.clips {
+                    if c.kind == sf_core.ClipKind.Screen { screen_ids.push(c.id.clone()) }
+                }
+            }
+            if screen_ids.is_empty() {
+                fail cli_err("no screen clip exists to generate SFX from; import a screen recording with telemetry first")
+            }
+            let next = ctx.project.clone()
+            let clicks: u64 = 0
+            let bursts: u64 = 0
+            let with_tel: u64 = 0
+            for cid in screen_ids {
+                if sf_storage.telemetry_for_clip(next, cid, paths) is .Some(tel) {
+                    with_tel += 1
+                    let res = sf_engine.autoedit.apply_sfx_from_telemetry(next, cid, tel, sf_engine.autoedit.SfxPlanOptions.default(), true)
+                    next = res.project
+                    clicks += res.clicks
+                    bursts += res.bursts
+                }
+            }
+            if with_tel == 0 {
+                fail cli_err("no telemetry was found for any screen clip; record with ScreenFast or place a telemetry sidecar in the bundle first")
+            }
+            ctx.save(next)?
+            let w = std.json.Writer.with_capacity(128)
+            w.begin_object()
+            w.field_u64("clicks", clicks)
+            w.field_u64("bursts", bursts)
+            w.field_u64("clips", with_tel)
+            w.end_object()
+            CliOutcome.new("Generated $clicks click and $bursts typing SFX clip(s)", w.finish())
+        }
+        _ => fail cli_usage("unknown audio subcommand '$sub'; expected get, set, sfx-generate"),
+    }
+}
+
+// -- 10. captions -----------------------------------------------------------------------------
+
+priv fn build_hex_status_outcome() -> CliOutcome needs { std.sys.Fs } {
+    let client = sf_io.ml.HexClient.new("/usr/local/bin/hex")
+    let avail = client.is_available()
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_bool("available", avail)
+    if avail {
+        w.field_str("binary", client.endpoint)
+    } else {
+        w.field_str("error", "Hex transcription daemon was not found on this machine; use `captions add` for manual cues.")
+    }
+    w.end_object()
+    let human = if avail { "Hex available at ${client.endpoint}" } else { "Hex not available; use `captions add` for manual cues." }
+    CliOutcome.new(human, w.finish())
+}
+
+priv fn spread_caption_words(text: str, start: f64, end: f64) -> Vec<sf_core.CaptionWord> {
+    let tokens: Vec<str> = []
+    for raw in text.split(" ") {
+        let t = raw.trim()
+        if !t.is_empty() { tokens.push(t) }
+    }
+    if tokens.is_empty() || end <= start {
+        return []
+    }
+    let step = (end - start) / tokens.len().to_f64()
+    let out: Vec<sf_core.CaptionWord> = []
+    for i in 0..tokens.len() {
+        out.push(sf_core.CaptionWord {
+            text: tokens[i].clone(),
+            start: start + i.to_f64() * step,
+            end: start + (i + 1).to_f64() * step,
+        })
+    }
+    out
+}
+
+priv fn cmd_captions(globals: Globals, tail: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { CliError } {
+    if tail.is_empty() {
+        fail cli_usage("`captions` needs a subcommand: list, add, update, remove, generate, style, export-srt, export-vtt, hex-status")
+    }
+    let sub = tail[0]
+    let args = parse_args(tail[1..tail.len()])?
+    if sub == "hex-status" {
+        return build_hex_status_outcome()
+    }
+    let ctx = CliCtx.load(globals)?
+    match sub {
+        "list" => {
+            let w = std.json.Writer.with_capacity(256)
+            w.begin_object()
+            w.key("captions")
+            w.begin_array()
+            let lines: Vec<str> = []
+            for c in ctx.project.captions {
+                write_caption_json(mut w, c)
+                lines.push("${c.id}  ${c.start}s..${c.end}s  ${c.text}")
+            }
+            w.end_array()
+            w.field_u64("count", ctx.project.captions.len())
+            w.end_object()
+            let human = if lines.is_empty() { "No captions." } else { std.text.join(lines, "\n") }
+            CliOutcome.new(human, w.finish())
+        }
+        "add" => {
+            let start = args.opt_f64("start")? ?? fail cli_usage("--start <sec> is required for captions add")
+            let end = args.opt_f64("end")? ?? fail cli_usage("--end <sec> is required for captions add")
+            if end <= start { fail cli_usage("--end must be greater than --start") }
+            let text = args.get("text") ?? fail cli_usage("--text <str> is required for captions add")
+            let cue = sf_core.Caption {
+                id: fresh_cli_id("cap", text),
+                start,
+                end,
+                text: text.clone(),
+                words: spread_caption_words(text, start, end),
+                style: .None,
+                extra: Map.new(),
+            }
+            let next = ctx.project.clone()
+            next.captions.push(cue.clone())
+            next.captions.sort_by { (a: sf_core.Caption, b: sf_core.Caption) -> Ordering => sf_engine.autoedit.f64_cmp(a.start, b.start) }
+            ctx.save(next)?
+            let w = std.json.Writer.with_capacity(256)
+            w.begin_object()
+            w.key("caption")
+            write_caption_json(mut w, cue)
+            w.end_object()
+            CliOutcome.new("Added caption ${cue.id}", w.finish())
+        }
+        "update" => {
+            let cid = args.pos(0, "cue-id")?
+            let next = ctx.project.clone()
+            let found_idx: Option<u64> = .None
+            for i in 0..next.captions.len() {
+                if next.captions[i].id == cid { found_idx = .Some(i) }
+            }
+            let .Some(idx) = found_idx else {
+                fail cli_err("no caption '$cid' exists; run `screenfast captions list`")
+            }
+            let cue = next.captions[idx].clone()
+            if args.opt_f64("start")? is .Some(s) { cue.start = s }
+            if args.opt_f64("end")? is .Some(e) { cue.end = e }
+            if cue.end <= cue.start { fail cli_usage("--end must be greater than --start") }
+            if args.get("text") is .Some(t) { cue.text = t }
+            cue.words = spread_caption_words(cue.text, cue.start, cue.end)
+            next.captions[idx] = cue.clone()
+            next.captions.sort_by { (a: sf_core.Caption, b: sf_core.Caption) -> Ordering => sf_engine.autoedit.f64_cmp(a.start, b.start) }
+            ctx.save(next)?
+            let w = std.json.Writer.with_capacity(256)
+            w.begin_object()
+            w.key("caption")
+            write_caption_json(mut w, cue)
+            w.end_object()
+            CliOutcome.new("Updated caption $cid", w.finish())
+        }
+        "remove" => {
+            let cid = args.pos(0, "cue-id")?
+            let next = ctx.project.clone()
+            let kept: Vec<sf_core.Caption> = []
+            let found = false
+            for c in next.captions {
+                if c.id == cid { found = true } else { kept.push(c.clone()) }
+            }
+            if !found { fail cli_err("no caption '$cid' exists; run `screenfast captions list`") }
+            next.captions = kept
+            ctx.save(next)?
+            let w = std.json.Writer.with_capacity(64)
+            w.begin_object()
+            w.field_str("id", cid)
+            w.field_bool("removed", true)
+            w.end_object()
+            CliOutcome.new("Removed caption $cid", w.finish())
+        }
+        "generate" => {
+            fail cli_err("Hex transcription is not available on this machine; use `captions add` for manual cues.")
+        }
+        "style" => {
+            let st: sf_core.CaptionStyle = if !ctx.project.captions.is_empty() {
+                match ctx.project.captions[0].style {
+                    .Some(s) => s.clone(),
+                    .None => sf_core.CaptionStyle.default(),
+                }
+            } else {
+                sf_core.CaptionStyle.default()
+            }
+            if args.get("font") is .Some(f) {
+                st.font = sf_core.CaptionFont.from_str(ascii_lower_str(f)) ?? fail cli_usage("invalid --font '$f'; expected sans|serif|mono")
+            }
+            if args.opt_pos_f64("size")? is .Some(sz) { st.size = sz }
+            let clear_pos = false
+            if args.get("position") is .Some(p) {
+                let (cp, _) = parse_anchor9(p, "position")?
+                st.position = cp
+                clear_pos = true
+            }
+            if args.opt_bool("highlight-word")? is .Some(hw) { st.highlight_word = hw }
+            let next = ctx.project.clone()
+            for c in mut next.captions {
+                c.style = .Some(st.clone())
+                if clear_pos {
+                    let _ = c.extra.remove(sf_core.PLACEMENT_X_KEY)
+                    let _ = c.extra.remove(sf_core.PLACEMENT_Y_KEY)
+                    let _ = c.extra.remove(sf_core.PLACEMENT_SCALE_KEY)
+                }
+            }
+            ctx.save(next)?
+            let w = std.json.Writer.with_capacity(128)
+            w.begin_object()
+            w.key("style")
+            w.begin_object()
+            w.field_str("font", st.font.as_str())
+            w.field_f64("size", st.size)
+            w.field_str("position", st.position.as_str())
+            w.field_bool("highlightWord", st.highlight_word)
+            w.end_object()
+            w.field_u64("appliedTo", next.captions.len())
+            w.end_object()
+            CliOutcome.new("Applied caption style to ${next.captions.len()} cue(s)", w.finish())
+        }
+        "export-srt" => {
+            let out_path = args.pos(0, "output.srt")?
+            let cues: Vec<sf_media.export.SubtitleCue> = []
+            for c in ctx.project.captions {
+                cues.push(sf_media.export.SubtitleCue { start: c.start, end: c.end, text: c.text.clone() })
+            }
+            let text = sf_media.export.write_srt(cues.view_of())
+            try {
+                sf_storage.write_atomic_text(out_path, text)?
+            } catch {
+                e => fail cli_err(e.message()),
+            }
+            let w = std.json.Writer.with_capacity(128)
+            w.begin_object()
+            w.field_str("path", out_path)
+            w.field_u64("cues", cues.len())
+            w.field_u64("bytes", text.len())
+            w.end_object()
+            CliOutcome.new("Wrote ${cues.len()} SRT cue(s) to $out_path", w.finish())
+        }
+        "export-vtt" => {
+            let out_path = args.pos(0, "output.vtt")?
+            let cues: Vec<sf_media.export.SubtitleCue> = []
+            for c in ctx.project.captions {
+                cues.push(sf_media.export.SubtitleCue { start: c.start, end: c.end, text: c.text.clone() })
+            }
+            let text = sf_media.export.write_vtt(cues.view_of())
+            try {
+                sf_storage.write_atomic_text(out_path, text)?
+            } catch {
+                e => fail cli_err(e.message()),
+            }
+            let w = std.json.Writer.with_capacity(128)
+            w.begin_object()
+            w.field_str("path", out_path)
+            w.field_u64("cues", cues.len())
+            w.field_u64("bytes", text.len())
+            w.end_object()
+            CliOutcome.new("Wrote ${cues.len()} VTT cue(s) to $out_path", w.finish())
+        }
+        _ => fail cli_usage("unknown captions subcommand '$sub'; expected list, add, update, remove, generate, style, export-srt, export-vtt, hex-status"),
+    }
+}
+
+// -- 11. keys ---------------------------------------------------------------------------------
+
+priv fn cmd_keys(globals: Globals, tail: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { CliError } {
+    if tail.is_empty() {
+        fail cli_usage("`keys` needs a subcommand: list, add, remove, generate, style")
+    }
+    let sub = tail[0]
+    let args = parse_args(tail[1..tail.len()])?
+    let ctx = CliCtx.load(globals)?
+    match sub {
+        "list" => {
+            let keys = ctx.project.keystrokes ?? []
+            let w = std.json.Writer.with_capacity(256)
+            w.begin_object()
+            w.key("keys")
+            w.begin_array()
+            let lines: Vec<str> = []
+            for k in keys {
+                write_keystroke_json(mut w, k)
+                lines.push("${k.id}  ${k.start}s..${k.end}s  ${k.text}")
+            }
+            w.end_array()
+            w.field_u64("count", keys.len())
+            w.end_object()
+            let human = if lines.is_empty() { "No keystrokes." } else { std.text.join(lines, "\n") }
+            CliOutcome.new(human, w.finish())
+        }
+        "add" => {
+            let start = args.opt_f64("start")? ?? fail cli_usage("--start <sec> is required for keys add")
+            let end = args.opt_f64("end")? ?? fail cli_usage("--end <sec> is required for keys add")
+            if end <= start { fail cli_usage("--end must be greater than --start") }
+            let label = args.get("label") ?? fail cli_usage("--label <str> is required for keys add")
+            let kind = if label.contains("+") { sf_core.KeystrokeKind.Shortcut } else { sf_core.KeystrokeKind.Key }
+            let chip = sf_core.KeystrokeChip {
+                id: fresh_cli_id("key", label),
+                start,
+                end,
+                text: label.clone(),
+                kind,
+                keys: [label.clone()],
+                modifiers: sf_core.KeyModifiers.default(),
+                key_count: 1,
+                extra: Map.new(),
+            }
+            let next = ctx.project.clone()
+            let list = next.keystrokes ?? []
+            list.push(chip.clone())
+            list.sort_by { (a: sf_core.KeystrokeChip, b: sf_core.KeystrokeChip) -> Ordering => sf_engine.autoedit.f64_cmp(a.start, b.start) }
+            next.keystrokes = .Some(list)
+            ctx.save(next)?
+            let w = std.json.Writer.with_capacity(256)
+            w.begin_object()
+            w.key("key")
+            write_keystroke_json(mut w, chip)
+            w.end_object()
+            CliOutcome.new("Added keystroke ${chip.id} (${chip.text})", w.finish())
+        }
+        "remove" => {
+            let kid = args.pos(0, "key-id")?
+            let list = ctx.project.keystrokes ?? []
+            let kept: Vec<sf_core.KeystrokeChip> = []
+            let found = false
+            for k in list {
+                if k.id == kid { found = true } else { kept.push(k.clone()) }
+            }
+            if !found { fail cli_err("no keystroke '$kid' exists; run `screenfast keys list`") }
+            let next = ctx.project.clone()
+            next.keystrokes = .Some(kept)
+            ctx.save(next)?
+            let w = std.json.Writer.with_capacity(64)
+            w.begin_object()
+            w.field_str("id", kid)
+            w.field_bool("removed", true)
+            w.end_object()
+            CliOutcome.new("Removed keystroke $kid", w.finish())
+        }
+        "generate" => {
+            let paths = ctx.paths()
+            let screen_ids: Vec<str> = []
+            for t in ctx.project.tracks {
+                for c in t.clips {
+                    if c.kind == sf_core.ClipKind.Screen { screen_ids.push(c.id.clone()) }
+                }
+            }
+            if screen_ids.is_empty() {
+                fail cli_err("no screen clip exists to generate keystrokes from; import a screen recording with telemetry first")
+            }
+            let next = ctx.project.clone()
+            let added: u64 = 0
+            let with_tel: u64 = 0
+            for cid in screen_ids {
+                if sf_storage.telemetry_for_clip(next, cid, paths) is .Some(tel) {
+                    with_tel += 1
+                    let res = sf_engine.autoedit.apply_keystrokes_from_telemetry(next, cid, tel, sf_engine.autoedit.KeystrokeGenerateOptions.default())
+                    next = res.project
+                    added += res.added
+                }
+            }
+            if with_tel == 0 {
+                fail cli_err("no telemetry was found for any screen clip; record with ScreenFast or place a telemetry sidecar in the bundle first")
+            }
+            ctx.save(next)?
+            let w = std.json.Writer.with_capacity(128)
+            w.begin_object()
+            w.field_u64("added", added)
+            w.field_u64("clips", with_tel)
+            w.end_object()
+            CliOutcome.new("Generated $added keystroke chip(s)", w.finish())
+        }
+        "style" => {
+            let st = ctx.project.keystroke_style ?? sf_core.KeystrokeOverlayStyle.default()
+            if args.opt_bool("enabled")? is .Some(v) { st.enabled = v }
+            if args.get("position") is .Some(p) {
+                let (_, kp) = parse_anchor9(p, "position")?
+                st.position = kp
+            }
+            if args.opt_pos_f64("size")? is .Some(sz) { st.size = sz }
+            if args.opt_f64("opacity")? is .Some(op) { st.opacity = sf_core.clamp_f64(op, 0.0, 1.0) }
+            let next = ctx.project.clone()
+            next.keystroke_style = .Some(st)
+            ctx.save(next)?
+            let w = std.json.Writer.with_capacity(128)
+            w.begin_object()
+            w.key("style")
+            w.begin_object()
+            w.field_bool("enabled", st.enabled)
+            w.field_str("position", st.position.as_str())
+            w.field_f64("size", st.size)
+            w.field_f64("opacity", st.opacity)
+            w.end_object()
+            w.end_object()
+            CliOutcome.new("Updated keystroke overlay style", w.finish())
+        }
+        _ => fail cli_usage("unknown keys subcommand '$sub'; expected list, add, remove, generate, style"),
+    }
+}
+
+// -- 12. export -------------------------------------------------------------------------------
+
+priv fn parse_export_format(raw: str, output_path: str) -> sf_media.export.ExportFormat fails { CliError } {
+    match ascii_lower_str(raw.trim()) {
+        "auto" => {
+            let ext = sf_storage.extension_of(output_path)
+            match ext {
+                "webm" => .Webm,
+                "gif" => .Gif,
+                _ => .Mp4,
+            }
+        }
+        "mp4" => .Mp4,
+        "webm" => .Webm,
+        "gif" => .Gif,
+        _ => fail cli_usage("invalid --format '$raw'; expected auto|mp4|webm|gif"),
+    }
+}
+
+priv fn parse_export_preset(raw: str) -> (u32, u32, f64, sf_media.export.ExportPreset, Option<sf_media.export.ExportFormat>) fails { CliError } {
+    match ascii_lower_str(raw.trim()) {
+        "1080p" => (1920, 1080, 60.0, .P1080, .None),
+        "720p" => (1280, 720, 30.0, .P720, .None),
+        "4k" => (3840, 2160, 30.0, .P4k, .None),
+        "vertical" => (1080, 1920, 60.0, .P1080, .None),
+        "square" => (1080, 1080, 60.0, .P1080, .None),
+        "gif" => (1280, 720, 15.0, .Gif, .Some(.Gif)),
+        _ => fail cli_usage("invalid --preset '$raw'; expected 1080p|720p|4k|vertical|square|gif"),
+    }
+}
+
+priv fn cmd_export(globals: Globals, tail: [str]) -> CliOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Clock, sf_media.FfRaw, sf_render.GpuRaw } fails { CliError } {
+    if tail.is_empty() {
+        fail cli_usage("`export` needs a subcommand: probe, plan, run (or pass --output <file> directly)")
+    }
+    let first = tail[0]
+    if first == "probe" {
+        let caps = sf_media.export.probe_capabilities()
+        let mp4_ok = caps.supports(.Mp4)
+        let webm_ok = caps.supports(.Webm)
+        let gif_ok = caps.supports(.Gif)
+        let any_ok = mp4_ok || webm_ok || gif_ok
+        let chosen_enc = caps.best_encoder(.Mp4)
+        let w = std.json.Writer.with_capacity(512)
+        w.begin_object()
+        w.field_bool("available", any_ok)
+        w.key("chosen")
+        w.begin_object()
+        w.field_str("container", "mp4")
+        w.field_str("videoCodec", "h264")
+        w.field_str("encoder", chosen_enc)
+        w.field_str("audioCodec", if caps.aac { "aac" } else { "" })
+        w.field_bool("videoSupported", mp4_ok)
+        w.field_bool("audioSupported", caps.aac)
+        w.field_bool("hardwareAcceleration", caps.h264_vaapi)
+        w.end_object()
+        w.key("capabilities")
+        w.begin_object()
+        w.field_bool("h264Vaapi", caps.h264_vaapi)
+        w.field_bool("hevcVaapi", caps.hevc_vaapi)
+        w.field_bool("libopenh264", caps.libopenh264)
+        w.field_bool("libx264", caps.libx264)
+        w.field_bool("libvpxVp9", caps.libvpx_vp9)
+        w.field_bool("libsvtav1", caps.libsvtav1)
+        w.field_bool("gif", caps.gif)
+        w.field_bool("aac", caps.aac)
+        w.field_bool("libopus", caps.libopus)
+        w.end_object()
+        w.key("candidates")
+        w.begin_array()
+        if mp4_ok {
+            w.begin_object()
+            w.field_str("container", "mp4")
+            w.field_str("encoder", chosen_enc)
+            w.field_bool("videoSupported", true)
+            w.field_bool("audioSupported", caps.aac)
+            w.end_object()
+        }
+        if webm_ok {
+            w.begin_object()
+            w.field_str("container", "webm")
+            w.field_str("encoder", caps.best_encoder(.Webm))
+            w.field_bool("videoSupported", true)
+            w.field_bool("audioSupported", caps.libopus)
+            w.end_object()
+        }
+        if gif_ok {
+            w.begin_object()
+            w.field_str("container", "gif")
+            w.field_str("encoder", "gif")
+            w.field_bool("videoSupported", true)
+            w.field_bool("audioSupported", false)
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+        let human = if any_ok {
+            "Encoder available: $chosen_enc (mp4=$mp4_ok webm=$webm_ok gif=$gif_ok)"
+        } else {
+            "No usable encoder was found on this machine."
+        }
+        return CliOutcome.new(human, w.finish())
+    }
+    if first == "plan" {
+        let args = parse_args(tail[1..tail.len()])?
+        let ctx = CliCtx.load(globals)?
+        let out_hint = args.get("output") ?? "export.mp4"
+        let preset_opt: Option<(u32, u32, f64, sf_media.export.ExportPreset, Option<sf_media.export.ExportFormat>)> = match args.get("preset") {
+            .Some(raw) => .Some(parse_export_preset(raw)?),
+            .None => .None,
+        }
+        let width = args.opt_pos_u32("width")? ?? match preset_opt { .Some(p) => p.0, .None => ctx.project.canvas.width }
+        let height = args.opt_pos_u32("height")? ?? match preset_opt { .Some(p) => p.1, .None => ctx.project.canvas.height }
+        let fps = args.opt_pos_f64("fps")? ?? match preset_opt { .Some(p) => p.2, .None => ctx.project.canvas.fps }
+        let preset = match preset_opt { .Some(p) => p.3, .None => sf_media.export.ExportPreset.P1080 }
+        let format = match args.get("format") {
+            .Some(raw) => parse_export_format(raw, out_hint)?,
+            .None => match preset_opt { .Some(p) => p.4 ?? parse_export_format("auto", out_hint)?, .None => parse_export_format("auto", out_hint)? },
+        }
+        let duration = ctx.project.duration()
+        let plan = try {
+            sf_media.export.plan_export(sf_media.export.ExportSettings {
+                format,
+                preset,
+                width,
+                height,
+                fps,
+                source_width: std.num.max(ctx.project.canvas.width, 1),
+                source_height: std.num.max(ctx.project.canvas.height, 1),
+                source_fps: if ctx.project.canvas.fps > 0.0 { ctx.project.canvas.fps } else { 60.0 },
+                duration,
+                start: 0.0,
+                end: duration,
+                audio: false,
+            })?
+        } catch {
+            e => fail cli_err("could not plan export (code ${e.code})"),
+        }
+        let w = std.json.Writer.with_capacity(256)
+        w.begin_object()
+        w.field_str("container", plan.extension())
+        w.field_str("videoCodec", plan.video_codec)
+        w.field_u64("width", plan.width.to_u64())
+        w.field_u64("height", plan.height.to_u64())
+        w.field_f64("fps", plan.fps)
+        w.field_u64("frames", plan.frames)
+        w.field_f64("durationSeconds", plan.duration)
+        w.field_u64("videoBitrate", plan.video_bitrate)
+        w.field_u64("estimatedBytes", plan.estimated_bytes)
+        w.end_object()
+        let human = "Plan: ${plan.width}x${plan.height}@${plan.fps} ${plan.extension()} (${plan.frames} frames, est ${plan.estimated_bytes} bytes)"
+        return CliOutcome.new(human, w.finish())
+    }
+    if first == "snap" {
+        let args = parse_args(tail[1..tail.len()])?
+        let ctx = CliCtx.load(globals)?
+        let .Some(out_path) = args.get("output") else {
+            fail cli_usage("export snap needs --output <path>")
+        }
+        let at_s = args.opt_f64("at")? ?? 0.0
+        let width = args.opt_pos_u32("width")? ?? ctx.project.canvas.width
+        let height = args.opt_pos_u32("height")? ?? ctx.project.canvas.height
+        let bytes = try {
+            render_project_png(ctx.project, ctx.paths(), at_s, width, height, out_path)?
+        } catch {
+            e => fail cli_err(e.message),
+        }
+        let w = std.json.Writer.with_capacity(160)
+        w.begin_object()
+        w.field_str("path", out_path)
+        w.field_u64("width", width.to_u64())
+        w.field_u64("height", height.to_u64())
+        w.field_f64("at", at_s)
+        w.field_u64("bytes", bytes)
+        w.end_object()
+        return CliOutcome.new("Rendered frame PNG to $out_path (${width}x${height}, $bytes bytes)", w.finish())
+    }
+    let arg_tokens = if first == "run" {
+        tail[1..tail.len()]
+    } else if first.starts_with("--") {
+        tail
+    } else {
+        fail cli_usage("unknown export subcommand '$first'; expected probe, plan, run, or `export --output <file>`")
+    }
+    let args = parse_args(arg_tokens)?
+    let output_path = args.get("output") ?? fail cli_usage("--output <file> is required for export run")
+    let ctx = CliCtx.load(globals)?
+    let preset_opt: Option<(u32, u32, f64, sf_media.export.ExportPreset, Option<sf_media.export.ExportFormat>)> = match args.get("preset") {
+        .Some(raw) => .Some(parse_export_preset(raw)?),
+        .None => .None,
+    }
+    let width = args.opt_pos_u32("width")? ?? match preset_opt { .Some(p) => p.0, .None => ctx.project.canvas.width }
+    let height = args.opt_pos_u32("height")? ?? match preset_opt { .Some(p) => p.1, .None => ctx.project.canvas.height }
+    let fps = args.opt_pos_f64("fps")? ?? match preset_opt { .Some(p) => p.2, .None => ctx.project.canvas.fps }
+    let preset = match preset_opt { .Some(p) => p.3, .None => sf_media.export.ExportPreset.P1080 }
+    let format = match args.get("format") {
+        .Some(raw) => parse_export_format(raw, output_path)?,
+        .None => match preset_opt { .Some(p) => p.4 ?? parse_export_format("auto", output_path)?, .None => parse_export_format("auto", output_path)? },
+    }
+    let quality = ascii_lower_str(args.get("quality") ?? "high")
+    let hw = match ascii_lower_str(args.get("hw") ?? "auto") {
+        "auto" => "auto",
+        "hardware" | "hw" => "hardware",
+        "software" | "sw" => "software",
+        other => fail cli_usage("invalid --hw '$other'; expected auto|hardware|software"),
+    }
+    let opts = ExportRunOptions {
+        output_path: output_path.clone(),
+        format,
+        preset,
+        width,
+        height,
+        fps,
+        quality,
+        hw,
+        captions_srt: args.has("captions-srt"),
+        cache_bytes: 33_554_432,
+    }
+    let stats = try {
+        export_project_to_file(ctx.project, ctx.paths(), opts)?
+    } catch {
+        e => fail cli_err(e.message),
+    }
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object()
+    w.field_str("path", stats.path)
+    w.field_str("filename", stats.filename)
+    w.field_str("container", stats.container)
+    w.field_str("codec", stats.codec)
+    w.field_str("audioCodec", stats.audio_codec)
+    w.field_str("mimeType", stats.mime_type)
+    w.field_u64("width", stats.width.to_u64())
+    w.field_u64("height", stats.height.to_u64())
+    w.field_f64("fps", stats.fps)
+    w.field_u64("frames", stats.frames)
+    w.field_f64("durationSeconds", stats.duration_seconds)
+    w.field_u64("bytes", stats.bytes)
+    w.field_f64("milliseconds", stats.total_ms)
+    w.field_f64("total_ms", stats.total_ms)
+    w.field_f64("probe_ms", stats.probe_ms)
+    w.field_f64("render_ms", stats.render_ms)
+    w.field_f64("decode_ms", stats.decode_ms)
+    w.field_f64("encode_ms", stats.encode_ms)
+    w.field_str("backend", stats.backend)
+    w.key("warnings")
+    w.begin_array()
+    for warn in stats.warnings { w.str(warn) }
+    w.end_array()
+    write_opt_json_str(mut w, "subtitlePath", stats.subtitle_path)
+    w.field_str("projectId", ctx.project.id)
+    w.end_object()
+    let human = "Exported ${stats.path} (${stats.width}x${stats.height} · ${stats.frames} frames · ${stats.bytes} bytes in ${stats.total_ms}ms via ${stats.backend})"
+    CliOutcome.new(human, w.finish())
+}
+
+// -- 13. record -------------------------------------------------------------------------------
+
+priv fn cmd_record(globals: Globals, tail: [str]) -> CliOutcome needs { std.sys.Fs, sf_io.CapRaw, sf_io.InputRaw } fails { CliError } {
+    let _ = globals
+    if tail.is_empty() {
+        fail cli_usage("`record` needs a subcommand: devices, permissions, hex-status")
+    }
+    let sub = tail[0]
+    match sub {
+        "devices" => {
+            let devices = sf_io.capture.list_capture_devices()
+            let cameras: Vec<sf_io.capture.CaptureDevice> = []
+            let mics: Vec<sf_io.capture.CaptureDevice> = []
+            let sys_audio: Vec<sf_io.capture.CaptureDevice> = []
+            let screens: Vec<sf_io.capture.CaptureDevice> = []
+            for d in devices {
+                match d.kind {
+                    .Camera => cameras.push(d.clone()),
+                    .Microphone => mics.push(d.clone()),
+                    .SystemAudio => sys_audio.push(d.clone()),
+                    .Screen | .Window => screens.push(d.clone()),
+                }
+            }
+            let w = std.json.Writer.with_capacity(256)
+            w.begin_object()
+            w.key("screens")
+            w.begin_array()
+            for d in screens { w.begin_object(); w.field_str("id", d.id); w.field_str("label", d.label); w.end_object() }
+            w.end_array()
+            w.key("cameras")
+            w.begin_array()
+            for d in cameras { w.begin_object(); w.field_str("id", d.id); w.field_str("label", d.label); w.end_object() }
+            w.end_array()
+            w.key("microphones")
+            w.begin_array()
+            for d in mics { w.begin_object(); w.field_str("id", d.id); w.field_str("label", d.label); w.end_object() }
+            w.end_array()
+            w.key("systemAudio")
+            w.begin_array()
+            for d in sys_audio { w.begin_object(); w.field_str("id", d.id); w.field_str("label", d.label); w.end_object() }
+            w.end_array()
+            w.end_object()
+            let human = "Screens (${screens.len()}), Cameras (${cameras.len()}), Microphones (${mics.len()}), System audio (${sys_audio.len()})"
+            CliOutcome.new(human, w.finish())
+        }
+        "permissions" => {
+            let report = sf_io.input.probe_permissions()
+            let w = std.json.Writer.with_capacity(256)
+            w.begin_object()
+            w.field_bool("allGranted", report.all_granted())
+            w.key("entries")
+            w.begin_array()
+            let lines: Vec<str> = []
+            for e in report.entries {
+                let state_str = match e.state {
+                    .Granted => "granted",
+                    .Denied => "denied",
+                    .NotAsked => "notAsked",
+                    .Unsupported { .. } => "unsupported",
+                }
+                let kind_str = match e.kind {
+                    .Accessibility => "accessibility",
+                    .InputMonitoring => "inputMonitoring",
+                    .InputGroup => "inputGroup",
+                    .RemoteDesktop => "remoteDesktop",
+                }
+                w.begin_object()
+                w.field_str("kind", kind_str)
+                w.field_str("state", state_str)
+                w.field_str("fix", sf_io.input.permission_fix_message(e.kind))
+                w.end_object()
+                lines.push("$kind_str: $state_str")
+            }
+            w.end_array()
+            w.end_object()
+            CliOutcome.new(std.text.join(lines, "\n"), w.finish())
+        }
+        "hex-status" => build_hex_status_outcome(),
+        _ => fail cli_usage("unknown record subcommand '$sub'; expected devices, permissions, hex-status"),
+    }
+}

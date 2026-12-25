@@ -1,0 +1,975 @@
+namespace sf_engine.editor
+
+// -- shared helpers ---------------------------------------------------------------------------
+
+priv const PEND_EPSILON: f64 = 1e-4
+priv const PEND_MIN_ZOOM_DURATION: f64 = 0.2
+priv const PEND_MIN_CAPTION_DURATION: f64 = 0.1
+
+priv fn pend_clamp(value: f64, min: f64, max: f64) -> f64 {
+    std.f64.min(std.f64.max(value, min), max)
+}
+
+priv fn pend_js_round(value: f64) -> f64 {
+    (value + 0.5).floor()
+}
+
+priv fn pend_contains(list: [str], id: str) -> bool {
+    for item in list {
+        if item == id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn pend_cmp_f64(a: f64, b: f64) -> std.Ordering {
+    if a < b { std.Ordering.Less } else if a > b { std.Ordering.Greater } else { std.Ordering.Equal }
+}
+
+priv fn pend_sort_clips(mut clips: Vec<sf_core.Clip>) {
+    clips.sort_by { a, b => pend_cmp_f64(a.start, b.start) }
+}
+
+priv fn pend_reconcile(mut clips: Vec<sf_core.Clip>) {
+    for i in 0..clips.len() {
+        let keep = clips[i].crossfade is .Some(cf) && cf != 0.0 && !cf.is_nan()
+        if keep {
+            let cf_val = clips[i].crossfade ?? 0.0
+            let adjacent = i > 0 &&
+                (clips[i].start - (clips[i - 1].start + clips[i - 1].duration) + cf_val).abs() <= PEND_EPSILON
+            if !adjacent {
+                clips[i].crossfade = .None
+            }
+        }
+    }
+}
+
+priv fn pend_clip_loc(project: sf_core.Project, clip_id: str) -> Option<(u64, u64)> {
+    for ti in 0..project.tracks.len() {
+        let clips = project.tracks[ti].clips
+        for ci in 0..clips.len() {
+            if clips[ci].id == clip_id {
+                return .Some((ti, ci))
+            }
+        }
+    }
+    .None
+}
+
+priv fn pend_track_idx(project: sf_core.Project, track_id: str) -> Option<u64> {
+    for i in 0..project.tracks.len() {
+        if project.tracks[i].id == track_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn pend_clamp_clip_fades(mut c: sf_core.Clip) {
+    let max = std.f64.max(c.duration, 0.0)
+    c.fade_in = pend_clamp(c.fade_in, 0.0, max)
+    c.fade_out = pend_clamp(c.fade_out, 0.0, max)
+    c.video_fade_in = pend_clamp(c.video_fade_in, 0.0, max)
+    c.video_fade_out = pend_clamp(c.video_fade_out, 0.0, max)
+}
+
+priv fn pend_slice_kf(frames: Option<Vec<sf_core.Keyframe>>, start: f64, end: f64) -> Option<Vec<sf_core.Keyframe>> {
+    match frames {
+        .Some(list) => {
+            let kept: Vec<sf_core.Keyframe> = []
+            for kf in list {
+                if kf.time >= start - PEND_EPSILON && kf.time <= end + PEND_EPSILON {
+                    kept.push(kf)
+                }
+            }
+            if kept.is_empty() { .None } else { .Some(kept) }
+        }
+        .None => .None,
+    }
+}
+
+priv fn pend_slice_keyframes(k: sf_core.ClipKeyframes, start: f64, end: f64) -> sf_core.ClipKeyframes {
+    sf_core.ClipKeyframes {
+        scale: pend_slice_kf(k.scale, start, end),
+        x: pend_slice_kf(k.x, start, end),
+        y: pend_slice_kf(k.y, start, end),
+    }
+}
+
+priv fn pend_time_seed(time: f64) -> u64 {
+    if time.is_finite() {
+        (time * 1000.0).to_i64().to_u64()
+    } else {
+        0
+    }
+}
+
+// -- track extras -----------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct TrackExtras {
+    pub solo: Option<bool> = .None
+    pub hidden: Option<bool> = .None
+    pub volume: Option<f64> = .None
+}
+
+pub fn TrackExtras.default() -> TrackExtras {
+    TrackExtras { solo: .None, hidden: .None, volume: .None }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ResolvedTrackExtras {
+    pub solo: bool = false
+    pub hidden: bool = false
+    pub volume: f64 = 1.0
+}
+
+pub fn read_track_extras(track: sf_core.Track) -> ResolvedTrackExtras {
+    let solo = match track.extra.get_view("solo") {
+        .Some(v) => v.as_bool() ?? false,
+        .None => false,
+    }
+    let hidden = match track.extra.get_view("hidden") {
+        .Some(v) => v.as_bool() ?? false,
+        .None => false,
+    }
+    let volume = match track.extra.get_view("volume") {
+        .Some(v) => v.as_f64() ?? 1.0,
+        .None => 1.0,
+    }
+    ResolvedTrackExtras { solo, hidden, volume }
+}
+
+pub fn set_track_extras(project: sf_core.Project, track_id: str, patch: TrackExtras) -> sf_core.Project {
+    let idx = match pend_track_idx(project, track_id) {
+        .Some(i) => i,
+        .None => return project.clone(),
+    }
+    let cur = read_track_extras(project.tracks[idx])
+    let vol_raw = patch.volume ?? cur.volume
+    let vol = if vol_raw.is_finite() { pend_clamp(vol_raw, 0.0, 2.0) } else { 1.0 }
+    let next = ResolvedTrackExtras {
+        solo: patch.solo ?? cur.solo,
+        hidden: patch.hidden ?? cur.hidden,
+        volume: vol,
+    }
+    if next == cur {
+        return project.clone()
+    }
+    let out = project.clone()
+    out.tracks[idx].extra.insert("solo", std.json.Value.Bool { value: next.solo })
+    out.tracks[idx].extra.insert("hidden", std.json.Value.Bool { value: next.hidden })
+    out.tracks[idx].extra.insert("volume", std.json.Value.from_f64(next.volume))
+    out.updated_at = sf_core.DEFAULT_TIMESTAMP
+    out
+}
+
+// -- clip moves and removals ------------------------------------------------------------------
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ClipMove {
+    pub clip_id: str = ""
+    @std.Json(omit_empty)
+    pub track_id: Option<str> = .None
+    pub start: f64 = 0.0
+}
+
+pub fn move_clips(project: sf_core.Project, moves: [ClipMove]) -> sf_core.Project {
+    let out = project.clone()
+    let changed = false
+    for m in moves {
+        let (si, ci) = match pend_clip_loc(out, m.clip_id) {
+            .Some(loc) => loc,
+            .None => continue,
+        }
+        let target = match m.track_id {
+            .Some(tid) => tid,
+            .None => out.tracks[si].id.clone(),
+        }
+        let ti = match pend_track_idx(out, target) {
+            .Some(i) => i,
+            .None => continue,
+        }
+        if out.tracks[si].kind != out.tracks[ti].kind || out.tracks[si].locked || out.tracks[ti].locked {
+            continue
+        }
+        let raw_start = if m.start.is_finite() { m.start } else { out.tracks[si].clips[ci].start }
+        let next_start = std.f64.max(raw_start, 0.0)
+        if si == ti && (next_start - out.tracks[si].clips[ci].start).abs() < PEND_EPSILON {
+            continue
+        }
+        if si == ti {
+            out.tracks[si].clips[ci].start = next_start
+            out.tracks[si].clips[ci].crossfade = .None
+            pend_reconcile(mut out.tracks[si].clips)
+            pend_sort_clips(mut out.tracks[si].clips)
+        } else {
+            let moved = try {
+                out.tracks[si].clips.remove(ci)?
+            } catch {
+                NotFound {} => continue
+            }
+            moved.start = next_start
+            moved.crossfade = .None
+            pend_reconcile(mut out.tracks[si].clips)
+            out.tracks[ti].clips.push(moved)
+            pend_reconcile(mut out.tracks[ti].clips)
+            pend_sort_clips(mut out.tracks[ti].clips)
+        }
+        changed = true
+    }
+    if changed {
+        out.updated_at = sf_core.DEFAULT_TIMESTAMP
+    }
+    out
+}
+
+pub fn remove_clips(project: sf_core.Project, clip_ids: [str]) -> sf_core.Project {
+    let out = project.clone()
+    let changed = false
+    let tracks: Vec<sf_core.Track> = []
+    for i in 0..out.tracks.len() {
+        let track = out.tracks[i].clone()
+        let before = track.clips.len()
+        track.clips.retain { c => !pend_contains(clip_ids, c.id) }
+        if track.clips.len() != before {
+            pend_reconcile(mut track.clips)
+            changed = true
+        }
+        tracks.push(track)
+    }
+    if changed {
+        out.tracks = tracks
+        out.updated_at = sf_core.DEFAULT_TIMESTAMP
+    }
+    out
+}
+
+pub fn remove_track(project: sf_core.Project, track_id: str) -> sf_core.Project {
+    let idx = match pend_track_idx(project, track_id) {
+        .Some(i) => i,
+        .None => return project.clone(),
+    }
+    if project.tracks[idx].locked {
+        return project.clone()
+    }
+    let out = project.clone()
+    out.tracks.retain { t => t.id != track_id }
+    out.updated_at = sf_core.DEFAULT_TIMESTAMP
+    out
+}
+
+pub fn move_track(project: sf_core.Project, track_id: str, delta: i32) -> sf_core.Project {
+    let idx = match pend_track_idx(project, track_id) {
+        .Some(i) => i,
+        .None => return project.clone(),
+    }
+    let kind = project.tracks[idx].kind
+    let group: Vec<u64> = []
+    for i in 0..project.tracks.len() {
+        if project.tracks[i].kind == kind {
+            group.push(i)
+        }
+    }
+    let pos: Option<u64> = .None
+    for i in 0..group.len() {
+        if group[i] == idx {
+            pos = .Some(i)
+        }
+    }
+    let p = match pos {
+        .Some(v) => v,
+        .None => return project.clone(),
+    }
+    let target_signed = p.to_i64() + delta.to_i64()
+    if target_signed < 0 || target_signed >= group.len().to_i64() {
+        return project.clone()
+    }
+    let neighbor = group[target_signed.to_u64()]
+    let out = project.clone()
+    out.tracks.swap(group[p], neighbor)
+    out.updated_at = sf_core.DEFAULT_TIMESTAMP
+    out
+}
+
+// -- splitting and ripple-delete --------------------------------------------------------------
+
+priv fn pend_split_one(mut p: sf_core.Project, clip_id: str, time: f64) -> bool {
+    let (ti, ci) = match pend_clip_loc(p, clip_id) {
+        .Some(loc) => loc,
+        .None => return false,
+    }
+    let orig = p.tracks[ti].clips[ci].clone()
+    let local = time - orig.start
+    if !time.is_finite() || local <= 0.05 || local >= orig.duration - 0.05 {
+        return false
+    }
+    let end = orig.start + orig.duration
+    let lk = pend_slice_keyframes(orig.keyframes, orig.start, time)
+    let rk = pend_slice_keyframes(orig.keyframes, time, end)
+    let left = orig.clone()
+    left.duration = local
+    left.fade_out = 0.0
+    left.video_fade_out = 0.0
+    left.keyframes = lk
+    pend_clamp_clip_fades(mut left)
+
+    let right = orig.clone()
+    right.id = sf_core.fresh_id_from(
+        sf_core.hash_str(p.id) ^ sf_core.hash_str(clip_id) ^ pend_time_seed(time) ^ 0x5a17
+    )
+    right.start = time
+    right.duration -= local
+    right.source_in += local
+    right.fade_in = 0.0
+    right.video_fade_in = 0.0
+    right.crossfade = .None
+    right.keyframes = rk
+    pend_clamp_clip_fades(mut right)
+
+    p.tracks[ti].clips[ci] = left
+    p.tracks[ti].clips.push(right)
+    pend_reconcile(mut p.tracks[ti].clips)
+    pend_sort_clips(mut p.tracks[ti].clips)
+    true
+}
+
+pub fn split_clips_at_time(project: sf_core.Project, clip_ids: [str], time: f64) -> sf_core.Project {
+    let out = project.clone()
+    let changed = false
+    for id in clip_ids {
+        if pend_split_one(mut out, id, time) {
+            changed = true
+        }
+    }
+    if changed {
+        out.updated_at = sf_core.DEFAULT_TIMESTAMP
+    }
+    out
+}
+
+pub fn splittable_clips_at_time(project: sf_core.Project, clip_ids: [str], time: f64) -> Vec<str> {
+    let out: Vec<str> = []
+    for track in project.tracks {
+        if track.locked {
+            continue
+        }
+        for clip in track.clips {
+            if pend_contains(clip_ids, clip.id) &&
+                time - clip.start > 0.05 &&
+                time - clip.start < clip.duration - 0.05 {
+                out.push(clip.id.clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn pend_ripple_one(mut p: sf_core.Project, clip_id: str) -> bool {
+    let (ti, ci) = match pend_clip_loc(p, clip_id) {
+        .Some(loc) => loc,
+        .None => return false,
+    }
+    let rs = p.tracks[ti].clips[ci].start
+    let rd = p.tracks[ti].clips[ci].duration
+    p.tracks[ti].clips.retain { c => c.id != clip_id }
+    for i in 0..p.tracks[ti].clips.len() {
+        if p.tracks[ti].clips[i].start >= rs + rd - PEND_EPSILON {
+            let next_start = std.f64.max(p.tracks[ti].clips[i].start - rd, 0.0)
+            p.tracks[ti].clips[i].start = next_start
+        }
+    }
+    pend_reconcile(mut p.tracks[ti].clips)
+    pend_sort_clips(mut p.tracks[ti].clips)
+    true
+}
+
+pub fn ripple_delete_many(project: sf_core.Project, clip_ids: [str]) -> sf_core.Project {
+    let out = project.clone()
+    let changed = false
+    for id in clip_ids {
+        if pend_ripple_one(mut out, id) {
+            changed = true
+        }
+    }
+    if changed {
+        out.updated_at = sf_core.DEFAULT_TIMESTAMP
+    }
+    out
+}
+
+// -- zooms ------------------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct ZoomFocusPatch {
+    pub mode: Option<sf_core.ZoomFocusMode> = .None
+    pub x: Option<f64> = .None
+    pub y: Option<f64> = .None
+}
+
+pub fn ZoomFocusPatch.default() -> ZoomFocusPatch {
+    ZoomFocusPatch { mode: .None, x: .None, y: .None }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ZoomSpotlightPatch {
+    pub enabled: Option<bool> = .None
+    pub dim: Option<f64> = .None
+    pub radius: Option<f64> = .None
+    pub feather: Option<f64> = .None
+}
+
+pub fn ZoomSpotlightPatch.default() -> ZoomSpotlightPatch {
+    ZoomSpotlightPatch { enabled: .None, dim: .None, radius: .None, feather: .None }
+}
+
+pub struct ZoomPatch {
+    pub start: Option<f64> = .None
+    pub end: Option<f64> = .None
+    pub scale: Option<f64> = .None
+    pub focus: Option<ZoomFocusPatch> = .None
+    pub spotlight: Option<ZoomSpotlightPatch> = .None
+    pub ease: Option<sf_core.ZoomEase> = .None
+}
+
+pub fn ZoomPatch.default() -> ZoomPatch {
+    ZoomPatch { start: .None, end: .None, scale: .None, focus: .None, spotlight: .None, ease: .None }
+}
+
+pub fn default_zoom_spotlight() -> sf_core.ZoomSpotlight {
+    sf_core.ZoomSpotlight { enabled: false, dim: 0.35, radius: 0.28, feather: 0.35 }
+}
+
+pub fn read_zooms(project: sf_core.Project) -> Vec<sf_core.ZoomSegment> {
+    match project.zooms {
+        .Some(zs) => zs.clone(),
+        .None => [],
+    }
+}
+
+priv fn pend_set_zooms(project: sf_core.Project, zooms: Vec<sf_core.ZoomSegment>) -> sf_core.Project {
+    let sorted = zooms.clone()
+    sorted.sort_by { a, b => pend_cmp_f64(a.start, b.start) }
+    let same = project.zooms is .Some(existing) && existing == sorted
+    if same {
+        return project.clone()
+    }
+    let out = project.clone()
+    out.zooms = .Some(sorted)
+    out.updated_at = sf_core.DEFAULT_TIMESTAMP
+    out
+}
+
+pub fn create_zoom_segment(id: str, start: f64, duration: f64) -> sf_core.ZoomSegment {
+    let s = std.f64.max(start, 0.0)
+    sf_core.ZoomSegment {
+        id: id.clone(),
+        start: s,
+        end: s + std.f64.max(duration, PEND_MIN_ZOOM_DURATION),
+        scale: 1.5,
+        focus: sf_core.ZoomFocus.default(),
+        spotlight: .Some(default_zoom_spotlight()),
+        ease: .Some(sf_core.ZoomEase.Spring),
+        effect: .None,
+        ramp_in: .None,
+        ramp_out: .None,
+        clicks: .None,
+        focus_width: .None,
+        focus_height: .None,
+        extra: Map.new(),
+    }
+}
+
+pub fn add_zoom(project: sf_core.Project, zoom: sf_core.ZoomSegment) -> sf_core.Project {
+    let zooms = read_zooms(project)
+    zooms.push(zoom.clone())
+    pend_set_zooms(project, zooms)
+}
+
+pub fn remove_zoom(project: sf_core.Project, zoom_id: str) -> sf_core.Project {
+    let zooms = read_zooms(project)
+    let found = false
+    for z in zooms {
+        if z.id == zoom_id {
+            found = true
+        }
+    }
+    if !found {
+        return project.clone()
+    }
+    let kept: Vec<sf_core.ZoomSegment> = []
+    for z in read_zooms(project) {
+        if z.id != zoom_id {
+            kept.push(z.clone())
+        }
+    }
+    pend_set_zooms(project, kept)
+}
+
+pub fn move_zoom(project: sf_core.Project, zoom_id: str, start: f64) -> sf_core.Project {
+    let zooms = read_zooms(project)
+    let idx: Option<u64> = .None
+    for i in 0..zooms.len() {
+        if zooms[i].id == zoom_id {
+            idx = .Some(i)
+        }
+    }
+    let i = match idx {
+        .Some(v) => v,
+        .None => return project.clone(),
+    }
+    let z = zooms[i]
+    let s = std.f64.max(start, 0.0)
+    let e = s + (z.end - z.start)
+    if (s - z.start).abs() < 1e-9 && (e - z.end).abs() < 1e-9 {
+        return project.clone()
+    }
+    let next = z.clone()
+    next.start = s
+    next.end = e
+    zooms[i] = next
+    pend_set_zooms(project, zooms)
+}
+
+pub fn trim_zoom(project: sf_core.Project, zoom_id: str, edge: str, time: f64) -> sf_core.Project {
+    let zooms = read_zooms(project)
+    let idx: Option<u64> = .None
+    for i in 0..zooms.len() {
+        if zooms[i].id == zoom_id {
+            idx = .Some(i)
+        }
+    }
+    let i = match idx {
+        .Some(v) => v,
+        .None => return project.clone(),
+    }
+    let z = zooms[i]
+    let start = if edge == "start" {
+        std.f64.max(std.f64.min(time, z.end - PEND_MIN_ZOOM_DURATION), 0.0)
+    } else {
+        z.start
+    }
+    let end = if edge == "start" {
+        z.end
+    } else {
+        std.f64.max(z.start + PEND_MIN_ZOOM_DURATION, time)
+    }
+    if (start - z.start).abs() < 1e-9 && (end - z.end).abs() < 1e-9 {
+        return project.clone()
+    }
+    let next = z.clone()
+    next.start = start
+    next.end = end
+    zooms[i] = next
+    pend_set_zooms(project, zooms)
+}
+
+pub fn update_zoom(project: sf_core.Project, zoom_id: str, patch: ZoomPatch) -> sf_core.Project {
+    let zooms = read_zooms(project)
+    let idx: Option<u64> = .None
+    for i in 0..zooms.len() {
+        if zooms[i].id == zoom_id {
+            idx = .Some(i)
+        }
+    }
+    let i = match idx {
+        .Some(v) => v,
+        .None => return project.clone(),
+    }
+    let z = zooms[i]
+    let next = z.clone()
+    if patch.start is .Some(v) {
+        next.start = std.f64.max(v, 0.0)
+    }
+    if patch.end is .Some(v) {
+        next.end = std.f64.max(v, next.start + PEND_MIN_ZOOM_DURATION)
+    }
+    if patch.scale is .Some(v) {
+        next.scale = std.f64.max(v, 1.0)
+    }
+    if patch.focus is .Some(f) {
+        next.focus.mode = f.mode ?? next.focus.mode
+        next.focus.x = f.x ?? next.focus.x
+        next.focus.y = f.y ?? next.focus.y
+    }
+    if patch.spotlight is .Some(s) {
+        let b = match next.spotlight {
+            .Some(sp) => sp,
+            .None => default_zoom_spotlight(),
+        }
+        next.spotlight = .Some(sf_core.ZoomSpotlight {
+            enabled: s.enabled ?? b.enabled,
+            dim: s.dim ?? b.dim,
+            radius: s.radius ?? b.radius,
+            feather: s.feather ?? b.feather,
+        })
+    }
+    if patch.ease.is_some() {
+        next.ease = patch.ease
+    }
+    zooms[i] = next
+    pend_set_zooms(project, zooms)
+}
+
+// -- captions ---------------------------------------------------------------------------------
+
+priv fn pend_words_to_text(words: [sf_core.CaptionWord]) -> str {
+    let parts: Vec<str> = []
+    for w in words {
+        parts.push(w.text.clone())
+    }
+    std.text.join(parts, " ")
+}
+
+priv fn pend_set_captions(project: sf_core.Project, captions: Vec<sf_core.Caption>) -> sf_core.Project {
+    let sorted = captions.clone()
+    sorted.sort_by { a, b => pend_cmp_f64(a.start, b.start) }
+    if project.captions == sorted {
+        return project.clone()
+    }
+    let out = project.clone()
+    out.captions = sorted
+    out.updated_at = sf_core.DEFAULT_TIMESTAMP
+    out
+}
+
+pub fn create_caption(id: str, start: f64, duration: f64, text: str) -> sf_core.Caption {
+    let s = std.f64.max(start, 0.0)
+    sf_core.Caption {
+        id: id.clone(),
+        start: s,
+        end: s + std.f64.max(duration, PEND_MIN_CAPTION_DURATION),
+        text: text.clone(),
+        words: [],
+        style: .None,
+        extra: Map.new(),
+    }
+}
+
+pub fn add_caption(project: sf_core.Project, caption: sf_core.Caption) -> sf_core.Project {
+    let caps = project.captions.clone()
+    caps.push(caption.clone())
+    pend_set_captions(project, caps)
+}
+
+pub fn remove_caption(project: sf_core.Project, caption_id: str) -> sf_core.Project {
+    let found = false
+    for c in project.captions {
+        if c.id == caption_id {
+            found = true
+        }
+    }
+    if !found {
+        return project.clone()
+    }
+    let kept: Vec<sf_core.Caption> = []
+    for c in project.captions {
+        if c.id != caption_id {
+            kept.push(c.clone())
+        }
+    }
+    pend_set_captions(project, kept)
+}
+
+pub fn update_caption_text(project: sf_core.Project, caption_id: str, text: str) -> sf_core.Project {
+    let idx: Option<u64> = .None
+    for i in 0..project.captions.len() {
+        if project.captions[i].id == caption_id {
+            idx = .Some(i)
+        }
+    }
+    let i = match idx {
+        .Some(v) => v,
+        .None => return project.clone(),
+    }
+    let cap = project.captions[i].clone()
+    let tokens = std.text.split_whitespace(text)
+    let clean = std.text.join(tokens, " ")
+    let tokens = std.text.split_whitespace(clean)
+    let same = cap.words.is_empty()
+    if !same && cap.words.len() == tokens.len() {
+        same = true
+        for j in 0..cap.words.len() {
+            if cap.words[j].text != tokens[j] {
+                same = false
+            }
+        }
+    }
+    if cap.text == clean && same {
+        return project.clone()
+    }
+    let next = cap.clone()
+    if !same {
+        if cap.words.len() == tokens.len() {
+            let new_words: Vec<sf_core.CaptionWord> = []
+            for j in 0..cap.words.len() {
+                let w = cap.words[j]
+                new_words.push(sf_core.CaptionWord {
+                    text: tokens[j].clone(),
+                    start: w.start,
+                    end: w.end,
+                })
+            }
+            next.words = new_words
+        } else {
+            next.words = []
+        }
+    }
+    next.text = clean
+    let caps = project.captions.clone()
+    caps[i] = next
+    pend_set_captions(project, caps)
+}
+
+pub fn move_caption(project: sf_core.Project, caption_id: str, start: f64) -> sf_core.Project {
+    let idx: Option<u64> = .None
+    for i in 0..project.captions.len() {
+        if project.captions[i].id == caption_id {
+            idx = .Some(i)
+        }
+    }
+    let i = match idx {
+        .Some(v) => v,
+        .None => return project.clone(),
+    }
+    let cap = project.captions[i].clone()
+    let next_start = std.f64.max(start, 0.0)
+    let delta = next_start - cap.start
+    if delta.abs() < 1e-9 {
+        return project.clone()
+    }
+    let next = cap.clone()
+    next.start = next_start
+    next.end += delta
+    for w in mut next.words {
+        w.start += delta
+        w.end += delta
+    }
+    let caps = project.captions.clone()
+    caps[i] = next
+    pend_set_captions(project, caps)
+}
+
+pub fn trim_caption(project: sf_core.Project, caption_id: str, edge: str, time: f64) -> sf_core.Project {
+    let idx: Option<u64> = .None
+    for i in 0..project.captions.len() {
+        if project.captions[i].id == caption_id {
+            idx = .Some(i)
+        }
+    }
+    let i = match idx {
+        .Some(v) => v,
+        .None => return project.clone(),
+    }
+    let cap = project.captions[i].clone()
+    let start = if edge == "start" {
+        std.f64.max(std.f64.min(time, cap.end - PEND_MIN_CAPTION_DURATION), 0.0)
+    } else {
+        cap.start
+    }
+    let end = if edge == "end" {
+        std.f64.max(cap.start + PEND_MIN_CAPTION_DURATION, time)
+    } else {
+        cap.end
+    }
+    if (start - cap.start).abs() < 1e-9 && (end - cap.end).abs() < 1e-9 {
+        return project.clone()
+    }
+    let next = cap.clone()
+    next.start = start
+    next.end = end
+    let kept_words: Vec<sf_core.CaptionWord> = []
+    for w in next.words {
+        if w.end > start + 1e-6 && w.start < end - 1e-6 {
+            kept_words.push(w.clone())
+        }
+    }
+    next.words = kept_words
+    if !next.words.is_empty() {
+        next.text = pend_words_to_text(next.words)
+    }
+    let caps = project.captions.clone()
+    caps[i] = next
+    pend_set_captions(project, caps)
+}
+
+priv fn pend_char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for _ in s.chars() {
+        n += 1
+    }
+    n
+}
+
+priv fn pend_chars_to_str(codepoints: [u32]) -> str {
+    let b = std.bytes.Bytes.new()
+    for c in codepoints {
+        let _ = b.push_scalar(c)
+    }
+    b.to_str() ?? ""
+}
+
+priv fn pend_slice_chars(s: str, from: u64, to: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    let idx: u64 = 0
+    for c in s.chars() {
+        if idx >= from && idx < to {
+            let _ = b.push_scalar(c)
+        }
+        idx += 1
+    }
+    b.to_str() ?? ""
+}
+
+pub fn split_caption(project: sf_core.Project, caption_id: str, time: f64) -> sf_core.Project {
+    let found: Option<u64> = .None
+    for i in 0..project.captions.len() {
+        if project.captions[i].id == caption_id {
+            found = .Some(i)
+        }
+    }
+    let fi = match found {
+        .Some(v) => v,
+        .None => return project.clone(),
+    }
+    let cap = project.captions[fi].clone()
+    if time <= cap.start + PEND_MIN_CAPTION_DURATION || time >= cap.end - PEND_MIN_CAPTION_DURATION {
+        return project.clone()
+    }
+    let left_words: Vec<sf_core.CaptionWord> = []
+    let right_words: Vec<sf_core.CaptionWord> = []
+    for w in cap.words {
+        if w.start < time {
+            left_words.push(w.clone())
+        } else {
+            right_words.push(w.clone())
+        }
+    }
+    let left_text = ""
+    let right_text = ""
+    if !left_words.is_empty() && !right_words.is_empty() {
+        left_text = pend_words_to_text(left_words)
+        right_text = pend_words_to_text(right_words)
+    }
+    if left_text.is_empty() || right_text.is_empty() {
+        let ratio = (time - cap.start) / (cap.end - cap.start)
+        let tokens = std.text.split_whitespace(cap.text)
+        if tokens.len() >= 2 {
+            let raw_i = pend_js_round(tokens.len().to_f64() * ratio).to_i64()
+            let max_i = tokens.len().to_i64() - 1
+            let i = if raw_i < 1 { 1 } else if raw_i > max_i { max_i } else { raw_i }.to_u64()
+            let left_parts: Vec<str> = []
+            let right_parts: Vec<str> = []
+            for j in 0..tokens.len() {
+                if j < i {
+                    left_parts.push(tokens[j].clone())
+                } else {
+                    right_parts.push(tokens[j].clone())
+                }
+            }
+            left_text = std.text.join(left_parts, " ")
+            right_text = std.text.join(right_parts, " ")
+        } else {
+            let chars = pend_char_count(cap.text)
+            if chars < 2 {
+                return project.clone()
+            }
+            let raw_i = pend_js_round(chars.to_f64() * ratio).to_i64()
+            let max_i = chars.to_i64() - 1
+            let i = if raw_i < 1 { 1 } else if raw_i > max_i { max_i } else { raw_i }.to_u64()
+            left_text = std.text.trim(pend_slice_chars(cap.text, 0, i))
+            right_text = std.text.trim(pend_slice_chars(cap.text, i, chars))
+        }
+        left_words.clear()
+        right_words.clear()
+        if left_text.is_empty() || right_text.is_empty() {
+            return project.clone()
+        }
+    }
+    let left = cap.clone()
+    left.end = time
+    left.text = left_text
+    left.words = left_words
+    let right = cap.clone()
+    right.id = sf_core.fresh_id_from(
+        sf_core.hash_str(project.id) ^ sf_core.hash_str(caption_id) ^ pend_time_seed(time) ^ 0xc4a7
+    )
+    right.start = time
+    right.text = right_text
+    right.words = right_words
+    let caps: Vec<sf_core.Caption> = []
+    for c in project.captions {
+        if c.id != caption_id {
+            caps.push(c.clone())
+        }
+    }
+    caps.push(left)
+    caps.push(right)
+    pend_set_captions(project, caps)
+}
+
+pub fn merge_caption(project: sf_core.Project, caption_id: str, neighbor_id: Option<str>) -> sf_core.Project {
+    let sorted = project.captions.clone()
+    sorted.sort_by { a, b => pend_cmp_f64(a.start, b.start) }
+    let pos: Option<u64> = .None
+    for i in 0..sorted.len() {
+        if sorted[i].id == caption_id {
+            pos = .Some(i)
+        }
+    }
+    let i = match pos {
+        .Some(v) => v,
+        .None => return project.clone(),
+    }
+    let selected = sorted[i].clone()
+    let neighbor_found: Option<sf_core.Caption> = match neighbor_id {
+        .Some(nid) => {
+            let found: Option<sf_core.Caption> = .None
+            for c in sorted {
+                if c.id == nid {
+                    found = .Some(c.clone())
+                }
+            }
+            found
+        }
+        .None => {
+            if i + 1 < sorted.len() {
+                .Some(sorted[i + 1].clone())
+            } else if i > 0 {
+                .Some(sorted[i - 1].clone())
+            } else {
+                .None
+            }
+        }
+    }
+    let neighbor = match neighbor_found {
+        .Some(n) if n.id != selected.id => n,
+        _ => return project.clone(),
+    }
+    let earlier = if selected.start <= neighbor.start { selected.clone() } else { neighbor.clone() }
+    let later = if selected.start <= neighbor.start { neighbor } else { selected }
+    let words = earlier.words.clone()
+    for w in later.words {
+        words.push(w.clone())
+    }
+    words.sort_by { a, b => pend_cmp_f64(a.start, b.start) }
+    let text = std.text.trim("${earlier.text} ${later.text}")
+    let earlier_id = earlier.id.clone()
+    let later_id = later.id.clone()
+    let merged = earlier.clone()
+    merged.end = std.f64.max(merged.end, later.end)
+    merged.text = text
+    merged.words = words
+    let caps: Vec<sf_core.Caption> = []
+    for c in project.captions {
+        if c.id != earlier_id && c.id != later_id {
+            caps.push(c.clone())
+        }
+    }
+    caps.push(merged)
+    pend_set_captions(project, caps)
+}

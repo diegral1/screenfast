@@ -1,0 +1,774 @@
+namespace sf_app
+
+pub const CLI_NAME: str = "screenfast"
+
+pub const HELP_TEXT: str = """
+screenfast — ScreenFast desktop editor, headless CLI
+
+Usage:
+  screenfast <command> [arguments] [--json] [--project <path|id|name>] [--app-data <dir>]
+  screenfast --help | --version
+  screenfast                       (no arguments: launches the GUI)
+  screenfast <bundle.ezdit>        (opens the GUI on a project)
+
+Global options (accepted anywhere):
+  --json                    Machine-readable JSON on stdout (errors are JSON on stderr)
+  --project <p>             .ezdit bundle path, library project id, or project name
+  --app-data <dir>          App-data dir holding the library (default: platform app data)
+  Exit codes: 0 ok, 1 error, 2 usage
+
+Commands:
+  project list
+  project create <name> [--path <dir>] [--width 1920] [--height 1080] [--fps 60]
+  project info [--project <p>]
+  project rename <new-name> [--project <p>]
+  project delete <project> --yes
+  project dump [--project <p>]
+
+  media import <file> [--project <p>] [--track <id>] [--at <sec>] [--no-place]
+  media list [--project <p>]
+  media remove <asset-id> [--project <p>]
+  media probe <file>
+
+  track list [--project <p>]
+  track add <video|audio|webcam|sfx> [--name <n>] [--project <p>]
+  track remove <track-id> [--project <p>]
+  track set <track-id> [--mute true|false] [--lock true|false] [--name <n>] [--project <p>]
+
+  clip list [--project <p>]
+  clip info <clip-id> [--project <p>]
+  clip move <clip-id> --start <sec> [--track <id>] [--project <p>]
+  clip trim <clip-id> [--in <sec>] [--out <sec>] [--duration <sec>] [--project <p>]
+  clip split <clip-id> --at <sec> [--project <p>]
+  clip remove <clip-id> [--project <p>]                (alias: delete)
+  clip duplicate <clip-id> [--project <p>]
+  clip set <clip-id> [--speed <f>] [--volume <f>] [--mute true|false] [--fade-in <sec>] [--fade-out <sec>]
+             [--opacity <f>] [--rotate <deg>] [--x <px>] [--y <px>] [--width <px>] [--height <px>]
+             [--scale <f>] [--radius <px>] [--shadow <f>] [--frame none|browser|window|macos|phone|laptop]
+             [--webcam-shape rect|rounded|circle|square|full] [--webcam-matte true|false] [--project <p>]
+  clip fade <clip-id> [--in <sec>] [--out <sec>] [--project <p>]
+  clip transform <clip-id> [--x <px>] [--y <px>] [--width <px>] [--height <px>] [--scale <f>]
+                 [--rotate <deg>] [--opacity <f>] [--radius <px>] [--project <p>]
+  clip crossfade <left-clip-id> <right-clip-id> [--duration <sec>] [--project <p>]
+  clip fill <clip-id> [--project <p>]
+  clip center <clip-id> [--project <p>]
+
+  canvas get [--project <p>]
+  canvas set [--aspect 16:9|9:16|1:1|4:3] [--width <px>] [--height <px>] [--fps <f>] [--project <p>]
+  canvas background [--kind solid|gradient|animated|image|video] [--color <#hex>] [--from <#hex>] [--to <#hex>]
+                    [--preset <name>] [--asset <id-or-path>] [--padding <px>] [--blur <f>] [--project <p>]
+  canvas presets
+
+  zoom list [--project <p>]
+  zoom add --start <sec> --end <sec> [--scale <f>] [--x <0..1>] [--y <0..1>] [--project <p>]
+  zoom update <zoom-id> [--start <sec>] [--end <sec>] [--scale <f>] [--x <0..1>] [--y <0..1>] [--project <p>]
+  zoom remove <zoom-id> [--project <p>]
+  zoom generate [--project <p>]                        (alias: auto)
+  zoom settings [--enabled true|false] [--default-scale <f>] [--spotlight true|false] [--motion-blur <f>] [--project <p>]
+
+  blur list [--project <p>]
+  blur add --start <sec> --end <sec> --x <0..1> --y <0..1> --width <0..1> --height <0..1>
+           [--intensity <f>] [--style gaussian|pixelate|solid] [--project <p>]
+  blur update <blur-id> [--start <sec>] [--end <sec>] --x <0..1> --y <0..1> --width <0..1> --height <0..1>
+            [--intensity <f>] [--style <s>] [--project <p>]
+  blur remove <blur-id> [--project <p>]
+
+  cursor get [--project <p>]
+  cursor set [--enabled true|false] [--style precise|soft|outline|native] [--size <f>] [--smoothing <f>]
+             [--click-highlight true|false] [--hide-idle true|false|<sec>] [--motion-blur <f>] [--project <p>]
+
+  audio get [--project <p>]
+  audio set [--master-volume <f>] [--click-volume <f>] [--click-mute true|false]
+            [--typing-volume <f>] [--typing-mute true|false] [--project <p>]
+  audio sfx-generate [--project <p>]
+
+  captions list [--project <p>]
+  captions add --start <sec> --end <sec> --text <str> [--project <p>]
+  captions update <cue-id> [--start <sec>] [--end <sec>] [--text <str>] [--project <p>]
+  captions remove <cue-id> [--project <p>]
+  captions generate [--language <lang>] [--project <p>]
+  captions style [--font sans|serif|mono] [--size <px>] [--position tl|tc|tr|ml|c|mr|bl|bc|br]
+                 [--highlight-word true|false] [--project <p>]
+  captions export-srt <output.srt> [--project <p>]
+  captions export-vtt <output.vtt> [--project <p>]
+  captions hex-status [--json]
+
+  keys list [--project <p>]
+  keys add --start <sec> --end <sec> --label <str> [--project <p>]
+  keys remove <key-id> [--project <p>]
+  keys generate [--project <p>]
+  keys style [--enabled true|false] [--position tl|tc|tr|ml|c|mr|bl|bc|br] [--size <f>] [--opacity <f>] [--project <p>]
+
+  export probe [--json]
+  export plan [--project <p>] [--format auto|mp4|webm|gif] [--preset 1080p|720p|4k|vertical|square|gif]
+              [--width <px>] [--height <px>] [--fps <f>] [--quality low|medium|high|lossless] [--json]
+  export run [--project <p>] --output <file> [--format auto|mp4|webm|gif]
+             [--preset 1080p|720p|4k|vertical|square|gif] [--width <px>] [--height <px>] [--fps <f>]
+             [--quality low|medium|high|lossless] [--hw auto|hardware|software] [--captions-srt] [--json]
+  export --project <p> --output <file> ...            (shorthand for `export run`)
+
+  record devices [--json]
+  record permissions [--json]
+  record hex-status [--json]
+
+Examples:
+  screenfast project create "Launch demo" --json
+  screenfast --project "Launch demo" media import take.mp4 --at 0 --json
+  screenfast --project ./Launch.ezdit clip set <clip-id> --speed 1.5 --volume 0.8
+  screenfast --project <id> captions add --start 1 --end 3 --text "Hello world"
+  screenfast --project <id> export run --output out.mp4 --preset 1080p --quality high --json
+  screenfast record devices --json
+"""
+
+// -- Core CLI types ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct Globals {
+    pub json: bool = false,
+    pub project: Option<str> = .None,
+    pub app_data: Option<str> = .None,
+}
+
+@derive(Eq, Show)
+pub struct CliError {
+    pub is_usage: bool = false,
+    pub message: str = "",
+}
+
+pub fn cli_usage(message: str) -> CliError {
+    CliError { is_usage: true, message: message.clone() }
+}
+
+pub fn cli_err(message: str) -> CliError {
+    CliError { is_usage: false, message: message.clone() }
+}
+
+pub fn CliError.exit_code(e: CliError) -> u8 {
+    if e.is_usage { 2 } else { 1 }
+}
+
+pub fn CliError.code_str(e: CliError) -> str {
+    if e.is_usage { "usage" } else { "error" }
+}
+
+@derive(Eq, Show)
+pub struct CliOutcome {
+    pub human: str,
+    pub json: str,
+}
+
+pub fn CliOutcome.new(human: str, json: str) -> CliOutcome {
+    CliOutcome { human: human.clone(), json: json.clone() }
+}
+
+@derive(Eq, Show)
+pub struct CliRun {
+    pub code: u8,
+    pub stdout: str,
+    pub stderr: str,
+}
+
+// -- Argument parsing -------------------------------------------------------------------------
+
+pub struct ParsedArgs {
+    pub positionals: Vec<str>,
+    pub flags: Map<str, str>,
+    pub bool_flags: Set<str>,
+}
+
+priv fn is_bool_only_flag(name: str) -> bool {
+    match name {
+        "json" | "yes" | "no-place" | "captions-srt" | "help" | "version" | "settle" => true,
+        _ => false,
+    }
+}
+
+pub fn parse_args(tokens: [str]) -> ParsedArgs fails { CliError } {
+    let positionals: Vec<str> = []
+    let flags: Map<str, str> = Map.new()
+    let bool_flags: Set<str> = Set.new()
+    let i: u64 = 0
+    let stop_flags = false
+    while i < tokens.len() {
+        let tok = tokens[i]
+        if stop_flags {
+            positionals.push(tok.clone())
+            i += 1
+            continue
+        }
+        if tok == "--" {
+            stop_flags = true
+            i += 1
+            continue
+        }
+        if tok == "-h" {
+            let _ = bool_flags.insert("help")
+            i += 1
+            continue
+        }
+        if tok == "-V" {
+            let _ = bool_flags.insert("version")
+            i += 1
+            continue
+        }
+        if tok.starts_with("--") {
+            let body = tok[2..tok.len()]
+            let eq_idx: Option<u64> = try {
+                Option.Some(body.find("=")?)
+            } catch {
+                std.NotFound => Option.None,
+            }
+            match eq_idx {
+                .Some(pos) => {
+                    let key = body[0..pos].clone()
+                    let val = body[(pos + 1)..body.len()].clone()
+                    if key.is_empty() {
+                        fail cli_usage("empty flag name in '$tok'")
+                    }
+                    flags.insert(key, val)
+                    i += 1
+                }
+                .None => {
+                    let key = body.clone()
+                    if is_bool_only_flag(key) {
+                        let _ = bool_flags.insert(key)
+                        i += 1
+                    } else if i + 1 < tokens.len() {
+                        let next = tokens[i + 1]
+                        if next.starts_with("--") && !is_negative_number(next) {
+                            fail cli_usage("--$key needs a value; run `screenfast --help` for usage")
+                        }
+                        flags.insert(key, next.clone())
+                        i += 2
+                    } else {
+                        fail cli_usage("--$key needs a value; run `screenfast --help` for usage")
+                    }
+                }
+            }
+        } else {
+            positionals.push(tok.clone())
+            i += 1
+        }
+    }
+    ParsedArgs { positionals, flags, bool_flags }
+}
+
+priv fn is_negative_number(s: str) -> bool {
+    if s.len() < 2 || s.byte(0) != '-' {
+        return false
+    }
+    let c = s.byte(1)
+    (c >= '0' && c <= '9') || c == '.'
+}
+
+pub fn ParsedArgs.pos(a: ParsedArgs, idx: u64, label: str) -> str fails { CliError } {
+    if idx >= a.positionals.len() {
+        fail cli_usage("missing required argument <$label>")
+    }
+    a.positionals[idx].clone()
+}
+
+pub fn ParsedArgs.get(a: ParsedArgs, name: str) -> Option<str> {
+    a.flags.lookup(name)
+}
+
+pub fn ParsedArgs.has(a: ParsedArgs, name: str) -> bool {
+    a.bool_flags.contains(name) || a.flags.contains(name)
+}
+
+pub fn ascii_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let lb = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+        out.push_byte(lb)
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn parse_bool_val(raw: str, flag: str) -> bool fails { CliError } {
+    match ascii_lower_str(raw.trim()) {
+        "true" | "yes" | "1" | "on" => true,
+        "false" | "no" | "0" | "off" => false,
+        _ => fail cli_usage("invalid value '$raw' for --$flag; expected true|false|yes|no|1|0|on|off"),
+    }
+}
+
+pub fn ParsedArgs.opt_bool(a: ParsedArgs, name: str) -> Option<bool> fails { CliError } {
+    match a.flags.lookup(name) {
+        .Some(raw) => .Some(parse_bool_val(raw, name)?),
+        .None => if a.bool_flags.contains(name) { .Some(true) } else { .None },
+    }
+}
+
+pub fn ParsedArgs.opt_f64(a: ParsedArgs, name: str) -> Option<f64> fails { CliError } {
+    let .Some(raw) = a.flags.lookup(name) else { return .None }
+    let v = try {
+        std.num.parse_f64(raw.trim())?
+    } catch {
+        _ => fail cli_usage("invalid number '$raw' for --$name"),
+    }
+    if !v.is_finite() {
+        fail cli_usage("invalid non-finite number '$raw' for --$name")
+    }
+    .Some(v)
+}
+
+pub fn ParsedArgs.opt_pos_f64(a: ParsedArgs, name: str) -> Option<f64> fails { CliError } {
+    let .Some(v) = a.opt_f64(name)? else { return .None }
+    if v <= 0.0 {
+        fail cli_usage("--$name must be greater than 0")
+    }
+    .Some(v)
+}
+
+pub fn ParsedArgs.opt_u32(a: ParsedArgs, name: str) -> Option<u32> fails { CliError } {
+    let .Some(raw) = a.flags.lookup(name) else { return .None }
+    let v = try {
+        std.num.parse_u64(raw.trim())?
+    } catch {
+        _ => fail cli_usage("invalid integer '$raw' for --$name"),
+    }
+    if v > std.u32.MAX.to_u64() {
+        fail cli_usage("value '$raw' for --$name is out of range")
+    }
+    .Some(v.to_u32())
+}
+
+pub fn ParsedArgs.opt_pos_u32(a: ParsedArgs, name: str) -> Option<u32> fails { CliError } {
+    let .Some(v) = a.opt_u32(name)? else { return .None }
+    if v == 0 {
+        fail cli_usage("--$name must be greater than 0")
+    }
+    .Some(v)
+}
+
+// -- Globals & routing ------------------------------------------------------------------------
+
+priv fn is_subcommand(s: str) -> bool {
+    match s {
+        "project" | "media" | "track" | "clip" | "canvas" | "zoom" | "blur" |
+        "cursor" | "audio" | "captions" | "keys" | "export" | "record" => true,
+        _ => false,
+    }
+}
+
+pub fn extract_globals(tokens: [str]) -> (Globals, Vec<str>) fails { CliError } {
+    let globals = Globals {}
+    let rest: Vec<str> = []
+    let i: u64 = 0
+    while i < tokens.len() {
+        let tok = tokens[i]
+        if tok == "--" {
+            while i < tokens.len() {
+                rest.push(tokens[i].clone())
+                i += 1
+            }
+            break
+        } else if tok == "--json" {
+            globals.json = true
+            i += 1
+        } else if tok == "--project" || tok == "--app-data" {
+            let name = tok[2..tok.len()]
+            if i + 1 >= tokens.len() {
+                fail cli_usage("--$name needs a value; run `screenfast --help` for usage")
+            }
+            let val = tokens[i + 1]
+            if val.starts_with("--") {
+                fail cli_usage("--$name needs a value; run `screenfast --help` for usage")
+            }
+            if name == "project" {
+                globals.project = .Some(val.clone())
+            } else {
+                globals.app_data = .Some(val.clone())
+            }
+            i += 2
+        } else if tok.starts_with("--project=") {
+            globals.project = .Some(tok[10..tok.len()].clone())
+            i += 1
+        } else if tok.starts_with("--app-data=") {
+            globals.app_data = .Some(tok[11..tok.len()].clone())
+            i += 1
+        } else {
+            rest.push(tok.clone())
+            i += 1
+        }
+    }
+    (globals, rest)
+}
+
+/// Returns `true` when `args` (excluding argv[0]) selects CLI mode.
+pub fn should_run_cli(args: [str]) -> bool {
+    if args.is_empty() {
+        return false
+    }
+    let (_, rest) = try {
+        extract_globals(args)?
+    } catch {
+        CliError { .. } => return true,
+    }
+    for arg in rest {
+        if arg == "--snap" || arg == "--tree" || arg == "--script" {
+            return false
+        }
+        if arg == "--help" || arg == "-h" || arg == "--version" || arg == "-V" {
+            return true
+        }
+        if is_subcommand(arg) {
+            return true
+        }
+        if arg.starts_with("-") {
+            continue
+        }
+        return !arg.ends_with(".ezdit")
+    }
+    true
+}
+
+// -- App-data, library, and project context ---------------------------------------------------
+
+pub fn resolve_app_data(globals: Globals) -> str needs { std.sys.Env } {
+    if globals.app_data is .Some(dir) {
+        if !dir.is_empty() {
+            return dir.clone()
+        }
+    }
+    if std.sys.Env.var("SCREENFAST_APP_DATA_DIR") is .Some(dir) {
+        if !dir.is_empty() {
+            return dir
+        }
+    }
+    if std.sys.Env.var("EZDIT_APP_DATA_DIR") is .Some(dir) {
+        if !dir.is_empty() {
+            return dir
+        }
+    }
+    if std.sys.Env.var("XDG_DATA_HOME") is .Some(xdg) {
+        if !xdg.is_empty() {
+            return std.path.join(xdg, "screenfast")
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.is_empty() {
+            return std.path.join(std.path.join(home, ".local"), std.path.join("share", "screenfast"))
+        }
+    }
+    "/tmp/screenfast-data"
+}
+
+pub fn projects_root(app_data: str) -> str {
+    std.path.join(app_data, "projects")
+}
+
+pub fn slugify_name(name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(name.len())
+    let prev_dash = true
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') {
+            out.push_byte(b)
+            prev_dash = false
+        } else if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+            prev_dash = false
+        } else if !prev_dash {
+            out.push_byte('-')
+            prev_dash = true
+        }
+    }
+    let s = out.to_str() ?? "project"
+    while s.ends_with("-") && s.len() > 0 {
+        s = s[0..(s.len() - 1)].clone()
+    }
+    if s.is_empty() { "project" } else { s }
+}
+
+pub fn open_library(app_data: str) -> sf_storage.LibraryStore needs { std.sys.Fs } fails { CliError } {
+    try {
+        sf_storage.LibraryStore.open(app_data)?
+    } catch {
+        e => fail cli_err(e.message()),
+    }
+}
+
+pub fn record_in_library(app_data: str, project: sf_core.Project, root: str) needs { std.sys.Fs, std.sys.Clock } {
+    let lib_opt: Option<sf_storage.LibraryStore> = try {
+        .Some(sf_storage.LibraryStore.open(app_data)?)
+    } catch {
+        sf_storage.StorageError.Io { .. }
+        | sf_storage.StorageError.InvalidLibrary { .. }
+        | sf_storage.StorageError.InvalidProject { .. }
+        | sf_storage.StorageError.InvalidTelemetry { .. }
+        | sf_storage.StorageError.NotFound { .. }
+        | sf_storage.StorageError.AlreadyExists { .. }
+        | sf_storage.StorageError.MissingMedia { .. }
+        | sf_storage.StorageError.Quota
+        | sf_storage.StorageError.Permission { .. } => .None,
+    }
+    if lib_opt is .Some(lib) {
+        lib.record_saved(project, root, .None)
+        lib.mark_opened(project.id)
+        let saved = try {
+            lib.save()?
+            true
+        } catch {
+            sf_storage.StorageError.Io { .. }
+            | sf_storage.StorageError.InvalidLibrary { .. }
+            | sf_storage.StorageError.InvalidProject { .. }
+            | sf_storage.StorageError.InvalidTelemetry { .. }
+            | sf_storage.StorageError.NotFound { .. }
+            | sf_storage.StorageError.AlreadyExists { .. }
+            | sf_storage.StorageError.MissingMedia { .. }
+            | sf_storage.StorageError.Quota
+            | sf_storage.StorageError.Permission { .. } => false,
+        }
+        let _ = saved
+    }
+}
+
+pub fn resolve_project_root(app_data: str, reference: Option<str>) -> str needs { std.sys.Fs } fails { CliError } {
+    if reference is .Some(raw_ref) {
+        let r = raw_ref.trim()
+        if !r.is_empty() {
+            if sf_storage.Bundle.exists(r) {
+                return r.clone()
+            }
+            if r.ends_with("project.json") {
+                let is_file = sf_storage.is_regular_file(r) ?? false
+                if is_file {
+                    let parent = std.path.parent_in(std.path.host_flavor(), r) ?? ""
+                    if !parent.is_empty() {
+                        return parent
+                    }
+                }
+            }
+            let exists = std.sys.Fs.exists(r) ?? false
+            if exists {
+                fail cli_err("$r is not a project bundle; pass a .ezdit folder or a library project name")
+            }
+            let lib = open_library(app_data)?
+            let matches: Vec<sf_storage.LibraryEntry> = []
+            for entry in lib.index().entries {
+                if entry.id == r || entry.name == r || entry.path == r {
+                    matches.push(entry.clone())
+                }
+            }
+            if matches.len() > 1 {
+                fail cli_err("project '$r' is ambiguous; pass a project id or bundle path instead")
+            }
+            if matches.len() == 1 {
+                let p = matches[0].path.clone()
+                if sf_storage.Bundle.exists(p) {
+                    return p
+                }
+                fail cli_err("project '$r' bundle is missing at $p")
+            }
+            fail cli_err("no project '$r' was found; run `screenfast project list` or pass a .ezdit bundle path with --project")
+        }
+    }
+    let lib = open_library(app_data)?
+    if lib.last_opened() is .Some(last_id) {
+        for entry in lib.index().entries {
+            if entry.id == last_id && sf_storage.Bundle.exists(entry.path) {
+                return entry.path.clone()
+            }
+        }
+    }
+    for entry in lib.newest_first() {
+        if sf_storage.Bundle.exists(entry.path) {
+            return entry.path.clone()
+        }
+    }
+    fail cli_err("no project specified and the library is empty; pass --project <path|id|name> or run `screenfast project create <name>`")
+}
+
+pub struct CliCtx {
+    pub root: str,
+    pub bundle: sf_storage.Bundle,
+    pub project: sf_core.Project,
+    pub app_data: str,
+}
+
+pub fn CliCtx.load(globals: Globals) -> CliCtx needs { std.sys.Fs, std.sys.Env } fails { CliError } {
+    let app_data = resolve_app_data(globals)
+    let root = resolve_project_root(app_data, globals.project)?
+    CliCtx.load_at(root, app_data)?
+}
+
+pub fn CliCtx.load_at(root: str, app_data: str) -> CliCtx needs { std.sys.Fs } fails { CliError } {
+    let bundle = try {
+        sf_storage.Bundle.open(root)?
+    } catch {
+        e => fail cli_err(e.message()),
+    }
+    let project = try {
+        bundle.load()?
+    } catch {
+        e => fail cli_err(e.message()),
+    }
+    CliCtx { root: root.clone(), bundle, project, app_data: app_data.clone() }
+}
+
+pub fn CliCtx.save(mut ctx: CliCtx, project: sf_core.Project) needs { std.sys.Fs, std.sys.Clock } fails { CliError } {
+    let updated = project.clone()
+    updated.updated_at = sf_storage.now_iso8601()
+    try {
+        ctx.bundle.save(updated)?
+    } catch {
+        e => fail cli_err(e.message()),
+    }
+    ctx.project = updated.clone()
+    record_in_library(ctx.app_data, updated, ctx.root)
+}
+
+pub fn CliCtx.paths(ctx: CliCtx) -> sf_storage.BundlePaths {
+    ctx.bundle.paths()
+}
+
+// -- Formatting helpers -----------------------------------------------------------------------
+
+pub fn pretty_json(compact: str) -> str {
+    try {
+        std.json.format_pretty(compact)?
+    } catch {
+        std.json.Bad { .. } => compact.clone(),
+    }
+}
+
+pub fn format_error_json(e: CliError) -> str {
+    let w = std.json.Writer.with_capacity(128)
+    w.begin_object()
+    w.field_bool("ok", false)
+    w.field_str("error", e.message)
+    w.field_str("code", e.code_str())
+    w.end_object()
+    let pretty = pretty_json(w.finish())
+    pretty.push("\n")
+    pretty
+}
+
+pub fn format_error(globals: Globals, e: CliError) -> str {
+    if globals.json {
+        format_error_json(e)
+    } else {
+        "error: ${e.message}\n"
+    }
+}
+
+pub fn write_opt_json_str(mut w: std.json.Writer, key: str, v: Option<str>) {
+    match v {
+        .Some(s) => w.field_str(key, s),
+        .None => w.field_null(key),
+    }
+}
+
+pub fn write_opt_json_f64(mut w: std.json.Writer, key: str, v: Option<f64>) {
+    match v {
+        .Some(n) => w.field_f64(key, n),
+        .None => w.field_null(key),
+    }
+}
+
+pub fn write_opt_json_bool(mut w: std.json.Writer, key: str, v: Option<bool>) {
+    match v {
+        .Some(b) => w.field_bool(key, b),
+        .None => w.field_null(key),
+    }
+}
+
+pub fn write_opt_json_u64(mut w: std.json.Writer, key: str, v: Option<u64>) {
+    match v {
+        .Some(n) => w.field_u64(key, n),
+        .None => w.field_null(key),
+    }
+}
+
+pub fn write_raw_json(mut w: std.json.Writer, key: str, raw: str) {
+    w.key(key)
+    try {
+        w.raw(raw)?
+    } catch {
+        std.json.Bad { .. } => w.null(),
+    }
+}
+
+// -- Top-level CLI execution ------------------------------------------------------------------
+
+priv fn run_inner(args: [str]) -> CliRun needs { std.sys.Fs, std.sys.Env, std.sys.Clock, sf_media.FfRaw, sf_render.GpuRaw, sf_io.CapRaw, sf_io.InputRaw } {
+    let globals = Globals {}
+    let extracted: Result<(Globals, Vec<str>), CliError> = try {
+        Result.Ok(extract_globals(args)?)
+    } catch {
+        e => Result.Err(e),
+    }
+    let (g, rest) = match extracted {
+        .Ok(pair) => pair,
+        .Err(e) => return CliRun { code: e.exit_code(), stdout: "", stderr: format_error(globals, e) },
+    }
+    globals = g
+
+    // Any --help / -h anywhere prints top-level help
+    for tok in rest {
+        if tok == "--help" || tok == "-h" {
+            let stdout = if globals.json {
+                let w = std.json.Writer.with_capacity(HELP_TEXT.len() + 32)
+                w.begin_object()
+                w.field_str("help", HELP_TEXT)
+                w.end_object()
+                let s = pretty_json(w.finish())
+                s.push("\n")
+                s
+            } else {
+                HELP_TEXT.clone()
+            }
+            return CliRun { code: 0, stdout, stderr: "" }
+        }
+    }
+    for tok in rest {
+        if tok == "--version" || tok == "-V" {
+            let stdout = if globals.json {
+                let w = std.json.Writer.with_capacity(64)
+                w.begin_object()
+                w.field_str("name", CLI_NAME)
+                w.field_str("version", sf_core.VERSION)
+                w.end_object()
+                let s = w.finish()
+                s.push("\n")
+                s
+            } else {
+                "$CLI_NAME ${sf_core.VERSION}\n"
+            }
+            return CliRun { code: 0, stdout, stderr: "" }
+        }
+    }
+
+    let result: Result<CliOutcome, CliError> = try {
+        Result.Ok(route_command(globals, rest.view_of())?)
+    } catch {
+        e => Result.Err(e),
+    }
+    match result {
+        .Ok(outcome) => {
+            let stdout = if globals.json {
+                let s = pretty_json(outcome.json)
+                s.push("\n")
+                s
+            } else if outcome.human.is_empty() {
+                ""
+            } else if outcome.human.ends_with("\n") {
+                outcome.human.clone()
+            } else {
+                let s = outcome.human.clone()
+                s.push("\n")
+                s
+            }
+            CliRun { code: 0, stdout, stderr: "" }
+        }
+        .Err(e) => CliRun { code: e.exit_code(), stdout: "", stderr: format_error(globals, e) },
+    }
+}
+
+/// Runs the ScreenFast headless CLI and returns exit code + captured stdout/stderr.
+pub fn run_cli(args: [str]) -> CliRun needs { std.sys.Fs, std.sys.Env, std.sys.Clock, sf_media.FfRaw, sf_render.GpuRaw, sf_io.CapRaw, sf_io.InputRaw } {
+    run_inner(args)
+}

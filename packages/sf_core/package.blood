@@ -1,0 +1,5 @@
+Package {
+    name: "sf_core"
+    caps: []
+    test_caps: [.Fs]
+}

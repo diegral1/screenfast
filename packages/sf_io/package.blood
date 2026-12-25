@@ -1,0 +1,24 @@
+Package {
+    name: "sf_io"
+    caps: [.Fs, .Net, .Process, .Clock, .Env, .Scheduler]
+    test_caps: [.Fs, .Net, .Process, .Clock, .Env, .Scheduler]
+    deps: [
+        Dep { name: "sf_core" }
+        Dep { name: "sf_storage", caps: [.Fs, .Clock, .Env] }
+    ]
+    ffi: .Some { value: Ffi {
+        symbols: ["sf_audio_*", "sf_cap_*", "sf_input_*", "sf_ml_*"]
+        linux: Link {
+            c_sources: ["c/sf_io.c"]
+            include_dirs: ["c"]
+            c_flags: ["-std=c23", "-O3"]
+            libs: ["asound", "m", "dl", "pthread"]
+        }
+        macos: Link {
+            c_sources: ["c/sf_io.c"]
+            include_dirs: ["c"]
+            c_flags: ["-std=c23", "-O3"]
+            libs: ["m"]
+        }
+    } }
+}

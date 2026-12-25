@@ -1,0 +1,445 @@
+namespace sf_engine.autoedit
+
+// -- Click effects ----------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct ClickEffectOptions {
+    pub squash_duration: f64 = 0.18,
+    pub ring_duration: f64 = 0.35,
+    pub squash: f64 = 1.0,
+}
+
+pub fn ClickEffectOptions.default() -> ClickEffectOptions {
+    ClickEffectOptions { squash_duration: 0.18, ring_duration: 0.35, squash: 1.0 }
+}
+
+pub fn build_click_effects(track: sf_core.TelemetryTrack, options: ClickEffectOptions) -> Vec<ClickEffect> {
+    let squash_duration = max_f64(options.squash_duration, 0.02)
+    let ring_duration = max_f64(options.ring_duration, squash_duration)
+    let squash = clamp01(options.squash)
+    let has_pending: [bool; 3] = [false, false, false]
+    let pending_t: [f64; 3] = [0.0, 0.0, 0.0]
+    let pending_x: [f64; 3] = [0.0, 0.0, 0.0]
+    let pending_y: [f64; 3] = [0.0, 0.0, 0.0]
+    let effects: Vec<ClickEffect> = []
+    for event in track.events {
+        match event {
+            .Down { t, x, y, button } => {
+                let idx = button_index(button)
+                has_pending[idx] = true
+                pending_t[idx] = t
+                pending_x[idx] = x
+                pending_y[idx] = y
+            }
+            .Up { t, button, .. } => {
+                let idx = button_index(button)
+                if !has_pending[idx] { continue }
+                has_pending[idx] = false
+                effects.push(ClickEffect {
+                    t: pending_t[idx],
+                    x: pending_x[idx],
+                    y: pending_y[idx],
+                    button,
+                    squash,
+                    squash_duration,
+                    ring_duration,
+                    release_t: .Some(t),
+                })
+            }
+            _ => (),
+        }
+    }
+    let btns: [sf_core.MouseButton; 3] = [sf_core.MouseButton.Left, sf_core.MouseButton.Right, sf_core.MouseButton.Middle]
+    for i in 0..3 {
+        if has_pending[i] {
+            effects.push(ClickEffect {
+                t: pending_t[i],
+                x: pending_x[i],
+                y: pending_y[i],
+                button: btns[i],
+                squash,
+                squash_duration,
+                ring_duration,
+                release_t: .None,
+            })
+        }
+    }
+    effects.sort_by { (a: ClickEffect, b: ClickEffect) -> Ordering => f64_cmp(a.t, b.t) }
+    effects
+}
+
+pub fn click_index_at_or_before(clicks: Vec<ClickEffect>, t: f64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi: u64 = clicks.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if clicks[mid].t <= t { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { .None } else { .Some(lo - 1) }
+}
+
+// -- Cursor smoothing & sampling --------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct CursorOptions {
+    pub smoothing: f64 = 0.3,
+    pub run_gap: Option<f64> = .None,
+    pub idle_hide: f64 = 2.0,
+    pub sample_rate: f64 = 240.0,
+}
+
+pub fn CursorOptions.default() -> CursorOptions {
+    CursorOptions { smoothing: 0.3, run_gap: .None, idle_hide: DEFAULT_CURSOR_IDLE_HIDE_SECS, sample_rate: 240.0 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct CursorBlurOptions {
+    pub threshold: f64 = 800.0,
+    pub exposure: f64 = 0.008,
+    pub taps: u32 = 4,
+}
+
+pub fn CursorBlurOptions.default() -> CursorBlurOptions {
+    CursorBlurOptions { threshold: 800.0, exposure: 0.008, taps: 4 }
+}
+
+@derive(Eq, Show)
+pub struct CursorOverlayOptions {
+    pub smoothing: f64 = 0.3,
+    pub run_gap: Option<f64> = .None,
+    pub idle_hide: f64 = 2.0,
+    pub sample_rate: f64 = 240.0,
+    pub squash_duration: f64 = 0.18,
+    pub ring_duration: f64 = 0.35,
+    pub squash: f64 = 1.0,
+    pub threshold: f64 = 800.0,
+    pub exposure: f64 = 0.008,
+    pub taps: u32 = 4,
+    pub style: sf_core.CursorStyle = sf_core.CursorStyle.Precise,
+    pub size: f64 = 1.0,
+    pub clip_id: Option<str> = .None,
+    pub ripple: f64 = 1.0,
+}
+
+pub fn CursorOverlayOptions.default() -> CursorOverlayOptions {
+    CursorOverlayOptions {
+        smoothing: 0.3, run_gap: .None, idle_hide: DEFAULT_CURSOR_IDLE_HIDE_SECS, sample_rate: 240.0,
+        squash_duration: 0.18, ring_duration: 0.35, squash: 1.0,
+        threshold: 800.0, exposure: 0.008, taps: 4,
+        style: sf_core.CursorStyle.Precise, size: 1.0, clip_id: .None, ripple: 1.0,
+    }
+}
+
+pub fn CursorOverlayOptions.blur_options(o: CursorOverlayOptions) -> CursorBlurOptions {
+    CursorBlurOptions { threshold: o.threshold, exposure: o.exposure, taps: o.taps }
+}
+
+@derive(Copy, Eq, Show)
+priv struct PointerPt {
+    t: f64,
+    x: f64,
+    y: f64,
+}
+
+priv fn collect_points(track: sf_core.TelemetryTrack) -> Vec<PointerPt> {
+    let pts: Vec<PointerPt> = Vec.with_capacity(track.events.len())
+    for ev in track.events {
+        match ev {
+            .Move { t, x, y } => if t.is_finite() && x.is_finite() && y.is_finite() { pts.push(PointerPt { t, x, y }) },
+            .Down { t, x, y, .. } => if t.is_finite() && x.is_finite() && y.is_finite() { pts.push(PointerPt { t, x, y }) },
+            .Up { t, x, y, .. } => if t.is_finite() && x.is_finite() && y.is_finite() { pts.push(PointerPt { t, x, y }) },
+            .Wheel { t, x, y, .. } => if t.is_finite() && x.is_finite() && y.is_finite() { pts.push(PointerPt { t, x, y }) },
+            _ => (),
+        }
+    }
+    pts.sort_by { (a: PointerPt, b: PointerPt) -> Ordering => f64_cmp(a.t, b.t) }
+    let unique: Vec<PointerPt> = Vec.with_capacity(pts.len())
+    for p in pts {
+        let n = unique.len()
+        if n > 0 && unique[n - 1].t == p.t {
+            unique[n - 1] = p
+        } else {
+            unique.push(p)
+        }
+    }
+    unique
+}
+
+priv fn collect_shapes(track: sf_core.TelemetryTrack) -> Vec<ShapeSample> {
+    let shapes: Vec<ShapeSample> = []
+    for ev in track.events {
+        if ev is .Cursor { t, shape } {
+            if !t.is_finite() { continue }
+            let sample = ShapeSample { t, shape }
+            let n = shapes.len()
+            if n > 0 && t <= shapes[n - 1].t {
+                shapes[n - 1] = sample
+            } else {
+                shapes.push(sample)
+            }
+        }
+    }
+    shapes
+}
+
+pub fn cursor_shape_at(shapes: Vec<ShapeSample>, t: f64) -> sf_core.CursorShape {
+    let lo: u64 = 0
+    let hi: u64 = shapes.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if shapes[mid].t <= t { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { sf_core.CursorShape.Arrow } else { shapes[lo - 1].shape }
+}
+
+pub fn build_cursor_path(track: sf_core.TelemetryTrack, options: CursorOptions) -> CursorPath {
+    let smoothing = clamp01(options.smoothing)
+    let run_gap = max_f64(options.run_gap ?? options.idle_hide, 0.1)
+    let idle_hide = max_f64(options.idle_hide, 0.1)
+    let rate = max_f64(options.sample_rate, 30.0)
+    let points = collect_points(track)
+    let shapes = collect_shapes(track)
+    if points.is_empty() {
+        return CursorPath {
+            start: 0.0, rate, width: track.width, height: track.height,
+            last_input: 0.0, idle_hide, shapes,
+            x: [], y: [], vx: [], vy: [], visible: [],
+        }
+    }
+    let first = points[0]
+    let last = points[points.len() - 1]
+    let start = first.t
+    let end = max_f64(last.t, first.t) + idle_hide
+    let raw_count = ((end - start) * rate).floor().to_u64() + 1
+    let count = if raw_count < 1 { 1 } else { raw_count }
+    let xs: Vec<f32> = Vec.with_capacity(count)
+    let ys: Vec<f32> = Vec.with_capacity(count)
+    let vxs: Vec<f32> = Vec.with_capacity(count)
+    let vys: Vec<f32> = Vec.with_capacity(count)
+    let vis: Vec<u8> = Vec.with_capacity(count)
+    let sx = spring_state(first.x)
+    let sy = spring_state(first.y)
+    let cfg = SpringConfig {
+        stiffness: lerp(760.0, 340.0, smoothing),
+        damping: lerp(34.0, 58.0, smoothing),
+        mass: lerp(0.55, 1.0, smoothing),
+    }
+    let dt = 1.0 / rate
+    let idx: u64 = 0
+    for frame in 0..count {
+        let t = start + frame.to_f64() * dt
+        while idx + 1 < points.len() {
+            let nxt = points[idx + 1]
+            if nxt.t > t { break }
+            let prev = points[idx]
+            idx += 1
+            if nxt.t - prev.t > run_gap {
+                sx = spring_state(nxt.x)
+                sy = spring_state(nxt.y)
+            }
+        }
+        let cur = points[idx]
+        let target_x = cur.x
+        let target_y = cur.y
+        if idx + 1 < points.len() {
+            let nxt = points[idx + 1]
+            if nxt.t > t && nxt.t - cur.t <= run_gap {
+                let alpha = clamp01((t - cur.t) / (nxt.t - cur.t))
+                target_x = lerp(cur.x, nxt.x, alpha)
+                target_y = lerp(cur.y, nxt.y, alpha)
+            }
+        }
+        spring_step(mut sx, target_x, dt, cfg)
+        spring_step(mut sy, target_y, dt, cfg)
+        xs.push(sx.value.to_f32())
+        ys.push(sy.value.to_f32())
+        vxs.push(sx.velocity.to_f32())
+        vys.push(sy.velocity.to_f32())
+        let is_vis: u8 = if t - cur.t <= idle_hide { 1 } else { 0 }
+        vis.push(is_vis)
+    }
+    CursorPath {
+        start, rate, width: track.width, height: track.height,
+        last_input: last.t, idle_hide, shapes,
+        x: xs, y: ys, vx: vxs, vy: vys, visible: vis,
+    }
+}
+
+/// Samples `path` into `out` with zero heap allocations.
+pub fn sample_cursor(path: CursorPath, t: f64, mut out: CursorSample) {
+    let shape = cursor_shape_at(path.shapes, t)
+    out.x = 0.0
+    out.y = 0.0
+    out.vx = 0.0
+    out.vy = 0.0
+    out.speed = 0.0
+    out.visible = false
+    out.shape = shape
+    let n = path.x.len()
+    if n == 0 {
+        return
+    }
+    let raw = (t - path.start) * path.rate
+    if raw <= 0.0 {
+        out.x = path.x[0].to_f64()
+        out.y = path.y[0].to_f64()
+        out.visible = t >= path.start && !path.visible.is_empty() && path.visible[0] == 1
+        return
+    }
+    let last_idx = n - 1
+    if raw >= last_idx.to_f64() {
+        out.x = path.x[last_idx].to_f64()
+        out.y = path.y[last_idx].to_f64()
+        out.visible = t - path.last_input <= path.idle_hide
+        return
+    }
+    let i = raw.to_u64()
+    let alpha = raw - i.to_f64()
+    let nxt = i + 1
+    out.x = lerp(path.x[i].to_f64(), path.x[nxt].to_f64(), alpha)
+    out.y = lerp(path.y[i].to_f64(), path.y[nxt].to_f64(), alpha)
+    out.vx = lerp(path.vx[i].to_f64(), path.vx[nxt].to_f64(), alpha)
+    out.vy = lerp(path.vy[i].to_f64(), path.vy[nxt].to_f64(), alpha)
+    out.speed = out.vx.hypot(out.vy)
+    out.visible = i < path.visible.len() && path.visible[i] == 1
+}
+
+pub fn sample_cursor_value(path: CursorPath, t: f64) -> CursorSample {
+    let s = CursorSample.default()
+    sample_cursor(path, t, mut s)
+    s
+}
+
+pub fn cursor_motion_blur_into(path: CursorPath, cursor: CursorSample, options: CursorBlurOptions, mut out: CursorBlur) {
+    let width = if path.width > 0 { path.width.to_f64() } else { 1920.0 }
+    let height = if path.height > 0 { path.height.to_f64() } else { 1080.0 }
+    let pixel_speed = (cursor.vx * width).hypot(cursor.vy * height)
+    let threshold = max_f64(options.threshold, 1.0)
+    let exposure = max_f64(options.exposure, 0.0)
+    let strength = clamp01((pixel_speed - threshold) / (threshold * 2.0))
+    out.active = strength > 0.0 && cursor.visible
+    out.angle = (cursor.vy * height).atan2(cursor.vx * width)
+    out.length = cursor.speed * exposure
+    out.strength = strength
+    out.taps = options.taps
+}
+
+pub fn cursor_motion_blur(path: CursorPath, t: f64, options: CursorBlurOptions) -> CursorBlur {
+    let s = CursorSample.default()
+    sample_cursor(path, t, mut s)
+    let b = CursorBlur.default()
+    cursor_motion_blur_into(path, s, options, mut b)
+    b
+}
+
+pub fn cursor_appearance(shape: sf_core.CursorShape, scale: f64) -> CursorAppearance {
+    let s = max_f64(scale, 0.05)
+    match shape {
+        .Arrow => CursorAppearance { size: 2.5 * s, hotspot_x: 0.1, hotspot_y: 0.06 },
+        .Pointer => CursorAppearance { size: 2.4 * s, hotspot_x: 0.1, hotspot_y: 0.06 },
+        .Text => CursorAppearance { size: 2.1 * s, hotspot_x: 0.5, hotspot_y: 0.5 },
+        .Crosshair => CursorAppearance { size: 2.1 * s, hotspot_x: 0.5, hotspot_y: 0.5 },
+        .Grab => CursorAppearance { size: 2.25 * s, hotspot_x: 0.5, hotspot_y: 0.5 },
+        .Grabbing => CursorAppearance { size: 2.25 * s, hotspot_x: 0.5, hotspot_y: 0.5 },
+        .Other => CursorAppearance { size: 2.25 * s, hotspot_x: 0.5, hotspot_y: 0.5 },
+    }
+}
+
+pub fn cursor_appearance_size(shape: sf_core.CursorShape, scale: f64) -> f64 {
+    cursor_appearance(shape, scale).size
+}
+
+// -- CursorOverlay (reusable per-frame sampler) -----------------------------------------------
+
+pub struct CursorOverlay {
+    priv path: CursorPath,
+    priv clicks: Vec<ClickEffect>,
+    priv options: CursorOverlayOptions,
+    priv clip_id: Option<str>,
+    priv cursor: CursorSample,
+    priv blur: CursorBlur,
+    priv out: CursorOverlaySample,
+}
+
+pub fn CursorOverlay.new(track: sf_core.TelemetryTrack, options: CursorOverlayOptions) -> CursorOverlay {
+    let c_opts = CursorOptions {
+        smoothing: options.smoothing,
+        run_gap: options.run_gap,
+        idle_hide: options.idle_hide,
+        sample_rate: options.sample_rate,
+    }
+    let k_opts = ClickEffectOptions {
+        squash_duration: options.squash_duration,
+        ring_duration: options.ring_duration,
+        squash: options.squash,
+    }
+    let path = build_cursor_path(track, c_opts)
+    let clicks = build_click_effects(track, k_opts)
+    let cid = options.clip_id.clone()
+    let out = CursorOverlaySample.default()
+    out.clip_id = cid.clone()
+    CursorOverlay {
+        path,
+        clicks,
+        options: options.clone(),
+        clip_id: cid,
+        cursor: CursorSample.default(),
+        blur: CursorBlur.default(),
+        out,
+    }
+}
+
+priv fn find_active_click(clicks: Vec<ClickEffect>, t: f64) -> Option<ClickEffect> {
+    let idx = click_index_at_or_before(clicks, t)?
+    let eff = clicks[idx].clone()
+    if t - eff.t > eff.ring_duration {
+        return .None
+    }
+    .Some(eff)
+}
+
+/// Samples the overlay into its internal buffer with zero heap allocations in steady state.
+pub fn CursorOverlay.sample(mut ov: CursorOverlay, time: f64) -> CursorOverlaySample {
+    sample_cursor(ov.path, time, mut ov.cursor)
+    cursor_motion_blur_into(ov.path, ov.cursor, ov.options.blur_options(), mut ov.blur)
+    let eff_opt = find_active_click(ov.clicks, time)
+    let squash = 1.0
+    let ripple_progress = 0.0
+    let ripple_opacity = 0.0
+    let ripple_active = false
+    let ripple_x = ov.cursor.x
+    let ripple_y = ov.cursor.y
+    if eff_opt is .Some(eff) {
+        let elapsed = time - eff.t
+        if elapsed < eff.squash_duration {
+            let phase = clamp01(elapsed / max_f64(eff.squash_duration, 0.001))
+            squash = 1.0 - eff.squash * 0.16 * (std.f64.PI * phase).sin()
+        }
+        if elapsed >= 0.0 {
+            ripple_progress = clamp01(elapsed / max_f64(eff.ring_duration, 0.01))
+            let fade = (1.0 - ripple_progress).pow(1.4)
+            ripple_opacity = fade * 0.55 * clamp01(ov.options.ripple)
+        }
+        ripple_active = ripple_opacity > 0.001
+        ripple_x = eff.x
+        ripple_y = eff.y
+    }
+    let app_size = cursor_appearance_size(ov.cursor.shape, clamp(ov.options.size, 0.2, 4.0))
+    ov.out.x = ov.cursor.x
+    ov.out.y = ov.cursor.y
+    ov.out.visible = ov.cursor.visible
+    ov.out.opacity = if ov.cursor.visible { 1.0 } else { 0.0 }
+    ov.out.style = ov.options.style
+    ov.out.shape = ov.cursor.shape
+    ov.out.size = app_size * squash
+    ov.out.blur_active = ov.blur.active
+    ov.out.blur_angle = ov.blur.angle
+    ov.out.blur_strength = ov.blur.strength
+    ov.out.blur_length = ov.blur.length
+    ov.out.ripple_active = ripple_active
+    ov.out.ripple_x = ripple_x
+    ov.out.ripple_y = ripple_y
+    ov.out.ripple_progress = ripple_progress
+    ov.out.ripple_opacity = ripple_opacity
+    ov.out.clone()
+}

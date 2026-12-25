@@ -1,0 +1,272 @@
+namespace sf_io.input
+
+/// A permission required for global mouse and keyboard capture.
+@derive(Copy, Eq, Show)
+pub enum PermissionKind {
+    Accessibility,
+    InputMonitoring,
+    InputGroup,
+    RemoteDesktop,
+}
+
+/// Current state of a platform input permission.
+@derive(Eq, Show)
+pub enum PermissionState {
+    Granted,
+    Denied,
+    NotAsked,
+    Unsupported { message: str },
+}
+
+/// One permission probe result entry.
+@derive(Eq, Show)
+pub struct PermissionEntry {
+    pub kind: PermissionKind,
+    pub state: PermissionState,
+}
+
+/// Aggregated permission probe report.
+@derive(Eq, Show)
+pub struct PermissionReport {
+    pub entries: Vec<PermissionEntry>,
+}
+
+pub fn PermissionReport.all_granted(r: PermissionReport) -> bool {
+    for e in r.entries {
+        if !(e.state is .Granted) {
+            return false
+        }
+    }
+    !r.entries.is_empty()
+}
+
+pub fn PermissionReport.find(r: PermissionReport, kind: PermissionKind) -> Option<PermissionState> {
+    for e in r.entries {
+        if e.kind == kind {
+            return .Some(e.state.clone())
+        }
+    }
+    .None
+}
+
+pub fn PermissionReport.first_missing(r: PermissionReport) -> Option<PermissionKind> {
+    for e in r.entries {
+        if !(e.state is .Granted) {
+            return .Some(e.kind)
+        }
+    }
+    .None
+}
+
+/// Returns the shortest actionable single-sentence fix for granting `kind`.
+pub fn permission_fix_message(kind: PermissionKind) -> str {
+    match kind {
+        .Accessibility => "Open System Settings → Privacy & Security → Accessibility, enable ezdit, then restart it.",
+        .InputMonitoring => "Open System Settings → Privacy & Security → Input Monitoring, enable ezdit, then restart it.",
+        .InputGroup => "Run `sudo usermod -aG input $$USER`, then log out and back in.",
+        .RemoteDesktop => "Approve the Remote Desktop request in the system dialog when it appears.",
+    }
+}
+
+/// Probes platform global-input permissions using the native C23 evdev check.
+pub fn probe_permissions() -> PermissionReport needs { sf_io.InputRaw } {
+    let rc = sf_io.InputRaw.probe_evdev()
+    let state = if rc > 0 {
+        PermissionState.Granted
+    } else if rc == 0 {
+        PermissionState.Denied
+    } else {
+        PermissionState.Unsupported {
+            message: "No /dev/input/event* devices were found, so this machine cannot report global input.",
+        }
+    }
+    PermissionReport {
+        entries: [PermissionEntry { kind: .InputGroup, state }],
+    }
+}
+
+/// Global input event recorded by platform hooks.
+@derive(Eq, Show)
+pub enum InputEvent {
+    MoveAbs { t: f64, x: f64, y: f64 },
+    MoveRel { t: f64, dx: f64, dy: f64 },
+    Down { t: f64, button: sf_core.MouseButton },
+    Up { t: f64, button: sf_core.MouseButton },
+    Key { t: f64, key: str, code: str, modifiers: sf_core.KeyModifiers, down: bool },
+    Wheel { t: f64, dx: f64, dy: f64 },
+    Cursor { t: f64, shape: sf_core.CursorShape },
+}
+
+pub fn InputEvent.time(e: InputEvent) -> f64 {
+    match e {
+        .MoveAbs { t, .. } => t,
+        .MoveRel { t, .. } => t,
+        .Down { t, .. } => t,
+        .Up { t, .. } => t,
+        .Key { t, .. } => t,
+        .Wheel { t, .. } => t,
+        .Cursor { t, .. } => t,
+    }
+}
+
+/// Normalized physical key label and DOM `KeyboardEvent.code`.
+@derive(Eq, Show)
+pub struct KeyInfo {
+    pub key: str,
+    pub code: str,
+}
+
+/// Logical modifier family.
+@derive(Copy, Eq, Show)
+pub enum Modifier {
+    Ctrl,
+    Shift,
+    Alt,
+    Meta,
+}
+
+/// Maps a modifier key to its OS-idiomatic display label.
+pub fn format_modifier(mod_kind: Modifier, os: sf_core.KeyLabelOs) -> str {
+    match mod_kind {
+        .Ctrl => os.ctrl(),
+        .Shift => os.shift(),
+        .Alt => os.alt(),
+        .Meta => os.meta(),
+    }
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let lb = if b >= 65 && b <= 90 { b + 32 } else { b }
+        out.push_byte(lb)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn ascii_upper(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ub = if b >= 97 && b <= 122 { b - 32 } else { b }
+        out.push_byte(ub)
+    }
+    out.to_str() ?? ""
+}
+
+/// Formats a shortcut chord using OS-specific modifier symbols (`⌃⇧⌥⌘` on macOS, text elsewhere).
+pub fn format_shortcut(os: sf_core.KeyLabelOs, modifiers: sf_core.KeyModifiers, key: str) -> str {
+    let is_mac = os == .MacOs
+    let sep = if is_mac { "" } else { "+" }
+    let parts: Vec<str> = []
+    if modifiers.ctrl { parts.push(os.ctrl()) }
+    if modifiers.shift { parts.push(os.shift()) }
+    if modifiers.alt { parts.push(os.alt()) }
+    if modifiers.meta { parts.push(os.meta()) }
+    let display_key = if key.len() == 1 { ascii_upper(key) } else { key.clone() }
+    parts.push(display_key)
+    std.text.join(parts, sep)
+}
+
+/// Normalizes evdev (`KEY_*`) or DOM (`KeyA`) codes into canonical unshifted key labels.
+pub fn normalize_key_name(raw_code: str) -> str {
+    let code = raw_code.trim()
+    match code {
+        "KEY_ESC" | "Escape" => "Escape",
+        "KEY_TAB" | "Tab" => "Tab",
+        "KEY_CAPSLOCK" | "CapsLock" => "CapsLock",
+        "KEY_ENTER" | "KEY_KPENTER" | "Enter" | "NumpadEnter" => "Enter",
+        "KEY_SPACE" | "Space" => " ",
+        "KEY_BACKSPACE" | "Backspace" => "Backspace",
+        "KEY_DELETE" | "Delete" => "Delete",
+        "KEY_INSERT" | "Insert" => "Insert",
+        "KEY_HOME" | "Home" => "Home",
+        "KEY_END" | "End" => "End",
+        "KEY_PAGEUP" | "PageUp" => "PageUp",
+        "KEY_PAGEDOWN" | "PageDown" => "PageDown",
+        "KEY_UP" | "ArrowUp" => "ArrowUp",
+        "KEY_DOWN" | "ArrowDown" => "ArrowDown",
+        "KEY_LEFT" | "ArrowLeft" => "ArrowLeft",
+        "KEY_RIGHT" | "ArrowRight" => "ArrowRight",
+        "KEY_LEFTCTRL" | "KEY_RIGHTCTRL" | "ControlLeft" | "ControlRight" => "Control",
+        "KEY_LEFTSHIFT" | "KEY_RIGHTSHIFT" | "ShiftLeft" | "ShiftRight" => "Shift",
+        "KEY_LEFTALT" | "AltLeft" => "Alt",
+        "KEY_RIGHTALT" | "AltRight" => "AltGraph",
+        "KEY_LEFTMETA" | "KEY_RIGHTMETA" | "MetaLeft" | "MetaRight" => "Meta",
+        _ => {
+            if code.starts_with("KEY_") && code.len() == 5 {
+                ascii_lower(code[4..5].clone())
+            } else if code.starts_with("Key") && code.len() == 4 {
+                ascii_lower(code[3..4].clone())
+            } else if code.starts_with("Digit") && code.len() == 6 {
+                code[5..6].clone()
+            } else {
+                code.clone()
+            }
+        }
+    }
+}
+
+/// Maps a Linux `evdev` numeric key code to unshifted `key` and DOM `code`.
+pub fn evdev_key_info(linux_code: u32) -> Option<KeyInfo> {
+    match linux_code {
+        1 => .Some(KeyInfo { key: "Escape", code: "Escape" }),
+        14 => .Some(KeyInfo { key: "Backspace", code: "Backspace" }),
+        15 => .Some(KeyInfo { key: "Tab", code: "Tab" }),
+        16 => .Some(KeyInfo { key: "q", code: "KeyQ" }),
+        17 => .Some(KeyInfo { key: "w", code: "KeyW" }),
+        18 => .Some(KeyInfo { key: "e", code: "KeyE" }),
+        19 => .Some(KeyInfo { key: "r", code: "KeyR" }),
+        20 => .Some(KeyInfo { key: "t", code: "KeyT" }),
+        21 => .Some(KeyInfo { key: "y", code: "KeyY" }),
+        22 => .Some(KeyInfo { key: "u", code: "KeyU" }),
+        23 => .Some(KeyInfo { key: "i", code: "KeyI" }),
+        24 => .Some(KeyInfo { key: "o", code: "KeyO" }),
+        25 => .Some(KeyInfo { key: "p", code: "KeyP" }),
+        28 => .Some(KeyInfo { key: "Enter", code: "Enter" }),
+        29 => .Some(KeyInfo { key: "Control", code: "ControlLeft" }),
+        30 => .Some(KeyInfo { key: "a", code: "KeyA" }),
+        31 => .Some(KeyInfo { key: "s", code: "KeyS" }),
+        32 => .Some(KeyInfo { key: "d", code: "KeyD" }),
+        33 => .Some(KeyInfo { key: "f", code: "KeyF" }),
+        34 => .Some(KeyInfo { key: "g", code: "KeyG" }),
+        35 => .Some(KeyInfo { key: "h", code: "KeyH" }),
+        36 => .Some(KeyInfo { key: "j", code: "KeyJ" }),
+        37 => .Some(KeyInfo { key: "k", code: "KeyK" }),
+        38 => .Some(KeyInfo { key: "l", code: "KeyL" }),
+        42 => .Some(KeyInfo { key: "Shift", code: "ShiftLeft" }),
+        44 => .Some(KeyInfo { key: "z", code: "KeyZ" }),
+        45 => .Some(KeyInfo { key: "x", code: "KeyX" }),
+        46 => .Some(KeyInfo { key: "c", code: "KeyC" }),
+        47 => .Some(KeyInfo { key: "v", code: "KeyV" }),
+        48 => .Some(KeyInfo { key: "b", code: "KeyB" }),
+        49 => .Some(KeyInfo { key: "n", code: "KeyN" }),
+        50 => .Some(KeyInfo { key: "m", code: "KeyM" }),
+        54 => .Some(KeyInfo { key: "Shift", code: "ShiftRight" }),
+        56 => .Some(KeyInfo { key: "Alt", code: "AltLeft" }),
+        57 => .Some(KeyInfo { key: " ", code: "Space" }),
+        58 => .Some(KeyInfo { key: "CapsLock", code: "CapsLock" }),
+        97 => .Some(KeyInfo { key: "Control", code: "ControlRight" }),
+        100 => .Some(KeyInfo { key: "AltGraph", code: "AltRight" }),
+        103 => .Some(KeyInfo { key: "ArrowUp", code: "ArrowUp" }),
+        105 => .Some(KeyInfo { key: "ArrowLeft", code: "ArrowLeft" }),
+        106 => .Some(KeyInfo { key: "ArrowRight", code: "ArrowRight" }),
+        108 => .Some(KeyInfo { key: "ArrowDown", code: "ArrowDown" }),
+        111 => .Some(KeyInfo { key: "Delete", code: "Delete" }),
+        125 => .Some(KeyInfo { key: "Meta", code: "MetaLeft" }),
+        126 => .Some(KeyInfo { key: "Meta", code: "MetaRight" }),
+        _ => .None,
+    }
+}
+
+/// Maps a Linux `evdev` numeric key code to its modifier family, if any.
+pub fn evdev_modifier(linux_code: u32) -> Option<Modifier> {
+    match linux_code {
+        29 | 97 => .Some(.Ctrl),
+        42 | 54 => .Some(.Shift),
+        56 | 100 => .Some(.Alt),
+        125 | 126 => .Some(.Meta),
+        _ => .None,
+    }
+}

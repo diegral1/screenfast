@@ -1,5 +1,6 @@
-# Rust build output
-target/
+# Blood store & build output
+.blood/
+build/
 
 # Landing page build output
 dist/

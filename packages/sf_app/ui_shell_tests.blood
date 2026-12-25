@@ -1,0 +1,197 @@
+namespace sf_app.ui
+
+priv fn count_project_clips(project: sf_core.Project) -> u64 {
+    let total: u64 = 0
+    for track in project.tracks {
+        total += track.clips.len()
+    }
+    total
+}
+
+test "ui tree layout and hit_test respect z order" {
+    let tree = UiTree.new(1280, 800)
+    tree.push(UiNode {
+        id: "back-panel",
+        kind: .Panel,
+        label: "Back",
+        rect: UiRect.new(10.0, 10.0, 200.0, 100.0),
+        bg: COL_PANEL,
+        border: COL_BORDER,
+        fg: COL_TEXT,
+        radius: 6.0,
+        clickable: true,
+        selected: false,
+        z: 1,
+    })
+    tree.push(UiNode {
+        id: "top-btn",
+        kind: .Button,
+        label: "Top",
+        rect: UiRect.new(50.0, 30.0, 80.0, 32.0),
+        bg: COL_ACCENT,
+        border: 0,
+        fg: COL_CANVAS,
+        radius: 4.0,
+        clickable: true,
+        selected: false,
+        z: 10,
+    })
+    tree.push(UiNode {
+        id: "non-click-overlay",
+        kind: .Label,
+        label: "Overlay",
+        rect: UiRect.new(50.0, 30.0, 80.0, 32.0),
+        bg: 0,
+        border: 0,
+        fg: COL_TEXT,
+        radius: 0.0,
+        clickable: false,
+        selected: false,
+        z: 99,
+    })
+
+    assert tree.hit_test(60.0, 40.0) == .Some("top-btn")
+    assert tree.hit_test(20.0, 20.0) == .Some("back-panel")
+    assert tree.hit_test(500.0, 500.0) == .None
+
+    let row = layout_row(UiRect.new(0.0, 0.0, 320.0, 40.0), [100.0, 100.0, 100.0], 10.0)
+    assert row.len() == 3
+    assert row[0].x == 0.0
+    assert row[1].x == 110.0
+    assert row[2].x == 220.0
+}
+
+test "shortcuts drive transport edits undo redo and panel switching" {
+    let app = AppState.new_demo(1280, 800)
+    assert !app.transport.is_playing()
+    assert app.active_panel == .Inspector
+
+    // Space toggles play/pause
+    assert app.handle_key(KEY_SPACE, 0)
+    assert app.transport.is_playing()
+    assert app.handle_key(KEY_SPACE, 0)
+    assert !app.transport.is_playing()
+
+    // Right / Left step frame
+    let t0 = app.transport.time()
+    assert app.handle_key(KEY_RIGHT, 0)
+    assert app.transport.time() > t0
+    assert app.handle_key(KEY_LEFT, 0)
+    assert (app.transport.time() - t0).abs() < 1e-4
+
+    // Panel toggles: R, E, K, Escape
+    assert app.handle_key(KEY_R, 0)
+    assert app.active_panel == .Recorder
+    assert app.handle_key(KEY_E, 0)
+    assert app.active_panel == .Export
+    assert app.handle_key(KEY_K, 0)
+    assert app.active_panel == .CommandPalette
+    assert app.handle_key(KEY_ESCAPE, 0)
+    assert app.active_panel == .Inspector
+
+    // Split clip at playhead, then undo and redo
+    app.transport.seek(5.0)
+    app.selected_clip_id = .Some("clip-screen")
+    let before = count_project_clips(app.store.project())
+    assert app.handle_key(KEY_S, 0)
+    assert count_project_clips(app.store.project()) == before + 1
+    assert app.handle_key(KEY_Z, MOD_CTRL)
+    assert count_project_clips(app.store.project()) == before
+    assert app.handle_key(KEY_Z, MOD_CTRL | MOD_SHIFT)
+    assert count_project_clips(app.store.project()) == before + 1
+
+    // Delete selected clip and undo
+    assert app.handle_key(KEY_DELETE, 0)
+    assert count_project_clips(app.store.project()) == before
+    assert app.handle_key(KEY_Z, MOD_CTRL)
+    assert count_project_clips(app.store.project()) == before + 1
+}
+
+test "run_tree emits deterministic JSON with core editor regions" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sf-ui-tree-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let out_path = tmp.join("tree.json")?
+
+        let rc = run_tree(out_path, true)
+        assert rc == 0
+
+        let raw = std.sys.Fs.read_text(out_path)?
+        let parsed = std.json.Value.parse(raw)?
+        let node_count = match parsed.get_view("nodeCount") {
+            .Some(v) => v.as_u64() ?? 0,
+            .None => 0,
+        }
+        assert node_count >= 10
+
+        let found_header = false
+        let found_preview = false
+        let found_inspector = false
+        let found_timeline = false
+        if parsed.get_view("nodes") is .Some(arr) {
+            if arr is .List { items } {
+                for idx in 0..items.len() {
+                    let item = items[idx]
+                    let id = match item.get_view("id") {
+                        .Some(v) => v.as_str() ?? "",
+                        .None => "",
+                    }
+                    if id == "header" { found_header = true }
+                    if id == "preview-stage" { found_preview = true }
+                    if id == "inspector-panel" { found_inspector = true }
+                    if id == "timeline-panel" { found_timeline = true }
+                }
+            }
+        }
+        assert found_header
+        assert found_preview
+        assert found_inspector
+        assert found_timeline
+    }
+}
+
+test "run_snap renders valid 640x400 PNG with composited preview" {
+    provide { std.sys.Host, sf_media.FfRaw, sf_render.GpuRaw } {
+        let tmp = std.r#test.TempDir.with_prefix("sf-ui-snap-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let out_path = tmp.join("snap.png")?
+
+        let rc = run_snap(out_path, 0.4, 640, 400)
+        assert rc == 0
+
+        let bytes = std.sys.Fs.read(out_path)?
+        assert bytes.len() > 100
+        assert sf_render.png.probe_png(bytes.view_of()) == .Some((640u32, 400u32))
+    }
+}
+
+test "run_script executes events and writes contact sheet PNG" {
+    provide { std.sys.Host, sf_media.FfRaw, sf_render.GpuRaw } {
+        let tmp = std.r#test.TempDir.with_prefix("sf-ui-script-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let script_path = tmp.join("events.json")?
+        let strip_path = tmp.join("strip.png")?
+
+        let script_json = """
+            [
+                {"frame": 1, "kind": "click", "x": 100, "y": 24},
+                {"frame": 2, "kind": "key", "key": "Space"},
+                {"frame": 4, "kind": "key", "key": "E"}
+            ]
+            """
+        std.sys.write_text(script_path, script_json)?
+
+        let rc = run_script(script_path, 6, 2, strip_path)
+        assert rc == 0
+
+        let bytes = std.sys.Fs.read(strip_path)?
+        assert bytes.len() > 100
+        let dims = sf_render.png.probe_png(bytes.view_of())
+        assert dims is .Some(_)
+        if dims is .Some((w, h)) {
+            // 6 frames sampled every 2 frames => 3 tiles horizontally (640x400 each or 320x200 each)
+            assert w > h
+            assert h >= 180
+        }
+    }
+}

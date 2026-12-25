@@ -1,0 +1,692 @@
+namespace sf_engine.telemetry
+
+@derive(Eq)
+pub struct Frame {
+    pub data: Vec<u8>,
+    pub width: u64 = 0,
+    pub height: u64 = 0,
+}
+
+@derive(Eq)
+pub struct GrayFrame {
+    pub data: Vec<f32>,
+    pub width: u64 = 0,
+    pub height: u64 = 0,
+    pub factor: u64 = 0,
+}
+
+pub fn GrayFrame.default() -> GrayFrame {
+    GrayFrame { data: [], width: 0, height: 0, factor: 0 }
+}
+
+@derive(Eq, Show)
+pub struct CursorDetection {
+    pub x: f64 = 0.0,
+    pub y: f64 = 0.0,
+    pub shape: sf_core.CursorShape = sf_core.CursorShape.Arrow,
+    pub confidence: f64 = 0.0,
+    pub scale: f64 = 1.0,
+    pub hotspot_x: f64 = 0.0,
+    pub hotspot_y: f64 = 0.0,
+    pub template_name: str = "",
+    pub bank_index: Option<u32> = .None,
+    pub width_px: f64 = 0.0,
+    pub height_px: f64 = 0.0,
+}
+
+@derive(Copy, Eq, Show)
+pub struct CursorVisionOptions {
+    pub max_width: u64 = 960,
+    pub min_confidence: f64 = 0.55,
+    pub diff_threshold: f32 = 14.0,
+    pub min_area: u64 = 4,
+    pub max_candidates: u64 = 4,
+    pub search_radius: i32 = 12,
+}
+
+pub fn CursorVisionOptions.default() -> CursorVisionOptions {
+    CursorVisionOptions {
+        max_width: 960, min_confidence: 0.55, diff_threshold: 14.0,
+        min_area: 4, max_candidates: 4, search_radius: 12,
+    }
+}
+
+@derive(Eq)
+pub struct XcursorImage {
+    pub name: str = "",
+    pub width: u32 = 0,
+    pub height: u32 = 0,
+    pub xhot: u32 = 0,
+    pub yhot: u32 = 0,
+    pub pixels_rgba: Vec<u8>,
+}
+
+pub fn XcursorImage.hotspot(im: XcursorImage) -> (f64, f64) {
+    let hx = if im.width > 0 { im.xhot.to_f64() / im.width.to_f64() } else { 0.0 }
+    let hy = if im.height > 0 { im.yhot.to_f64() / im.height.to_f64() } else { 0.0 }
+    (hx, hy)
+}
+
+@overflow(wrap)
+pub fn XcursorImage.content_hash(im: XcursorImage) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    let prime: u64 = 0x00000100000001b3
+    h = (h ^ im.width.to_u64()) * prime
+    h = (h ^ im.height.to_u64()) * prime
+    h = (h ^ im.xhot.to_u64()) * prime
+    h = (h ^ im.yhot.to_u64()) * prime
+    for b in im.pixels_rgba {
+        h = (h ^ b.to_u64()) * prime
+    }
+    h
+}
+
+pub fn classify_cursor_name(name: str) -> sf_core.CursorShape {
+    match name {
+        "left_ptr" | "default" | "arrow" | "top_left_arrow" => sf_core.CursorShape.Arrow,
+        "hand2" | "pointer" | "pointing_hand" | "link" => sf_core.CursorShape.Pointer,
+        "xterm" | "text" | "ibeam" => sf_core.CursorShape.Text,
+        "grab" | "hand1" | "openhand" => sf_core.CursorShape.Grab,
+        "grabbing" | "closedhand" => sf_core.CursorShape.Grabbing,
+        "crosshair" | "cross" | "plus" | "cell" | "tcross" => sf_core.CursorShape.Crosshair,
+        _ => sf_core.CursorShape.Other,
+    }
+}
+
+priv fn read_u32_le(bytes: [u8], offset: u64) -> Option<u32> {
+    if offset + 4 > bytes.len() { return .None }
+    let b0 = bytes[offset].to_u32()
+    let b1 = bytes[offset + 1].to_u32()
+    let b2 = bytes[offset + 2].to_u32()
+    let b3 = bytes[offset + 3].to_u32()
+    .Some(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24))
+}
+
+priv fn abs_diff_u32(a: u32, b: u32) -> u32 {
+    if a >= b { a - b } else { b - a }
+}
+
+pub fn parse_xcursor(name: str, bytes: [u8], preferred_size: u32) -> Option<XcursorImage> {
+    if bytes.len() < 16 { return .None }
+    if bytes[0] != 'X' || bytes[1] != 'c' || bytes[2] != 'u' || bytes[3] != 'r' {
+        return .None
+    }
+    let header_size = read_u32_le(bytes, 4)?.to_u64()
+    let toc_count = read_u32_le(bytes, 12)?.to_u64()
+    if toc_count == 0 || toc_count > 4096 || header_size < 16 { return .None }
+    let pref = if preferred_size < 1 { 1 } else { preferred_size }
+    let found = false
+    let best_d: u32 = 0
+    let best_w: u32 = 0
+    let best_h: u32 = 0
+    let best_xh: u32 = 0
+    let best_yh: u32 = 0
+    let best_px: u64 = 0
+    for i in 0..toc_count {
+        let entry = header_size + i * 12
+        let tag = read_u32_le(bytes, entry)?
+        if tag != 0xfffd0002 { continue }
+        let nominal = read_u32_le(bytes, entry + 4)?
+        let pos = read_u32_le(bytes, entry + 8)?.to_u64()
+        let ch = read_u32_le(bytes, pos)?.to_u64()
+        if ch < 36 { continue }
+        let w = read_u32_le(bytes, pos + 16)?
+        let h = read_u32_le(bytes, pos + 20)?
+        let xh = read_u32_le(bytes, pos + 24)?
+        let yh = read_u32_le(bytes, pos + 28)?
+        if w == 0 || h == 0 || w > 512 || h > 512 { continue }
+        let px_at = pos + ch
+        if bytes.len() < px_at + w.to_u64() * h.to_u64() * 4 { continue }
+        let dist = abs_diff_u32(nominal, pref)
+        if !found || dist < best_d {
+            found = true
+            best_d = dist
+            best_w = w
+            best_h = h
+            best_xh = xh
+            best_yh = yh
+            best_px = px_at
+        }
+    }
+    if !found { return .None }
+    let count = best_w.to_u64() * best_h.to_u64()
+    let rgba: Vec<u8> = Vec.with_capacity(count * 4)
+    for i in 0..count {
+        let at = best_px + i * 4
+        let v = read_u32_le(bytes, at) ?? 0
+        rgba.push_byte(((v >> 16) & 0xff).to_u8())
+        rgba.push_byte(((v >> 8) & 0xff).to_u8())
+        rgba.push_byte((v & 0xff).to_u8())
+        rgba.push_byte(((v >> 24) & 0xff).to_u8())
+    }
+    .Some(XcursorImage {
+        name: name.clone(),
+        width: best_w,
+        height: best_h,
+        xhot: if best_xh < best_w { best_xh } else { best_w - 1 },
+        yhot: if best_yh < best_h { best_yh } else { best_h - 1 },
+        pixels_rgba: rgba,
+    })
+}
+
+// Built-in silhouettes (16x16 and 24x24)
+priv const ARROW_ART: str = "X...............\nXX..............\nX#X.............\nX##X............\nX###X...........\nX####X..........\nX#####X.........\nX######X........\nX#######X.......\nX########X......\nX#########X.....\nX######XXXXX....\nX####X..X.......\nX###X...X.......\nX##X....X.......\nXX......X......."
+priv const POINTER_ART: str = "....XX..........\n...X##X.........\n...X##X.........\n...X##X.........\n...X##X.........\n...X##X.........\n...X##XXXX......\n...X##X##XX.....\nX..X##X####X....\nXX.X#######X....\nX#XX#######X....\n.X##########X...\n..X#########X...\n...X########X...\n....XXXXXXXX....\n................"
+priv const BIBATA_ARROW_ART: str = "XX..............\nXXX.............\nXX#X............\nXX##X...........\nXX###X..........\nXX####X.........\nXX#####X........\nXX######X.......\nXX#######X......\nXX########X.....\nXX#########X....\nXX######XXXXXX..\nXX####XX..XX....\nXX###XX...XX....\nXX##XX....XX....\nXXX......XX....."
+priv const BIBATA_POINTER_ART: str = "................\n......XXX.......\n.....XX#X.......\n.....X##XX......\n.....X##XX......\n.....X##XXXXX...\n...X.X######XXX.\n..XXXX########X.\n.XX###########X.\n..XX##########X.\n...X##########X.\n....X#########X.\n....XX#######XX.\n.....X#######X..\n.....XXXXXXXXX..\n.......XXXXXXX.."
+priv const BIBATA_GRAB_ART: str = "................\n.....XXXXXXX....\n....XXXX#X##X...\n....X#######XXX.\n....X#########XX\n....X#########X.\n.....X########X.\n..XXXX#######XX.\n.X###X#######X..\n..X##########X..\n...X#########X..\n...XX########X..\n....X########X..\n....XX#######X..\n.....XXXXXXXXX..\n......XXXXXXX..."
+priv const BIBATA_TEXT_ART: str = "................\n.....XXXXXX.....\n.....X##X##X....\n.....XX##XXX....\n......XX#X......\n.......X#X......\n.......X#X......\n.......X#X......\n.......X#X......\n.......X#X......\n.......X#X......\n......XX#X......\n.....XX##XXX....\n.....X#####X....\n.....XXXXXXX....\n......X..XX....."
+priv const TEXT_ART: str = "X..X............\nX..X............\n.XX.............\n.XX.............\n..X.............\n..X.............\n..X.............\n..X.............\n..X.............\n..X.............\n..X.............\n.XX.............\n.XX.............\nX..X............\nX..X............\n................"
+priv const BIBATA_POINTER_24_ART: str = "........................\n..........XX............\n........XXXXX...........\n........XX##X...........\n........X###XX..........\n........X###XX..........\n........X###XX..........\n........X###XXXXX.......\n........X#####XXXXXX....\n.....X..X########XXXXX..\n...XXXXXX###########XX..\n..XX###XX############X..\n..XX####X############X..\n..XXX###############XX..\n...XXX##############XX..\n....XX##############XX..\n.....XX#############XX..\n......XX############XX..\n......XX############XX..\n.......XX###########X...\n........XX##########X...\n........XXXXXXXXXXXXX...\n..........XXXXXXXXXXX...\n........................"
+priv const BIBATA_GRAB_24_ART: str = "........................\n...........XXX.XX.......\n.......XXXXXXXXXXX......\n......XXXXX##XX##XX.....\n......XX##X###X##XXXX...\n......X###X###X##XX#XX..\n......XX##X###X##X###XX.\n......XX#########X###XX.\n......XX#########X###X..\n.......X############XX..\n...XXXXX############XX..\n..XXXXXX############XX..\n.XX####XX###########X...\n..XX####X##########XX...\n...XX##############XX...\n....XX#############XX...\n....XX#############XX...\n.....XX############XX...\n......XX###########X....\n......XX###########X....\n.......XX##########X....\n........XXXXXXXXXXXX....\n.........XXXXXXXXXXX....\n........................"
+priv const BIBATA_TEXT_24_ART: str = "........................\n........XXX..XXX........\n.......XXXXXXXXXX.......\n.......X###XX###X.......\n.......XX######XX.......\n.......XXXX##XXXX.......\n.........XX##XX.........\n..........X##X..........\n..........X##X..........\n..........X##X..........\n..........X##X..........\n..........X##X..........\n..........X##X..........\n..........X##X..........\n..........X##X..........\n..........X##X..........\n..........X##X..........\n..........X##X..........\n.........XX##XX.........\n.......XXXX##XXXX.......\n.......XX######XX.......\n.......X###XX###X.......\n.......XXXXXXXXXX.......\n........XXX..XXX........"
+
+priv fn art_at(art: str, dim: u64, x: u64, y: u64) -> i32 {
+    let idx = y * (dim + 1) + x
+    if idx >= art.len() { return -1 }
+    let b = art.byte(idx)
+    if b == '#' { 235 } else if b == 'X' { 25 } else { -1 }
+}
+
+priv fn hotspot_of(name: str) -> (f64, f64) {
+    match name {
+        "pointer" => (0.3, 0.04),
+        "bibata-pointer" => (10.0 / 24.0, 1.0 / 24.0),
+        "bibata-grab" => (13.0 / 24.0, 7.0 / 24.0),
+        "text" | "bibata-text" => (0.5, 0.5),
+        _ => (0.04, 0.04),
+    }
+}
+
+pub fn build_cursor_mask(shape: sf_core.CursorShape, size: u64) -> Vec<u8> {
+    let out = Vec.filled<u8>(size * size, 0)
+    if size == 0 { return out }
+    let bases: Vec<str> = match shape {
+        .Pointer => [POINTER_ART, BIBATA_POINTER_ART],
+        .Grab | .Grabbing => [POINTER_ART, BIBATA_POINTER_ART, BIBATA_GRAB_ART],
+        .Text | .Crosshair => [TEXT_ART, BIBATA_TEXT_ART],
+        _ => [ARROW_ART, BIBATA_ARROW_ART],
+    }
+    for art in bases {
+        for y in 0..size {
+            let sy = (y * 16) / size
+            if sy > 15 { sy = 15 }
+            for x in 0..size {
+                let sx = (x * 16) / size
+                if sx > 15 { sx = 15 }
+                let v = art_at(art, 16, sx, sy)
+                let gv = if v > 0 { v.to_u8() } else { 0 }
+                let idx = y * size + x
+                if gv > out[idx] { out[idx] = gv }
+            }
+        }
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+priv struct TplPt {
+    x: i32,
+    y: i32,
+    v: f32,
+}
+
+@derive(Eq)
+priv struct Template {
+    shape: sf_core.CursorShape,
+    name: str,
+    width: u64,
+    height: u64,
+    scale: f64,
+    pts: Vec<TplPt>,
+    sub_pts: Vec<TplPt>,
+    tvar: f64,
+    sub_var: f64,
+    hotspot_x: f64,
+    hotspot_y: f64,
+    bank_index: Option<u64>,
+    is_default_arrow: bool,
+}
+
+priv fn weigh_points(mut pts: Vec<TplPt>) -> f64 {
+    if pts.is_empty() { return 0.0 }
+    let sum = 0.0
+    for p in pts { sum = sum + p.v.to_f64() }
+    let mean = sum / pts.len().to_f64()
+    let tvar = 0.0
+    for p in pts {
+        let d = p.v.to_f64() - mean
+        tvar = tvar + d * d
+    }
+    let inv = if tvar > 1e-6 { 1.0 / tvar.sqrt() } else { 0.0 }
+    for p in mut pts {
+        p.v = ((p.v.to_f64() - mean) * inv).to_f32()
+    }
+    tvar
+}
+
+priv fn center_range(i: u64, src: u64, dst: u64) -> (u64, u64) {
+    let span = 2.0 * src.to_f64()
+    let lo_f = ((i.to_f64() * span / dst.to_f64() - 1.0) / 2.0).ceil()
+    let lo = std.f64.clamp(lo_f, 0.0, src.to_f64()).to_u64()
+    let hi_f = (((i + 1).to_f64() * span / dst.to_f64() - 1.0) / 2.0).ceil()
+    let hi = std.f64.clamp(hi_f, lo.to_f64(), src.to_f64()).to_u64()
+    (lo, hi)
+}
+
+priv fn build_art_template(shape: sf_core.CursorShape, name: str, art: str, dim: u64, s: f64) -> Template {
+    let sz_raw = (16.0 * s).round().to_u64()
+    let size = if sz_raw < 8 { 8 } else { sz_raw }
+    let raw: Vec<TplPt> = []
+    for y in 0..size {
+    let (y0, y1): (u64, u64) = if dim > 16 { center_range(y, dim, size) } else { (0, 0) }
+        for x in 0..size {
+            let has = false
+            let val: f32 = 0.0
+            if dim > 16 {
+                let (x0, x1) = center_range(x, dim, size)
+                let total = 0.0
+                let opaque: u64 = 0
+                let cells: u64 = 0
+                for sy in y0..y1 {
+                    for sx in x0..x1 {
+                        cells += 1
+                        let v = art_at(art, dim, sx, sy)
+                        if v >= 0 {
+                            total = total + v.to_f64()
+                            opaque += 1
+                        }
+                    }
+                }
+                if cells > 0 && opaque * 3 >= cells {
+                    has = true
+                    val = (total / opaque.to_f64()).to_f32()
+                }
+            } else {
+                let sx = (x * dim) / size
+                if sx >= dim { sx = dim - 1 }
+                let sy = (y * dim) / size
+                if sy >= dim { sy = dim - 1 }
+                let v = art_at(art, dim, sx, sy)
+                if v >= 0 {
+                    has = true
+                    val = v.to_f32()
+                }
+            }
+            if has {
+                raw.push(TplPt { x: x.to_i32(), y: y.to_i32(), v: val })
+            }
+        }
+    }
+    let stride = raw.len() / 16
+    if stride < 1 { stride = 1 }
+    let sub: Vec<TplPt> = []
+    for i in 0..raw.len() {
+        if i % stride == 0 { sub.push(raw[i]) }
+    }
+    let sub_var = weigh_points(mut sub)
+    let tvar = weigh_points(mut raw)
+    let (hx, hy) = hotspot_of(name)
+    Template {
+        shape, name: name.clone(), width: size, height: size, scale: s,
+        pts: raw, sub_pts: sub, tvar, sub_var,
+        hotspot_x: hx, hotspot_y: hy, bank_index: .None,
+        is_default_arrow: shape == sf_core.CursorShape.Arrow,
+    }
+}
+
+priv fn builtin_templates() -> Vec<Template> {
+    let all: Vec<Template> = Vec.with_capacity(21)
+    let scales: [f64; 3] = [0.75, 1.0, 1.6]
+    let arts16: [(sf_core.CursorShape, str, str); 4] = [
+        (sf_core.CursorShape.Arrow, "arrow", ARROW_ART),
+        (sf_core.CursorShape.Pointer, "pointer", POINTER_ART),
+        (sf_core.CursorShape.Text, "text", TEXT_ART),
+        (sf_core.CursorShape.Arrow, "bibata-arrow", BIBATA_ARROW_ART),
+    ]
+    for a in arts16 {
+        for s in scales {
+            all.push(build_art_template(a.0, a.1, a.2, 16, s))
+        }
+    }
+    let arts24: [(sf_core.CursorShape, str, str); 3] = [
+        (sf_core.CursorShape.Pointer, "bibata-pointer", BIBATA_POINTER_24_ART),
+        (sf_core.CursorShape.Text, "bibata-text", BIBATA_TEXT_24_ART),
+        (sf_core.CursorShape.Grab, "bibata-grab", BIBATA_GRAB_24_ART),
+    ]
+    for s in scales {
+        for a in arts24 {
+            all.push(build_art_template(a.0, a.1, a.2, 24, s))
+        }
+    }
+    all
+}
+
+priv fn to_gray_into(data: Vec<u8>, width: u64, height: u64, max_width: u64, mut out: GrayFrame) {
+    if width == 0 || height == 0 {
+        out.data.clear()
+        out.width = 0
+        out.height = 0
+        out.factor = 0
+        return
+    }
+    let mw = if max_width < 1 { 1 } else { max_width }
+    let factor = (width + mw - 1) / mw
+    if factor < 1 { factor = 1 }
+    let ww = width / factor
+    let wh = height / factor
+    out.width = ww
+    out.height = wh
+    out.factor = factor
+    let need = ww * wh
+    out.data.clear()
+    if out.data.len() < need {
+        out.data = Vec.filled<f32>(need, 0.0)
+    }
+    let full = data.len() >= width * height * 4
+    if factor == 1 && full {
+        for i in 0..need {
+            let at = i * 4
+            out.data[i] = 0.299 * data[at].to_f32() + 0.587 * data[at + 1].to_f32() + 0.114 * data[at + 2].to_f32()
+        }
+        return
+    }
+    for y in 0..wh {
+        for x in 0..ww {
+            let total = 0.0
+            let cnt: u64 = 0
+            for oy in 0..factor {
+                for ox in 0..factor {
+                    let sy = y * factor + oy
+                    let sx = x * factor + ox
+                    let at = (sy * width + sx) * 4
+                    if at + 2 < data.len() {
+                        total = total + 0.299 * data[at].to_f64() + 0.587 * data[at + 1].to_f64() + 0.114 * data[at + 2].to_f64()
+                    }
+                    cnt += 1
+                }
+            }
+            out.data[y * ww + x] = (total / cnt.to_f64()).to_f32()
+        }
+    }
+}
+
+priv fn inside_tpl(gray: GrayFrame, t: Template, left: i32, top: i32) -> bool {
+    left >= 0 && top >= 0 && left + t.width.to_i32() <= gray.width.to_i32() && top + t.height.to_i32() <= gray.height.to_i32()
+}
+
+priv fn ncc_over(gray: GrayFrame, left: i32, top: i32, pts: Vec<TplPt>, tvar: f64) -> f64 {
+    if pts.len() < 2 || tvar <= 1e-6 { return -1.0 }
+    let gw = gray.width
+    let fsum: f32 = 0.0
+    let fsum_sq: f32 = 0.0
+    let dot: f32 = 0.0
+    let lu = left.to_u64()
+    let tu = top.to_u64()
+    for p in pts {
+        let px = lu + p.x.to_u64()
+        let py = tu + p.y.to_u64()
+        let v = gray.data[py * gw + px]
+        fsum = fsum + v
+        fsum_sq = fsum_sq + v * v
+        dot = dot + v * p.v
+    }
+    let inv_n: f32 = 1.0 / pts.len().to_f32()
+    let fvar = fsum_sq - fsum * fsum * inv_n
+    if fvar <= 1e-6 { return -1.0 }
+    (dot / fvar.to_f64().sqrt().to_f32()).to_f64()
+}
+
+priv fn score_at(gray: GrayFrame, t: Template, left: i32, top: i32) -> f64 {
+    if inside_tpl(gray, t, left, top) { ncc_over(gray, left, top, t.pts, t.tvar) } else { -1.0 }
+}
+
+priv fn passes_coarse(gray: GrayFrame, t: Template, left: i32, top: i32) -> bool {
+    inside_tpl(gray, t, left, top) && (t.sub_var <= 1e-6 || ncc_over(gray, left, top, t.sub_pts, t.sub_var) >= 0.35)
+}
+
+@derive(Copy, Eq, Show)
+priv struct Center {
+    x: f64,
+    y: f64,
+}
+
+priv fn component_centers(prev: GrayFrame, cur: GrayFrame, opts: CursorVisionOptions, mut out: Vec<Center>) {
+    out.clear()
+    if prev.width != cur.width || prev.height != cur.height { return }
+    let w = cur.width
+    let h = cur.height
+    let n = w * h
+    let mask = Vec.filled<u8>(n, 0)
+    for i in 0..n {
+        if (cur.data[i] - prev.data[i]).abs() > opts.diff_threshold {
+            mask[i] = 1
+        }
+    }
+    let stack: Vec<u64> = []
+    let sized: Vec<(u64, Center)> = []
+    for start in 0..n {
+        if mask[start] != 1 { continue }
+        mask[start] = 2
+        stack.clear()
+        stack.push(((start / w) << 32) | (start % w))
+        let area: u64 = 0
+        let sx: u64 = 0
+        let sy: u64 = 0
+        while !stack.is_empty() {
+            let packed = stack.pop() ?? 0
+            let x = packed & 0xffffffff
+            let y = packed >> 32
+            let idx = y * w + x
+            area += 1
+            sx += x
+            sy += y
+            if area > n / 4 { break }
+            if x > 0 && mask[idx - 1] == 1 { mask[idx - 1] = 2; stack.push((y << 32) | (x - 1)) }
+            if x + 1 < w && mask[idx + 1] == 1 { mask[idx + 1] = 2; stack.push((y << 32) | (x + 1)) }
+            if y > 0 && mask[idx - w] == 1 { mask[idx - w] = 2; stack.push(((y - 1) << 32) | x) }
+            if y + 1 < h && mask[idx + w] == 1 { mask[idx + w] = 2; stack.push(((y + 1) << 32) | x) }
+        }
+        if area >= opts.min_area {
+            sized.push((area, Center { x: sx.to_f64() / area.to_f64(), y: sy.to_f64() / area.to_f64() }))
+        }
+    }
+    sized.sort_by { (a: (u64, Center), b: (u64, Center)) -> Ordering =>
+        if a.0 > b.0 { Ordering.Less } else if a.0 < b.0 { Ordering.Greater } else { Ordering.Equal }
+    }
+    let lim = if sized.len() < opts.max_candidates { sized.len() } else { opts.max_candidates }
+    for i in 0..lim { out.push(sized[i].1) }
+}
+
+priv fn coarse_centers_into(gray: GrayFrame, tpls: Vec<Template>, mut out: Vec<Center>) {
+    let raw: Vec<Center> = []
+    for t in tpls {
+        if t.scale != 1.0 { continue }
+        let max_top = gray.height.to_i32() - t.height.to_i32()
+        let max_left = gray.width.to_i32() - t.width.to_i32()
+        let best = 0.25
+        let found = false
+        let bc = Center { x: 0.0, y: 0.0 }
+        let top: i32 = 0
+        while top <= max_top {
+            let left: i32 = 0
+            while left <= max_left {
+                let sc = ncc_over(gray, left, top, t.sub_pts, t.sub_var)
+                if sc > best {
+                    best = sc
+                    found = true
+                    bc = Center { x: left.to_f64() + t.width.to_f64() * 0.5, y: top.to_f64() + t.height.to_f64() * 0.5 }
+                }
+                left += 4
+            }
+            top += 4
+        }
+        if found { raw.push(bc) }
+    }
+    let added: u64 = 0
+    for c in raw {
+        if added >= 12 { break }
+        let close = for k in out {
+            let dx = k.x - c.x
+            let dy = k.y - c.y
+            if dx * dx + dy * dy <= 36.0 { break true }
+        } else { false }
+        if !close {
+            out.push(c)
+            added += 1
+        }
+    }
+}
+
+priv fn search_templates(gray: GrayFrame, centers: Vec<Center>, radius: i32, tpls: Vec<Template>) -> Option<CursorDetection> {
+    if centers.is_empty() || tpls.is_empty() { return .None }
+    let has_best = false
+    let best_sc = std.f64.NEG_INFINITY
+    let best_ti: u64 = 0
+    let best_l: i32 = 0
+    let best_t: i32 = 0
+
+    for ti in 0..tpls.len() {
+        let t = tpls[ti]
+        let priority = t.is_default_arrow
+        let step: i32 = if priority { 1 } else { 2 }
+        for c in centers {
+            let bl = (c.x - t.width.to_f64() * 0.5).round().to_i32()
+            let bt = (c.y - t.height.to_f64() * 0.5).round().to_i32()
+            let oy = -radius
+            while oy <= radius {
+                let ox = -radius
+                while ox <= radius {
+                    let left = bl + ox
+                    let top = bt + oy
+                    if priority || passes_coarse(gray, t, left, top) {
+                        let sc = score_at(gray, t, left, top)
+                        if !has_best || sc > best_sc {
+                            has_best = true
+                            best_sc = sc
+                            best_ti = ti
+                            best_l = left
+                            best_t = top
+                        }
+                    }
+                    ox += step
+                }
+                oy += step
+            }
+        }
+        if has_best && best_sc >= 0.98 { break }
+    }
+    if !has_best { return .None }
+    let wt = tpls[best_ti]
+    let base_l = best_l
+    let base_t = best_t
+    let oy: i32 = -2
+    while oy <= 2 {
+        let ox: i32 = -2
+        while ox <= 2 {
+            let left = base_l + ox
+            let top = base_t + oy
+            let sc = score_at(gray, wt, left, top)
+            if sc > best_sc {
+                best_sc = sc
+                best_l = left
+                best_t = top
+            }
+            ox += 1
+        }
+        oy += 1
+    }
+    let det_x = (best_l.to_f64() + wt.hotspot_x * wt.width.to_f64()) / gray.width.to_f64()
+    let det_y = (best_t.to_f64() + wt.hotspot_y * wt.height.to_f64()) / gray.height.to_f64()
+    let conf = if best_sc > 0.0 { best_sc } else { 0.0 }
+    .Some(CursorDetection {
+        x: det_x, y: det_y,
+        shape: wt.shape,
+        confidence: conf,
+        scale: wt.scale,
+        hotspot_x: wt.hotspot_x,
+        hotspot_y: wt.hotspot_y,
+        template_name: wt.name.clone(),
+        bank_index: match wt.bank_index { .Some(i) => .Some(i.to_u32()), .None => .None },
+        width_px: wt.width.to_f64(),
+        height_px: wt.height.to_f64(),
+    })
+}
+
+pub fn detect_cursor(frame: Frame, previous: Option<Frame>, options: CursorVisionOptions) -> Option<CursorDetection> {
+    let cur = GrayFrame.default()
+    to_gray_into(frame.data, frame.width, frame.height, options.max_width, mut cur)
+    if cur.width < 32 || cur.height < 32 { return .None }
+    let centers: Vec<Center> = []
+    if previous is .Some(pf) {
+        let prev = GrayFrame.default()
+        to_gray_into(pf.data, pf.width, pf.height, options.max_width, mut prev)
+        component_centers(prev, cur, options, mut centers)
+    }
+    let tpls = builtin_templates()
+    if centers.is_empty() {
+        coarse_centers_into(cur, tpls, mut centers)
+    }
+    let .Some(det) = search_templates(cur, centers, options.search_radius, tpls) else { return .None }
+    if det.confidence >= options.min_confidence { .Some(det) } else { .None }
+}
+
+pub struct CursorDetector {
+    priv prev_gray: GrayFrame,
+    priv gray: GrayFrame,
+    priv last: Option<CursorDetection>,
+    priv max_width: u64,
+    priv min_confidence: f64,
+    priv misses: u64,
+    priv tpls: Vec<Template>,
+}
+
+pub fn CursorDetector.new(options: CursorVisionOptions) -> CursorDetector {
+    CursorDetector {
+        prev_gray: GrayFrame.default(),
+        gray: GrayFrame.default(),
+        last: .None,
+        max_width: options.max_width,
+        min_confidence: options.min_confidence,
+        misses: 0,
+        tpls: builtin_templates(),
+    }
+}
+
+pub fn CursorDetector.detect(mut d: CursorDetector, frame: Frame) -> Option<CursorDetection> {
+    let tmp = d.prev_gray.clone()
+    d.prev_gray = d.gray.clone()
+    d.gray = tmp
+    to_gray_into(frame.data, frame.width, frame.height, d.max_width, mut d.gray)
+    if d.gray.width < 32 || d.gray.height < 32 {
+        let tmp2 = d.prev_gray.clone()
+        d.prev_gray = d.gray.clone()
+        d.gray = tmp2
+        return .None
+    }
+    let centers: Vec<Center> = []
+    if d.prev_gray.width == d.gray.width && d.prev_gray.height == d.gray.height {
+        component_centers(d.prev_gray, d.gray, CursorVisionOptions.default(), mut centers)
+    }
+    if d.last is .Some(ld) {
+        centers.push(Center { x: ld.x * d.gray.width.to_f64(), y: ld.y * d.gray.height.to_f64() })
+    }
+    if d.last.is_none() || centers.is_empty() {
+        coarse_centers_into(d.gray, d.tpls, mut centers)
+    }
+    let found = search_templates(d.gray, centers, 12, d.tpls)
+    match found {
+        .Some(det) if det.confidence >= d.min_confidence => {
+            d.misses = 0
+            d.last = .Some(det.clone())
+            .Some(det)
+        }
+        _ => match d.last {
+            .Some(ld) if d.misses < 45 => {
+                d.misses += 1
+                .Some(ld.clone())
+            }
+            _ => .None,
+        },
+    }
+}

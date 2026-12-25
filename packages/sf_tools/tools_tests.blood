@@ -1,0 +1,16 @@
+namespace sf_tools
+
+test "parse_verify_quick accepts empty and --quick and rejects unknown" {
+    assert parse_verify_quick([]) == .Ok(false)
+    assert parse_verify_quick(["--quick"]) == .Ok(true)
+    assert parse_verify_quick(["--fast"]).is_err()
+}
+
+test "pre-push hook and Blood CI pipelines are committed" {
+    provide { std.sys.Host } {
+        assert std.sys.Fs.exists(".githooks/pre-push")?
+        assert std.sys.Fs.exists(".github/workflows/ci.yml")?
+        assert std.sys.Fs.exists(".github/workflows/release.yml")?
+        assert std.sys.Fs.exists("workspace.blood")?
+    }
+}

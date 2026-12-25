@@ -1,0 +1,108 @@
+namespace sf_app
+
+priv fn parse_size_arg(raw: str) -> (u32, u32) {
+    let idx: Option<u64> = try {
+        Option.Some(raw.find("x")?)
+    } catch {
+        std.NotFound => Option.None,
+    }
+    let .Some(pos) = idx else {
+        return (1280, 800)
+    }
+    let w = (try { std.num.parse_u64(raw[0..pos].trim())? } catch { std.Malformed { .. } | std.Overflow { .. } => 1280 }).to_u32()
+    let h = (try { std.num.parse_u64(raw[(pos + 1)..raw.len()].trim())? } catch { std.Malformed { .. } | std.Overflow { .. } => 800 }).to_u32()
+    (if w == 0 { 1280 } else { w }, if h == 0 { 800 } else { h })
+}
+
+priv fn flag_value(args: [str], name: str) -> Option<str> {
+    let i: u64 = 0
+    let prefix = "$name="
+    while i < args.len() {
+        let tok = args[i]
+        if tok == name && i + 1 < args.len() {
+            return .Some(args[i + 1].clone())
+        }
+        if tok.starts_with(prefix) {
+            return .Some(tok[prefix.len()..tok.len()].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn has_flag(args: [str], name: str) -> bool {
+    for tok in args {
+        if tok == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn write_stdout_text(text: str) needs { std.sys.Stdio } {
+    if text.is_empty() {
+        return
+    }
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str(text))?
+    } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("Warning: could not write stdout"),
+    }
+}
+
+priv fn write_stderr_text(text: str) needs { std.sys.Stdio } {
+    if text.is_empty() {
+        return
+    }
+    if text.ends_with("\n") {
+        std.sys.Stdio.eprintln(text[0..(text.len() - 1)].clone())
+    } else {
+        std.sys.Stdio.eprintln(text)
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, sf_media.FfRaw, sf_render.GpuRaw, sf_io.CapRaw, sf_io.InputRaw, sf_app.ui.WinRaw } {
+        let args = std.os.args()
+        if !should_run_cli(args) {
+            if flag_value(args, "--tree") is .Some(out_path) {
+                return sf_app.ui.run_tree(out_path, has_flag(args, "--settle"))
+            }
+            if flag_value(args, "--snap") is .Some(out_path) {
+                let at_s: f64 = match flag_value(args, "--at") {
+                    .Some(raw) => try { std.num.parse_f64(raw)? } catch { std.Malformed { .. } => 0.0 },
+                    .None => 0.0,
+                }
+                let (w, h): (u32, u32) = match flag_value(args, "--size") {
+                    .Some(raw) => parse_size_arg(raw),
+                    .None => (1280u32, 800u32),
+                }
+                return sf_app.ui.run_snap(out_path, at_s, w, h)
+            }
+            if flag_value(args, "--script") is .Some(script_path) {
+                let frames: u32 = match flag_value(args, "--frames") {
+                    .Some(raw) => (try { std.num.parse_u64(raw)? } catch { std.Malformed { .. } | std.Overflow { .. } => 60 }).to_u32(),
+                    .None => 60,
+                }
+                let every: u32 = match flag_value(args, "--every") {
+                    .Some(raw) => (try { std.num.parse_u64(raw)? } catch { std.Malformed { .. } | std.Overflow { .. } => 6 }).to_u32(),
+                    .None => 6,
+                }
+                let strip_path = flag_value(args, "--strip") ?? "/tmp/strip.png"
+                return sf_app.ui.run_script(script_path, frames, every, strip_path)
+            }
+            let open_project: Option<str> = .None
+            for tok in args {
+                if !tok.starts_with("-") {
+                    open_project = .Some(tok.clone())
+                    break
+                }
+            }
+            return sf_app.ui.launch_gui(open_project)
+        }
+        let run = run_cli(args)
+        write_stdout_text(run.stdout)
+        write_stderr_text(run.stderr)
+        run.code
+    }
+}

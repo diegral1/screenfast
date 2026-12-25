@@ -1,0 +1,634 @@
+namespace sf_core
+
+// -- golden comparison helpers ----------------------------------------------------------------
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    let z: u8 = '0'
+    let n: u8 = '9'
+    b >= z && b <= n
+}
+
+priv fn is_ascii_hex(b: u8) -> bool {
+    let z: u8 = '0'
+    let n: u8 = '9'
+    let a: u8 = 'a'
+    let f: u8 = 'f'
+    let aa: u8 = 'A'
+    let ff: u8 = 'F'
+    (b >= z && b <= n) ||
+    (b >= a && b <= f) ||
+    (b >= aa && b <= ff)
+}
+
+priv fn is_uuid_text(text: str) -> bool {
+    if text.len() != 36 {
+        return false
+    }
+    let dash: u8 = '-'
+    for i in 0..36 {
+        let b = text.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if b != dash {
+                return false
+            }
+        } else {
+            if !is_ascii_hex(b) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn is_iso8601_text(text: str) -> bool {
+    let z_ch: u8 = 'Z'
+    let dash: u8 = '-'
+    let t_ch: u8 = 'T'
+    let colon: u8 = ':'
+    let dot: u8 = '.'
+    if text.len() != 24 || text.byte(23) != z_ch {
+        return false
+    }
+    for i in 0..23 {
+        let b = text.byte(i)
+        if i == 4 || i == 7 {
+            if b != dash { return false }
+        } else if i == 10 {
+            if b != t_ch { return false }
+        } else if i == 13 || i == 16 {
+            if b != colon { return false }
+        } else if i == 19 {
+            if b != dot { return false }
+        } else {
+            if !is_ascii_digit(b) { return false }
+        }
+    }
+    true
+}
+
+priv fn scrub_value(move v: std.json.Value) -> std.json.Value {
+    match v {
+        .Str { value } => {
+            if is_uuid_text(value) {
+                std.json.Value.Str { value: "<uuid>" }
+            } else if is_iso8601_text(value) {
+                std.json.Value.Str { value: "<timestamp>" }
+            } else {
+                std.json.Value.Str { value: value.clone() }
+            }
+        }
+        .List { items } => {
+            let out: buf<std.json.Value> = std.buf.new()
+            for item in std.buf.view_of(items) {
+                let s = scrub_value(move item.clone())
+                std.buf.push(mut out, move s)
+            }
+            std.json.Value.List { items: out }
+        }
+        .Object { keys, values } => {
+            let out_keys: buf<str> = std.buf.new()
+            let out_vals: buf<std.json.Value> = std.buf.new()
+            let ks = std.buf.view_of(keys)
+            let vs = std.buf.view_of(values)
+            for i in 0..ks.len() {
+                let k = ks[i].clone()
+                let val = vs[i].clone()
+                if k == "version" && val.is_number() {
+                    std.buf.push(mut out_keys, move k)
+                    std.buf.push(mut out_vals, std.json.Value.from_u64(PROJECT_VERSION.to_u64()))
+                } else {
+                    let s = scrub_value(move val)
+                    std.buf.push(mut out_keys, move k)
+                    std.buf.push(mut out_vals, move s)
+                }
+            }
+            std.json.Value.Object { keys: out_keys, values: out_vals }
+        }
+        other => other.clone(),
+    }
+}
+
+priv fn obj_lookup(keys: [str], values: [std.json.Value], want: str) -> Option<view std.json.Value> {
+    for i in 0..keys.len() {
+        if keys[i] == want {
+            return .Some(values[i])
+        }
+    }
+    .None
+}
+
+priv fn compare_json(actual: std.json.Value, expected: std.json.Value, path: str, tol: f64) needs { std.test.Asserts } {
+    match (actual, expected) {
+        (.Number { value: a }, .Number { value: e }) => {
+            let xa = std.num.parse_f64(a.text) ?? 0.0
+            let xe = std.num.parse_f64(e.text) ?? 0.0
+            let limit = if tol > 0.0 { tol } else { 1e-6 }
+            if (xa - xe).abs() > limit {
+                std.r#test.fail_msg("$path: number mismatch $xa != $xe")
+            }
+        }
+        (.List { items: a }, .List { items: e }) => {
+            let av = std.buf.view_of(a)
+            let ev = std.buf.view_of(e)
+            if av.len() != ev.len() {
+                std.r#test.fail_msg("$path: array length ${av.len()} != ${ev.len()}")
+            }
+            for i in 0..av.len() {
+                compare_json(av[i].clone(), ev[i].clone(), "$path[$i]", tol)
+            }
+        }
+        (.Object { keys: ak, values: av }, .Object { keys: ek, values: ev }) => {
+            let aks = std.buf.view_of(ak)
+            let avs = std.buf.view_of(av)
+            let eks = std.buf.view_of(ek)
+            let evs = std.buf.view_of(ev)
+            for i in 0..aks.len() {
+                let k = aks[i]
+                let x = avs[i].clone()
+                match obj_lookup(eks, evs, k) {
+                    .Some(y) => compare_json(x, y.clone(), "$path.$k", tol),
+                    .None => {
+                        if !x.is_null() {
+                            std.r#test.fail_msg("$path.$k: unexpected ${x.encode()}")
+                        }
+                    }
+                }
+            }
+            for i in 0..eks.len() {
+                let k = eks[i]
+                let y = evs[i].clone()
+                if obj_lookup(aks, avs, k).is_none() {
+                    if !y.is_null() {
+                        std.r#test.fail_msg("$path.$k: missing ${y.encode()}")
+                    }
+                }
+            }
+        }
+        (a, e) => {
+            if a != e {
+                std.r#test.fail_msg("$path: ${a.encode()} != ${e.encode()}")
+            }
+        }
+    }
+}
+
+priv fn assert_json_eq(actual: std.json.Value, expected: std.json.Value, path: str) needs { std.test.Asserts } {
+    compare_json(scrub_value(move actual.clone()), scrub_value(move expected.clone()), path, 1e-6)
+}
+
+priv fn assert_json_close(actual: std.json.Value, expected: std.json.Value, path: str) needs { std.test.Asserts } {
+    compare_json(actual, expected, path, 1e-6)
+}
+
+priv fn find_case(arr: std.json.Value, name: str) -> std.json.Value fails { NotFound } {
+    for i in 0..arr.len() {
+        let item = arr.at(i)?
+        let n = item.get("name")?
+        if n.as_str() == .Some(name.clone()) {
+            return item
+        }
+    }
+    fail NotFound {}
+}
+
+priv fn make_test_clip(base: Clip, id: str, start: f64, media: str) -> Clip {
+    let c = base.clone()
+    c.id = id.clone()
+    c.name = id.clone()
+    c.start = start
+    c.duration = 10.0
+    c.source_in = 0.0
+    c.media_id = .Some(media.clone())
+    c.transform.radius = 0.0
+    c.fade_in = 0.0
+    c.fade_out = 0.0
+    c.effects = ClipEffects.default()
+    c
+}
+
+priv fn two_clips() -> Project {
+    let demo = create_demo_project()
+    let base = demo.find_clip("clip-screen") ?? Clip.default()
+    let project = Project.blank("project", "Project")
+    project.created_at = "2026-01-01T00:00:00.000Z"
+    project.updated_at = "2026-01-01T00:00:00.000Z"
+    project.background = Background {
+        kind: BackgroundType.Gradient,
+        from: "#000000",
+        to: "#111111",
+        angle: 0.0,
+        url: .None,
+        blur: 0.0,
+        gradient: .None,
+        preset: .None,
+        asset_id: .None,
+        duration: .None,
+        padding: .None,
+        extra: Map.new(),
+    }
+    let track = create_track(TrackKind.Video, 1, .Some("track-screen"))
+    track.name = "track-screen"
+    track.clips = [
+        make_test_clip(base, "clip-a", 0.0, "asset-a"),
+        make_test_clip(base, "clip-b", 10.0, "asset-b"),
+    ]
+    project.tracks = [track]
+    project
+}
+
+priv fn run_golden_op(name: str) -> Project needs { std.test.Asserts } {
+    let demo = create_demo_project()
+    match name {
+        "splitClip" => split_clip(demo, "clip-screen", 10.0),
+        "trimClip/start" => trim_clip(demo, "clip-screen", TrimEdge.Start, 5.0),
+        "setClipFades" => set_clip_fades(demo, "clip-screen", ClipFades { fade_in: .Some(0.4), fade_out: .Some(0.8) }),
+        "setClipTransform" => set_clip_transform(demo, "clip-screen", TransformPatch {
+            x: .Some(120.0),
+            y: .Some(40.0),
+            width: .Some(800.0),
+            height: .Some(600.0),
+            scale: .Some(1.4),
+            rotation: .Some(12.0),
+            opacity: .Some(0.6),
+            radius: .Some(24.0),
+        }),
+        "setClipVolume" => set_clip_volume(demo, "clip-mic", 0.35),
+        "updateClip/keyframes" => {
+            let keys = ClipKeyframes {
+                scale: .Some([
+                    Keyframe { time: 0.0, value: 1.0, easing: .None },
+                    Keyframe { time: 10.0, value: 1.4, easing: .Some(Easing.EaseInOut) },
+                    Keyframe { time: 20.0, value: 1.1, easing: .None },
+                ]),
+                x: .None,
+                y: .None,
+            }
+            let patch = ClipPatch.default()
+            patch.keyframes = .Some(keys)
+            update_clip(demo, "clip-screen", patch)
+        }
+        "moveClip" => move_clip(demo, "clip-webcam", "track-screen", 3.0),
+        "updateTrack" => update_track(demo, "track-mic", TrackPatch { name: .None, muted: .Some(true), locked: .Some(true) }),
+        "addTrack" => add_track(demo, TrackKind.Video, .None),
+        "addCrossfade" => add_crossfade(two_clips(), "track-screen", "clip-a", "clip-b", 0.5),
+        "removeCrossfade" => {
+            let with = add_crossfade(two_clips(), "track-screen", "clip-a", "clip-b", 0.5)
+            remove_crossfade(with, "clip-b")
+        }
+        "rippleDelete" => ripple_delete(two_clips(), "clip-a"),
+        "duplicateClip" => duplicate_clip(demo, "clip-screen"),
+        other => {
+            std.r#test.fail_msg("no driver for op $other")
+            demo
+        }
+    }
+}
+
+// -- golden fixtures --------------------------------------------------------------------------
+
+test "golden state-ops all 13 cases match fixtures" {
+    let raw = provide { std.sys.Host } { std.sys.Fs.read_text("fixtures/golden/state-ops.json")? }
+    let fixtures = std.json.Value.parse(raw)?
+    assert fixtures.len() == 13
+    for i in 0..fixtures.len() {
+        let fixture = fixtures.at(i)?
+        let name = fixture.get("name")?.as_str() ?? ""
+        let expected = fixture.get("output")?
+        let result_proj = run_golden_op(name)
+        let actual = encode_project_value(result_proj)
+        assert_json_eq(actual, expected, name)
+    }
+}
+
+test "golden state-migrations all 5 cases match fixtures" {
+    let raw = provide { std.sys.Host } { std.sys.Fs.read_text("fixtures/golden/state-migrations.json")? }
+    let fixtures = std.json.Value.parse(raw)?
+    assert fixtures.len() == 5
+
+    // 1. legacy
+    let legacy_fx = find_case(fixtures, "legacy")?
+    let legacy_in = legacy_fx.get("input")?.get("project")?
+    let ver = project_version(legacy_in) ?? 99
+    let migrated = migrate_project(legacy_in)?
+    let out_keys: buf<str> = std.buf.new()
+    let out_vals: buf<std.json.Value> = std.buf.new()
+    std.buf.push(mut out_keys, "version")
+    std.buf.push(mut out_vals, std.json.Value.from_u64(ver.to_u64()))
+    std.buf.push(mut out_keys, "project")
+    std.buf.push(mut out_vals, encode_project_value(migrated))
+    let legacy_actual = std.json.Value.Object { keys: out_keys, values: out_vals }
+    assert_json_eq(legacy_actual, legacy_fx.get("output")?, "legacy")
+
+    // 2. cursorSettings
+    let cs_fx = find_case(fixtures, "cursorSettings")?
+    let cs_proj = migrate_project(cs_fx.get("input")?.get("project")?)?
+    assert_json_eq(encode_project_value(cs_proj), cs_fx.get("output")?, "cursorSettings")
+
+    // 3. unsortedClips
+    let uc_fx = find_case(fixtures, "unsortedClips")?
+    let uc_proj = migrate_project(uc_fx.get("input")?.get("project")?)?
+    assert_json_eq(encode_project_value(uc_proj), uc_fx.get("output")?, "unsortedClips")
+
+    // 4. json
+    let json_fx = find_case(fixtures, "json")?
+    let json_str = json_fx.get("input")?.get("json")?.as_str() ?? ""
+    let json_proj = migrate_project_json(json_str)?
+    assert_json_eq(encode_project_value(json_proj), json_fx.get("output")?, "json")
+
+    // 5. errors
+    let err_fx = find_case(fixtures, "errors")?
+    let err_out = err_fx.get("output")?
+    let future_err = try migrate_project(std.json.Value.parse(r#"{"version":3}"#)?)
+    let damaged_err = try migrate_project(std.json.Value.parse(r#"{"version":-1}"#)?)
+    let bad_json_err = try migrate_project_json("{ nope")
+    assert future_err.is_err()
+    assert damaged_err.is_err()
+    assert bad_json_err.is_err()
+    let f_msg = match future_err { .Err(e) => e.message(), .Ok(_) => "" }
+    let d_msg = match damaged_err { .Err(e) => e.message(), .Ok(_) => "" }
+    let j_msg = match bad_json_err { .Err(e) => e.message(), .Ok(_) => "" }
+    assert f_msg == (err_out.get("futureError")?.as_str() ?? "")
+    assert d_msg == (err_out.get("damagedError")?.as_str() ?? "")
+    assert j_msg == (err_out.get("jsonError")?.as_str() ?? "")
+}
+
+test "schema json roundtrip preserves all ops outputs and unknown extra fields" {
+    let ops_raw = provide { std.sys.Host } { std.sys.Fs.read_text("fixtures/golden/state-ops.json")? }
+    let ops_fx = std.json.Value.parse(ops_raw)?
+    for i in 0..ops_fx.len() {
+        let item = ops_fx.at(i)?
+        let name = item.get("name")?.as_str() ?? "unnamed"
+        let expected = item.get("output")?
+        let proj = decode_project_value(expected)?
+        let encoded = encode_project_value(proj)
+        assert_json_close(encoded, expected, name)
+        let reparsed = decode_project_value(encoded)?
+        assert reparsed == proj
+    }
+
+    let mig_raw = provide { std.sys.Host } { std.sys.Fs.read_text("fixtures/golden/state-migrations.json")? }
+    let mig_fx = std.json.Value.parse(mig_raw)?
+    let legacy = find_case(mig_fx, "legacy")?
+    let raw_proj = legacy.get("input")?.get("project")?
+    let proj = decode_project_value(raw_proj)?
+    assert proj.extra.get_cloned("customField") == .Some(std.json.Value.Str { value: "kept" })
+    let vclip = proj.find_clip("video-clip") ?? Clip.default()
+    assert vclip.extra.get_cloned("customClipField") == .Some(std.json.Value.from_u64(42))
+
+    let actual = encode_project_value(proj)
+    assert actual.get("customField")? == std.json.Value.Str { value: "kept" }
+    assert actual.get("tracks")?.at(1)?.get("clips")?.at(0)?.get("customClipField")? == std.json.Value.from_u64(42)
+
+    let resaved = decode_project_value(actual)?
+    assert_json_close(encode_project_value(resaved), actual, "legacy-resaved")
+    assert PROJECT_VERSION == 2
+}
+
+// -- demo, time, history, store ---------------------------------------------------------------
+
+test "create_demo_project matches expected stage layout" {
+    let demo = create_demo_project()
+    assert demo.id == "demo"
+    assert demo.version == PROJECT_VERSION
+    assert demo.canvas.width == 1920
+    assert demo.canvas.height == 1080
+    assert demo.canvas.fps == 60.0
+    assert demo.tracks.len() == 4
+    assert demo.tracks[0].id == "track-webcam"
+    assert demo.tracks[1].id == "track-screen"
+    assert demo.tracks[2].id == "track-mic"
+    assert demo.tracks[3].id == "track-system"
+    assert demo.tracks[3].muted
+    assert demo.duration() == 27.0
+
+    let cam = demo.find_clip("clip-webcam") ?? Clip.default()
+    assert cam.mask.is_some()
+    assert cam.shadow.is_some()
+    let screen = demo.find_clip("clip-screen") ?? Clip.default()
+    assert screen.effects.cursor
+}
+
+test "timeline_to_source and source_to_timeline are exact inverses" {
+    let demo = create_demo_project()
+    let trimmed = trim_clip(demo, "clip-screen", TrimEdge.Start, 5.0)
+    let c = trimmed.find_clip("clip-screen") ?? Clip.default()
+    assert c.start == 5.0
+    assert c.source_in == 5.0
+    assert timeline_to_source(c, 12.5) == 12.5
+    assert source_to_timeline(c, 12.5) == 12.5
+
+    let c2 = c.clone()
+    c2.start = 3.0
+    c2.source_in = 10.0
+    assert timeline_to_source(c2, 7.5) == 14.5
+    assert source_to_timeline(c2, 14.5) == 7.5
+}
+
+test "ops no-ops leave project unchanged and real edits update state" {
+    let demo = create_demo_project()
+    let next = set_clip_volume(demo, "clip-mic", 0.5)
+    assert (next.find_clip("clip-mic") ?? Clip.default()).volume == 0.5
+
+    assert set_clip_volume(demo, "clip-mic", 1.0) == demo
+    assert split_clip(demo, "clip-screen", 0.01) == demo
+    assert trim_clip(demo, "clip-screen", TrimEdge.End, 27.00001) == demo
+    assert move_clip(demo, "clip-screen", "track-screen", 0.0) == demo
+    assert remove_clip(demo, "missing") == demo
+
+    let patch = TransformPatch {
+        x: .None,
+        y: .None,
+        width: .Some(0.0),
+        height: .None,
+        scale: .Some(0.0),
+        rotation: .None,
+        opacity: .Some(2.0),
+        radius: .None,
+    }
+    let transformed = set_clip_transform(demo, "clip-screen", patch)
+    let tr = (transformed.find_clip("clip-screen") ?? Clip.default()).transform
+    assert tr.opacity == 1.0
+    assert tr.scale == 0.01
+    assert tr.width == 1.0
+
+    let video = add_track(demo, TrackKind.Video, .None)
+    assert video.tracks[0].kind == TrackKind.Video
+    assert video.tracks[0].name == "Video 3"
+    let audio = add_track(demo, TrackKind.Audio, .None)
+    let last_t = audio.tracks[audio.tracks.len() - 1]
+    assert last_t.kind == TrackKind.Audio
+    assert last_t.name == "Audio 3"
+}
+
+test "history supports undo redo cap 100 and nested transactions" {
+    let h = History.new()
+    let current = Project.blank("p", "A")
+    h.record("Rename", Project.blank("p", "Start"))
+    assert h.can_undo()
+    assert h.undo(mut current)
+    assert current.name == "Start"
+    assert h.can_redo()
+    assert h.redo(mut current)
+    assert current.name == "A"
+
+    // Nested transactions
+    let base = Project.blank("p", "Start")
+    let tx_cur = Project.blank("p", "A")
+    h.begin("Drag", base)
+    h.begin("Nested", base)
+    assert h.in_transaction()
+    assert !h.commit(tx_cur)
+    assert h.in_transaction()
+    assert h.commit(tx_cur)
+    assert !h.in_transaction()
+    assert h.undo(mut tx_cur)
+    assert tx_cur.name == "Start"
+
+    // Cancel transaction
+    h.begin("Drag", base)
+    let cancelled = h.cancel()
+    assert cancelled == .Some(base.clone())
+    assert !h.in_transaction()
+
+    // Undo inside transaction cancels gesture
+    let h2 = History.new()
+    let cur2 = Project.blank("p", "A")
+    h2.begin("Drag", base)
+    assert h2.undo(mut cur2)
+    assert cur2.name == "Start"
+    assert !h2.in_transaction()
+    assert !h2.can_undo()
+    assert !h2.redo(mut cur2)
+
+    // Cap at HISTORY_LIMIT (100)
+    let h3 = History.new()
+    for i in 0..(HISTORY_LIMIT + 7) {
+        h3.record("Edit", Project.blank("p", "Name $i"))
+    }
+    assert h3.len() == HISTORY_LIMIT
+
+    h3.begin("Drag", base)
+    h3.clear()
+    assert h3.is_empty()
+    assert !h3.can_undo()
+    assert !h3.can_redo()
+    assert !h3.in_transaction()
+}
+
+test "store execute noop skip nested transactions replace and subscriptions" {
+    let s = Store.new(Project.blank("p", "Untitled"))
+    let v0 = s.version()
+    assert !s.execute("Noop") { mut p =>
+        if p.name == "Untitled" {
+            false
+        } else {
+            p.name = "Untitled"
+            true
+        }
+    }
+    assert s.version() == v0
+    assert s.history_len() == 0
+
+    // Returning false skips history even if mutated before return
+    assert !s.execute("TouchNoop") { mut p =>
+        p.name = "Mutated"
+        false
+    }
+    assert s.project().name == "Untitled"
+    assert s.version() == v0
+    assert s.history_len() == 0
+
+    // Real edits create undo entries
+    assert s.execute("Rename") { mut p =>
+        p.name = "A"
+        true
+    }
+    assert s.execute("Rename") { mut p =>
+        p.name = "B"
+        true
+    }
+    assert s.history_len() == 2
+    assert s.undo()
+    assert s.project().name == "A"
+    assert s.redo()
+    assert s.project().name == "B"
+
+    // Nested transaction = single undo entry
+    let s2 = Store.new(Project.blank("p", "Untitled"))
+    s2.begin_transaction("Outer")
+    s2.begin_transaction("Inner")
+    assert s2.execute("Move") { mut p =>
+        p.name = "A"
+        true
+    }
+    assert s2.execute("Move") { mut p =>
+        p.name = "B"
+        true
+    }
+    assert s2.history_len() == 0
+    s2.commit_transaction()
+    assert s2.in_transaction()
+    assert s2.history_len() == 0
+    s2.commit_transaction()
+    assert !s2.in_transaction()
+    assert s2.history_len() == 1
+    assert s2.undo()
+    assert s2.project().name == "Untitled"
+
+    // Cancel transaction
+    s2.begin_transaction("Drag")
+    assert s2.execute("Move") { mut p =>
+        p.name = "Tmp"
+        true
+    }
+    s2.cancel_transaction()
+    assert s2.project().name == "Untitled"
+    assert s2.history_len() == 0
+
+    // Undo while in transaction cancels gesture
+    s2.begin_transaction("Drag")
+    assert s2.execute("Move") { mut p =>
+        p.name = "Tmp2"
+        true
+    }
+    assert s2.undo()
+    assert s2.project().name == "Untitled"
+    assert !s2.in_transaction()
+    assert !s2.can_undo()
+
+    // Subscriptions & unsubscribe & load_project
+    let s3 = Store.new(Project.blank("p", "Untitled"))
+    let sub = s3.subscribe()
+    assert s3.execute("Rename") { mut p =>
+        p.name = "A"
+        true
+    }
+    assert s3.sub_ticks(sub) == 1
+    s3.unsubscribe(sub)
+    assert s3.execute("Rename") { mut p =>
+        p.name = "B"
+        true
+    }
+    assert s3.sub_ticks(sub) == 0
+
+    s3.select_clip(.Some("clip-1"))
+    assert s3.selected_clip() == .Some("clip-1")
+    s3.load_project(Project.blank("q", "Fresh"))
+    assert s3.project().name == "Fresh"
+    assert s3.history_len() == 0
+    assert s3.selected_clip().is_none()
+    assert !s3.can_undo()
+    assert !s3.can_redo()
+
+    // Replace skips equal snapshots
+    let s4 = Store.new(Project.blank("p", "Untitled"))
+    assert !s4.replace("Equal", Project.blank("p", "Untitled"))
+    assert s4.history_len() == 0
+    assert s4.replace("Replace", Project.blank("p", "Replaced"))
+    assert s4.project().name == "Replaced"
+    assert s4.history_len() == 1
+    assert s4.undo()
+    assert s4.project().name == "Untitled"
+    assert s4.redo()
+    assert s4.project().name == "Replaced"
+}

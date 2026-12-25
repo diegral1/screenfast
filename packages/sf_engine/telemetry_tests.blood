@@ -1,0 +1,464 @@
+namespace sf_engine.telemetry
+
+// -- private JSON & test helpers --------------------------------------------------------------
+
+priv const GOLDEN_TOL: f64 = 1e-6
+
+priv fn load_golden(name: str) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let text = std.sys.Fs.read_text("fixtures/golden/${name}.json")?
+    std.json.Value.parse(text)?
+}
+
+priv fn jfield(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    if v.get_view(key) is .Some(found) { .Some(found.to_owned()) } else { .None }
+}
+
+priv fn jat(v: std.json.Value, index: u64) -> Option<std.json.Value> {
+    if v.at_view(index) is .Some(found) { .Some(found.to_owned()) } else { .None }
+}
+
+priv fn assert_num(label: str, got: f64, want: f64) needs { std.test.Asserts } {
+    if (got - want).abs() > GOLDEN_TOL {
+        std.test.fail_msg("${label}: expected ${want}, got ${got}")
+    }
+}
+
+priv fn jnum(v: std.json.Value, key: str) -> f64 {
+    match v.get_view(key) { .Some(f) => f.as_f64() ?? 0.0, .None => 0.0 }
+}
+
+priv fn assert_events(label: str, got: Vec<sf_core.TelemetryEvent>, want: std.json.Value) needs { std.test.Asserts } {
+    if got.len() != want.len() {
+        std.test.fail_msg("${label}: expected ${want.len()} events, got ${got.len()}")
+        return
+    }
+    for i in 0..got.len() {
+        let w = jat(want, i) ?? std.json.Value.Null
+        let wk = match w.get_view("kind") { .Some(s) => s.as_str() ?? "", .None => "" }
+        match got[i] {
+            .Move { t, x, y } => {
+                assert wk == "move"
+                assert_num("${label}[${i}].t", t, jnum(w, "t"))
+                assert_num("${label}[${i}].x", x, jnum(w, "x"))
+                assert_num("${label}[${i}].y", y, jnum(w, "y"))
+            }
+            .Down { t, x, y, button } => {
+                assert wk == "down"
+                assert_num("${label}[${i}].t", t, jnum(w, "t"))
+                assert_num("${label}[${i}].x", x, jnum(w, "x"))
+                assert_num("${label}[${i}].y", y, jnum(w, "y"))
+                let wb = match w.get_view("button") { .Some(s) => s.as_str() ?? "", .None => "" }
+                assert button.as_str() == wb
+            }
+            .Up { t, x, y, button } => {
+                assert wk == "up"
+                assert_num("${label}[${i}].t", t, jnum(w, "t"))
+                assert_num("${label}[${i}].x", x, jnum(w, "x"))
+                assert_num("${label}[${i}].y", y, jnum(w, "y"))
+                let wb = match w.get_view("button") { .Some(s) => s.as_str() ?? "", .None => "" }
+                assert button.as_str() == wb
+            }
+            .Wheel { t, x, y, dx, dy } => {
+                assert wk == "wheel"
+                assert_num("${label}[${i}].t", t, jnum(w, "t"))
+                assert_num("${label}[${i}].x", x, jnum(w, "x"))
+                assert_num("${label}[${i}].y", y, jnum(w, "y"))
+                assert_num("${label}[${i}].dx", dx, jnum(w, "dx"))
+                assert_num("${label}[${i}].dy", dy, jnum(w, "dy"))
+            }
+            .Cursor { t, shape } => {
+                assert wk == "cursor"
+                assert_num("${label}[${i}].t", t, jnum(w, "t"))
+                let ws = match w.get_view("shape") { .Some(s) => s.as_str() ?? "", .None => "" }
+                assert shape.as_str() == ws
+            }
+            .Key { t, .. } => {
+                assert wk == "key"
+                assert_num("${label}[${i}].t", t, jnum(w, "t"))
+            }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct Mulberry32 {
+    state: u32,
+}
+
+@overflow(wrap)
+priv fn Mulberry32.next(mut r: Mulberry32) -> f64 {
+    r.state = r.state + 0x6d2b79f5
+    let s = r.state
+    let t = (s ^ (s >> 15)) * (1 | s)
+    t = t + ((t ^ (t >> 7)) * (61 | t)) ^ t
+    (t ^ (t >> 14)).to_f64() / 4294967296.0
+}
+
+priv fn truth(t: f64) -> (f64, f64) {
+    (0.2 + 0.05 * t, 0.35 + 0.028 * t)
+}
+
+priv fn relative_path(duration: f64) -> Vec<CompanionEvent> {
+    let evs: Vec<CompanionEvent> = []
+    let t = 0.01
+    while t < duration {
+        let (fx, fy) = truth(t - 0.01)
+        let (tx, ty) = truth(t)
+        evs.push(CompanionEvent.Rel {
+            t,
+            dx: (tx - fx) * 1280.0 * 1.06,
+            dy: (ty - fy) * 720.0 * 1.06,
+        })
+        t = t + 0.01
+    }
+    evs
+}
+
+priv fn vision_path(duration: f64, seed: u32, noise: f64) -> Vec<VisionSample> {
+    let rng = Mulberry32 { state: seed }
+    let samples: Vec<VisionSample> = []
+    let t = 0.0
+    while t < duration {
+        let (x, y) = truth(t)
+        samples.push(VisionSample {
+            t,
+            x: x + (rng.next() - 0.5) * noise,
+            y: y + (rng.next() - 0.5) * noise,
+            confidence: 0.9,
+            shape: .Some(sf_core.CursorShape.Arrow),
+        })
+        t = t + 1.0 / 30.0
+    }
+    samples
+}
+
+// -- Golden fixture tests (2 fixtures) --------------------------------------------------------
+
+test "golden: telemetry-screenMap" {
+    provide { std.sys.Host } {
+    let cases = load_golden("telemetry-screenMap")?
+    let norm = jat(cases, 0) ?? std.json.Value.Null
+    let norm_in = jfield(norm, "input") ?? std.json.Value.Null
+    let mon_v = jfield(norm_in, "monitor") ?? std.json.Value.Null
+    let monitor = MonitorGeometry {
+        x: jnum(mon_v, "x"),
+        y: jnum(mon_v, "y"),
+        width: jnum(mon_v, "width"),
+        height: jnum(mon_v, "height"),
+    }
+    let pts_in = jfield(norm_in, "points") ?? std.json.Value.Null
+    let pts_out = jfield(jfield(norm, "output") ?? std.json.Value.Null, "points") ?? std.json.Value.Null
+    for i in 0..pts_in.len() {
+        let p = jat(pts_in, i) ?? std.json.Value.Null
+        let exp = jat(pts_out, i) ?? std.json.Value.Null
+        let xo: Option<f64> = match p.at_view(0) { .Some(v) => v.as_f64(), .None => Option.None }
+        let yo: Option<f64> = match p.at_view(1) { .Some(v) => v.as_f64(), .None => Option.None }
+        match (xo, yo) {
+            (.Some(x), .Some(y)) => match normalize_point(x, y, monitor) {
+                .Some(a) => {
+                    assert !exp.is_null()
+                    assert_num("pt[${i}].x", a.x, jnum(exp, "x"))
+                    assert_num("pt[${i}].y", a.y, jnum(exp, "y"))
+                }
+                .None => assert exp.is_null(),
+            }
+            _ => assert exp.is_null(),
+        }
+    }
+    assert normalize_point(100.0, 100.0, MonitorGeometry { x: 0.0, y: 0.0, width: 0.0, height: 100.0 }).is_none()
+
+    let res = jat(cases, 1) ?? std.json.Value.Null
+    let disp_arr = jfield(jfield(res, "input") ?? std.json.Value.Null, "displays") ?? std.json.Value.Null
+    let displays: Vec<CompanionDisplay> = []
+    for i in 0..disp_arr.len() {
+        let d = jat(disp_arr, i) ?? std.json.Value.Null
+        displays.push(CompanionDisplay {
+            x: jnum(d, "x"),
+            y: jnum(d, "y"),
+            width: jnum(d, "width"),
+            height: jnum(d, "height"),
+            scale: jnum(d, "scale"),
+        })
+    }
+    let out = jfield(res, "output") ?? std.json.Value.Null
+    let m_second = resolve_monitor(displays, .Some(CapturedSurface { width: 1280, height: 800 })) ?? MonitorGeometry { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }
+    let m_first = resolve_monitor(displays, .Some(CapturedSurface { width: 1920, height: 1080 })) ?? MonitorGeometry { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }
+    let m_empty = resolve_monitor([], .Some(CapturedSurface { width: 800, height: 600 })) ?? MonitorGeometry { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }
+    for pair in [("second", m_second), ("first", m_first), ("empty", m_empty)] {
+        let exp = jfield(out, pair.0) ?? std.json.Value.Null
+        assert_num("${pair.0}.x", pair.1.x, jnum(exp, "x"))
+        assert_num("${pair.0}.y", pair.1.y, jnum(exp, "y"))
+        assert_num("${pair.0}.width", pair.1.width, jnum(exp, "width"))
+        assert_num("${pair.0}.height", pair.1.height, jnum(exp, "height"))
+    }
+    let retina = CompanionDisplay { x: 0.0, y: 0.0, width: 1440.0, height: 900.0, scale: 2.0 }
+    let m_ret = resolve_monitor([retina], .Some(CapturedSurface { width: 2880, height: 1800 })) ?? MonitorGeometry { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }
+    assert_num("retina.width", m_ret.width, jnum(jfield(out, "retina") ?? std.json.Value.Null, "width"))
+    assert resolve_monitor([], .None).is_none()
+    assert resolve_monitor([displays[1]], .None).is_some()
+    }
+}
+
+test "golden: telemetry-fuse" {
+    provide { std.sys.Host } {
+    let cases = load_golden("telemetry-fuse")?
+    let inputs = relative_path(0.6)
+    inputs.push(CompanionEvent.Down { t: 0.3, x: .None, y: .None, button: sf_core.MouseButton.Left })
+    inputs.push(CompanionEvent.Down { t: 0.38, x: .None, y: .None, button: sf_core.MouseButton.Left })
+    let opts = FusionOptions { width: 1280, height: 720, ..FusionOptions.default() }
+    let fused = fuse_track(inputs, vision_path(0.6, 7, 0.003), opts)
+    let rel_only = fuse_track(inputs, [], opts)
+
+    let pairs: [(FusionResult, u64)] = [(fused, 0), (rel_only, 1)]
+    for pair in pairs {
+        let r = pair.0
+        let c = jat(cases, pair.1) ?? std.json.Value.Null
+        let out = jfield(c, "output") ?? std.json.Value.Null
+        let evs_out = jfield(out, "events") ?? std.json.Value.Null
+        let exp_count = match evs_out.get_view("count") { .Some(v) => v.as_u64() ?? 0, .None => 0 }
+        assert r.events.len() == exp_count
+
+        let first: Vec<sf_core.TelemetryEvent> = []
+        let f_end = if r.events.len() < 4 { r.events.len() } else { 4 }
+        for i in 0..f_end { first.push(r.events[i].clone()) }
+        assert_events("first", first, jfield(evs_out, "first") ?? std.json.Value.Null)
+
+        let last: Vec<sf_core.TelemetryEvent> = []
+        let l_start = if r.events.len() > 4 { r.events.len() - 4 } else { 0 }
+        for i in l_start..r.events.len() { last.push(r.events[i].clone()) }
+        assert_events("last", last, jfield(evs_out, "last") ?? std.json.Value.Null)
+
+        let downs: Vec<sf_core.TelemetryEvent> = []
+        for ev in r.events {
+            if ev is .Down { .. } {
+                downs.push(ev.clone())
+                break
+            }
+        }
+        let exp_down = jfield(evs_out, "down") ?? std.json.Value.Null
+        let wdown = std.json.Writer.with_capacity(128)
+        wdown.begin_array()
+        wdown.raw(exp_down.encode())?
+        wdown.end_array()
+        assert_events("down", downs, std.json.Value.parse(wdown.finish()) ?? std.json.Value.Null)
+
+        let st = jfield(out, "stats") ?? std.json.Value.Null
+        assert r.stats.moves == (match st.get_view("moves") { .Some(v) => v.as_u64() ?? 0, .None => 0 })
+        assert r.stats.clicks == (match st.get_view("clicks") { .Some(v) => v.as_u64() ?? 0, .None => 0 })
+        assert r.stats.vision_samples == (match st.get_view("visionSamples") { .Some(v) => v.as_u64() ?? 0, .None => 0 })
+        assert r.stats.vision_clicks == (match st.get_view("visionClicks") { .Some(v) => v.as_u64() ?? 0, .None => 0 })
+        assert r.stats.relative_events == (match st.get_view("relativeEvents") { .Some(v) => v.as_u64() ?? 0, .None => 0 })
+        assert_num("visionCoverage", r.stats.vision_coverage, jnum(st, "visionCoverage"))
+    }
+
+    let abs_opts = FusionOptions { width: 1000, height: 500, ..FusionOptions.default() }
+    let single = fuse_track([CompanionEvent.Move { t: 0.0, x: 0.5, y: 0.5 }], [], abs_opts)
+    let c2 = jfield(jat(cases, 2) ?? std.json.Value.Null, "output") ?? std.json.Value.Null
+    assert_events("single", single.events, jfield(c2, "events") ?? std.json.Value.Null)
+    assert_num("single.cov", single.stats.vision_coverage, jnum(jfield(c2, "stats") ?? std.json.Value.Null, "visionCoverage"))
+    }
+}
+
+// -- Unit tests: reanchor_track & fuse edge cases ---------------------------------------------
+
+test "fuse & reanchor unit cases" {
+    let o = FusionOptions.default()
+    assert o.pointer_scale == 1.0 && o.vision_gain == 0.45 && o.click_snap_window == 0.25 && o.move_hz == 120.0
+    let mo = FusionOptions {
+        width: 1000,
+        height: 500,
+        monitor: .Some(MonitorGeometry { x: 100.0, y: 50.0, width: 1000.0, height: 500.0 }),
+        ..FusionOptions.default()
+    }
+    assert absolute_point(600.0, 300.0, mo) == .Some((0.5, 0.5))
+    assert absolute_point(4000.0, 100.0, mo).is_none()
+
+    let r = fuse_track(
+        [CompanionEvent.Rel { t: 0.01, dx: 6.0, dy: 3.0 }],
+        [],
+        FusionOptions { width: 1280, height: 720, ..FusionOptions.default() },
+    )
+    assert r.events.len() == 1 && r.stats.relative_events == 1 && r.stats.vision_samples == 0
+
+    let snap = fuse_track(
+        [CompanionEvent.Down { t: 1.0, x: .None, y: .None, button: sf_core.MouseButton.Left }],
+        [VisionSample { t: 1.01, x: 0.8, y: 0.2, confidence: 1.0, shape: .None }],
+        FusionOptions { width: 1280, height: 720, ..FusionOptions.default() },
+    )
+    assert snap.stats.vision_clicks == 1
+    assert snap.stats.vision_coverage == 1.0
+
+    let track = sf_core.TelemetryTrack {
+        version: 1,
+        source: sf_core.TelemetrySource.Companion,
+        width: 1920,
+        height: 1080,
+        events: [
+            sf_core.TelemetryEvent.Move { t: 0.0, x: 0.5, y: 0.5 },
+            sf_core.TelemetryEvent.Move { t: 0.5, x: 0.6, y: 0.5 },
+            sf_core.TelemetryEvent.Down { t: 0.5, x: 0.6, y: 0.5, button: sf_core.MouseButton.Left },
+            sf_core.TelemetryEvent.Key { t: 0.6, key: "a", code: "KeyA", modifiers: sf_core.KeyModifiers.default(), down: true },
+        ],
+        hud_rects: .None,
+    }
+    let a = reanchor_track(track, [
+        AbsoluteSample { t: 0.0, x: 0.1, y: 0.2, confidence: 1.0, shape: .None },
+        AbsoluteSample { t: 0.5, x: 0.3, y: 0.2, confidence: 1.0, shape: .None },
+    ])
+    match a.events[0] {
+        .Move { x, y, .. } => assert (x - 0.1).abs() < 1e-9 && (y - 0.2).abs() < 1e-9,
+        _ => assert false,
+    }
+    match a.events[1] {
+        .Move { x, y, .. } => assert (x - 0.3).abs() < 0.02 && (y - 0.2).abs() < 0.02,
+        _ => assert false,
+    }
+    match a.events[2] {
+        .Down { x, y, .. } => assert (x - 0.3).abs() < 0.02 && (y - 0.2).abs() < 0.02,
+        _ => assert false,
+    }
+    assert a.events[3] is .Key { .. }
+
+    // Shape transition insertion
+    let st = sf_core.TelemetryTrack {
+        version: 1,
+        source: sf_core.TelemetrySource.Companion,
+        width: 1920,
+        height: 1080,
+        events: [
+            sf_core.TelemetryEvent.Move { t: 0.1, x: 0.5, y: 0.5 },
+            sf_core.TelemetryEvent.Move { t: 1.1, x: 0.5, y: 0.5 },
+            sf_core.TelemetryEvent.Move { t: 2.1, x: 0.5, y: 0.5 },
+        ],
+        hud_rects: .None,
+    }
+    let sa = reanchor_track(st, [
+        AbsoluteSample { t: 0.0, x: 0.5, y: 0.5, confidence: 1.0, shape: .Some(sf_core.CursorShape.Arrow) },
+        AbsoluteSample { t: 0.5, x: 0.5, y: 0.5, confidence: 1.0, shape: .Some(sf_core.CursorShape.Arrow) },
+        AbsoluteSample { t: 1.0, x: 0.5, y: 0.5, confidence: 1.0, shape: .Some(sf_core.CursorShape.Text) },
+        AbsoluteSample { t: 2.0, x: 0.5, y: 0.5, confidence: 1.0, shape: .Some(sf_core.CursorShape.Arrow) },
+    ])
+    let shape_count: u64 = 0
+    for ev in sa.events {
+        if ev is .Cursor { .. } { shape_count += 1 }
+    }
+    assert shape_count == 3
+
+    // Low-confidence vision ignored
+    let low = fuse_track([], [VisionSample { t: 0.0, x: 0.1, y: 0.1, confidence: 0.1, shape: .Some(sf_core.CursorShape.Arrow) }], FusionOptions.default())
+    assert low.events.is_empty() && low.stats.vision_samples == 0
+}
+
+// -- Unit tests: cursor_vision ----------------------------------------------------------------
+
+priv fn make_bg_frame(w: u64, h: u64) -> Frame {
+    let data = Vec.filled<u8>(w * h * 4, 255)
+    for y in 0..h {
+        for x in 0..w {
+            let v = (45 + (x * 13 + y * 7) % 70).to_u8()
+            let i = (y * w + x) * 4
+            data[i] = v
+            data[i + 1] = v
+            data[i + 2] = v
+            data[i + 3] = 255
+        }
+    }
+    Frame { data, width: w, height: h }
+}
+
+priv fn stamp_mask(mut frame: Frame, mask: Vec<u8>, size: u64, left: u64, top: u64) {
+    for y in 0..size {
+        for x in 0..size {
+            let g = mask[y * size + x]
+            if g != 0 {
+                let i = ((top + y) * frame.width + left + x) * 4
+                frame.data[i] = g
+                frame.data[i + 1] = g
+                frame.data[i + 2] = g
+            }
+        }
+    }
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push_byte((v & 0xff).to_u8())
+    out.push_byte(((v >> 8) & 0xff).to_u8())
+    out.push_byte(((v >> 16) & 0xff).to_u8())
+    out.push_byte(((v >> 24) & 0xff).to_u8())
+}
+
+test "cursor_vision: classify, parse_xcursor, bank, detect_cursor" {
+    assert classify_cursor_name("left_ptr") == sf_core.CursorShape.Arrow
+    assert classify_cursor_name("xterm") == sf_core.CursorShape.Text
+    assert classify_cursor_name("hand2") == sf_core.CursorShape.Pointer
+    assert classify_cursor_name("sb_h_double_arrow") == sf_core.CursorShape.Other
+    assert classify_cursor_name("ew-resize") == sf_core.CursorShape.Other
+
+    // Build synthetic Xcursor with 16px and 24px entries (first 24px wins)
+    let raw: Vec<u8> = []
+    raw.push_str("Xcur")
+    let pos0: u32 = 16 + 3 * 12
+    let psize: u32 = 24 * 24 * 4
+    let pos1: u32 = pos0 + 36 + psize
+    let pos2: u32 = pos1 + 36 + psize
+    push_u32_le(mut raw, 16)
+    push_u32_le(mut raw, 0x00010000)
+    push_u32_le(mut raw, 3)
+    push_u32_le(mut raw, 0xfffd0002)
+    push_u32_le(mut raw, 16)
+    push_u32_le(mut raw, pos0)
+    push_u32_le(mut raw, 0xfffd0002)
+    push_u32_le(mut raw, 24)
+    push_u32_le(mut raw, pos1)
+    push_u32_le(mut raw, 0xfffd0002)
+    push_u32_le(mut raw, 24)
+    push_u32_le(mut raw, pos2)
+    let specs: [(u32, u32, u32, u32, u32, u32)] = [
+        (16, 16, 16, 8, 8, 0xffffffff),
+        (24, 24, 24, 5, 1, 0xff000000),
+        (24, 24, 24, 5, 1, 0xffffffff),
+    ]
+    for sp in specs {
+        push_u32_le(mut raw, 36)
+        push_u32_le(mut raw, 0xfffd0002)
+        push_u32_le(mut raw, sp.0)
+        push_u32_le(mut raw, 1)
+        push_u32_le(mut raw, sp.1)
+        push_u32_le(mut raw, sp.2)
+        push_u32_le(mut raw, sp.3)
+        push_u32_le(mut raw, sp.4)
+        push_u32_le(mut raw, 50)
+        let n_px: u64 = 24 * 24
+        for _ in 0..n_px {
+            push_u32_le(mut raw, sp.5)
+        }
+    }
+    let parsed = parse_xcursor("left_ptr", raw.view_of(), 24)
+    assert parsed.is_some()
+    if parsed is .Some(img) {
+        assert img.width == 24 && img.height == 24 && img.xhot == 5 && img.yhot == 1
+        assert img.pixels_rgba[0] == 0 && img.pixels_rgba[3] == 255
+    }
+    let junk = std.bytes.of_str("not a cursor")
+    assert parse_xcursor("junk", junk.view_of(), 24).is_none()
+
+    // Detect arrow cursor with motion candidate
+    let mask = build_cursor_mask(sf_core.CursorShape.Arrow, 16)
+    let prev = make_bg_frame(320, 180)
+    stamp_mask(mut prev, mask, 16, 90, 60)
+    let cur = make_bg_frame(320, 180)
+    stamp_mask(mut cur, mask, 16, 100, 60)
+    let det = detect_cursor(cur, .Some(prev), CursorVisionOptions.default())
+    assert det.is_some()
+    if det is .Some(d) {
+        assert d.shape == sf_core.CursorShape.Arrow
+        assert d.confidence > 0.8
+        assert (d.x * 320.0 - 100.64).abs() < 3.0
+        assert (d.y * 180.0 - 60.64).abs() < 3.0
+    }
+
+    // Empty dark frame yields no detection
+    let dark = Frame { data: Vec.filled<u8>(320 * 180 * 4, 24), width: 320, height: 180 }
+    let detector = CursorDetector.new(CursorVisionOptions { min_confidence: 0.8, ..CursorVisionOptions.default() })
+    assert detector.detect(dark).is_none()
+}

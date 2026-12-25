@@ -1,0 +1,551 @@
+namespace sf_core
+
+/// Error returned when stored or imported JSON cannot become a valid project.
+@derive(Eq)
+pub struct ProjectLoadError {
+    pub msg: str,
+}
+
+pub fn ProjectLoadError.new(msg: str) -> ProjectLoadError {
+    ProjectLoadError { msg: msg.clone() }
+}
+
+pub fn ProjectLoadError.message(e: ProjectLoadError) -> str {
+    e.msg.clone()
+}
+
+impl std.Show for ProjectLoadError {
+    fn show(e: ProjectLoadError, mut out: str) {
+        out.push(e.msg)
+    }
+}
+
+priv const NOT_A_PROJECT: str = "This file does not contain an ezdit project."
+priv const BAD_VERSION: str = "This project file is damaged: its format version is invalid."
+priv const NEWER_VERSION: str = "This project was created with a newer version of ezdit. Update the app to open it."
+priv const BAD_JSON: str = "This project file is not valid JSON and cannot be opened."
+priv const BAD_FIELDS: str = "This project file is damaged: some fields could not be read."
+
+priv fn version_number(v: std.json.Value) -> Option<u32> {
+    let n = v.as_f64()?
+    if !n.is_finite() || n.fract() != 0.0 || n < 0.0 || n > std.u32.MAX.to_f64() {
+        return .None
+    }
+    .Some(n.to_u32())
+}
+
+/// Returns the format version stored in a raw project (`0` when absent), or `None` if invalid.
+pub fn project_version(raw: std.json.Value) -> Option<u32> {
+    if !raw.is_object() {
+        return .None
+    }
+    match raw.get_view("version") {
+        .None => .Some(0),
+        .Some(v) => version_number(v.clone()),
+    }
+}
+
+priv fn obj_to_map(v: std.json.Value) -> Map<str, std.json.Value> {
+    let out: Map<str, std.json.Value> = Map.new()
+    if v is .Object { keys, values } {
+        let ks = std.buf.view_of(keys)
+        let vs = std.buf.view_of(values)
+        for i in 0..ks.len() {
+            out.insert(ks[i].clone(), vs[i].clone())
+        }
+    }
+    out
+}
+
+priv fn map_to_obj(m: Map<str, std.json.Value>) -> std.json.Value {
+    let out_k: buf<str> = std.buf.new()
+    let out_v: buf<std.json.Value> = std.buf.new()
+    for k in m.keys_view() {
+        if m.get_view(k) is .Some(v) {
+            std.buf.push(mut out_k, k.clone())
+            std.buf.push(mut out_v, v.to_owned())
+        }
+    }
+    std.json.Value.Object { keys: out_k, values: out_v }
+}
+
+priv fn num_or(m: Map<str, std.json.Value>, key: str, fb: f64) -> f64 {
+    match m.get_view(key) {
+        .Some(v) => match v.as_f64() {
+            .Some(n) if n.is_finite() => n,
+            _ => fb,
+        }
+        .None => fb,
+    }
+}
+
+priv fn str_or(m: Map<str, std.json.Value>, key: str, fb: str) -> str {
+    match m.get_view(key) {
+        .Some(v) => v.as_str() ?? fb,
+        .None => fb,
+    }
+}
+
+priv fn bool_or(m: Map<str, std.json.Value>, key: str, fb: bool) -> bool {
+    match m.get_view(key) {
+        .Some(v) => v.as_bool() ?? fb,
+        .None => fb,
+    }
+}
+
+priv fn is_valid_clip_kind(s: str) -> bool {
+    ClipKind.from_str(s).is_some()
+}
+
+priv fn is_valid_bg_type(s: str) -> bool {
+    BackgroundType.from_str(s).is_some()
+}
+
+priv fn is_mig_cursor_style(s: str) -> bool {
+    s == "precise" || s == "soft" || s == "outline"
+}
+
+priv fn is_mig_ks_pos(s: str) -> bool {
+    s == "bottom-left" || s == "bottom-center" || s == "bottom-right" || s == "top-left" || s == "top-right"
+}
+
+priv fn normalize_keyframe_list(raw: Option<view std.json.Value>) -> Option<std.json.Value> {
+    let arr = match raw { .Some(a) if a.is_array() => a.clone(), _ => return .None }
+    let frames: Vec<Keyframe> = []
+    for i in 0..arr.len() {
+        if arr.at_view(i) is .Some(entry) {
+            if entry.is_object() {
+                let em = obj_to_map(entry.clone())
+                let t = num_or(em, "time", std.f64.NAN)
+                let val = num_or(em, "value", std.f64.NAN)
+                if t.is_finite() && val.is_finite() {
+                    let easing: Option<Easing> = match em.get_view("easing") {
+                        .Some(ev) => match ev.as_str() {
+                            .Some("easeInOut") => .Some(Easing.EaseInOut),
+                            .Some("linear") => .Some(Easing.Linear),
+                            _ => .None,
+                        }
+                        .None => .None,
+                    }
+                    frames.push(Keyframe { time: t, value: val, easing })
+                }
+            }
+        }
+    }
+    if frames.is_empty() {
+        return .None
+    }
+    frames.sort_by { (a: Keyframe, b: Keyframe) -> Ordering =>
+        if a.time < b.time { Ordering.Less } else if a.time > b.time { Ordering.Greater } else { Ordering.Equal }
+    }
+    let items: buf<std.json.Value> = std.buf.new()
+    for kf in frames {
+        let fm: Map<str, std.json.Value> = Map.new()
+        fm.insert("time", std.json.Value.from_f64(kf.time))
+        fm.insert("value", std.json.Value.from_f64(kf.value))
+        if kf.easing is .Some(e) {
+            fm.insert("easing", std.json.Value.Str { value: e.as_str() })
+        }
+        std.buf.push(mut items, map_to_obj(fm))
+    }
+    .Some(std.json.Value.List { items })
+}
+
+priv fn normalize_keyframes(raw: Option<view std.json.Value>) -> std.json.Value {
+    let out: Map<str, std.json.Value> = Map.new()
+    if raw is .Some(r) {
+        if r.is_object() {
+            let rm = obj_to_map(r.clone())
+            for key in ["scale", "x", "y"] {
+                if normalize_keyframe_list(rm.get_view(key)) is .Some(list) {
+                    out.insert(key.clone(), list)
+                }
+            }
+        }
+    }
+    map_to_obj(out)
+}
+
+priv fn normalize_transform(raw: Option<view std.json.Value>, cw: f64, ch: f64) -> std.json.Value {
+    let src: Map<str, std.json.Value> = match raw {
+        .Some(v) if v.is_object() => obj_to_map(v.clone()),
+        _ => Map.new(),
+    }
+    let out: Map<str, std.json.Value> = Map.new()
+    let w = num_or(src, "width", cw)
+    let h = num_or(src, "height", ch)
+    let sc = num_or(src, "scale", 1.0)
+    let rad = num_or(src, "radius", 0.0)
+    out.insert("x", std.json.Value.from_f64(num_or(src, "x", 0.0)))
+    out.insert("y", std.json.Value.from_f64(num_or(src, "y", 0.0)))
+    out.insert("width", std.json.Value.from_f64(if w < 1.0 { 1.0 } else { w }))
+    out.insert("height", std.json.Value.from_f64(if h < 1.0 { 1.0 } else { h }))
+    out.insert("scale", std.json.Value.from_f64(if sc < 0.01 { 0.01 } else { sc }))
+    out.insert("rotation", std.json.Value.from_f64(num_or(src, "rotation", 0.0)))
+    out.insert("opacity", std.json.Value.from_f64(clamp_f64(num_or(src, "opacity", 1.0), 0.0, 1.0)))
+    out.insert("radius", std.json.Value.from_f64(if rad < 0.0 { 0.0 } else { rad }))
+    map_to_obj(out)
+}
+
+priv fn normalize_effects(raw: Option<view std.json.Value>, kind: str) -> std.json.Value {
+    let src: Map<str, std.json.Value> = match raw {
+        .Some(v) if v.is_object() => obj_to_map(v.clone()),
+        _ => Map.new(),
+    }
+    let out: Map<str, std.json.Value> = Map.new()
+    out.insert("cursor", std.json.Value.Bool { value: bool_or(src, "cursor", kind == "screen") })
+    out.insert("motionBlur", std.json.Value.from_f64(clamp_f64(num_or(src, "motionBlur", 0.0), 0.0, 1.0)))
+    if src.get_view("cursorStyle") is .Some(cs) {
+        if cs.as_str() is .Some(s) {
+            if is_mig_cursor_style(s) {
+                out.insert("cursorStyle", std.json.Value.Str { value: s })
+            }
+        }
+    }
+    let size = num_or(src, "cursorSize", std.f64.NAN)
+    if size.is_finite() {
+        out.insert("cursorSize", std.json.Value.from_f64(clamp_f64(size, 0.2, 4.0)))
+    }
+    let idle = num_or(src, "cursorIdleHide", std.f64.NAN)
+    if idle.is_finite() {
+        out.insert("cursorIdleHide", std.json.Value.from_f64(clamp_f64(idle, 0.1, 10.0)))
+    }
+    map_to_obj(out)
+}
+
+priv fn normalize_clip(raw: std.json.Value, cw: f64, ch: f64, seed: u64) -> std.json.Value {
+    let out = if raw.is_object() { obj_to_map(raw) } else { Map.new() }
+    let kind_s = str_or(out, "kind", "video")
+    let kind = if is_valid_clip_kind(kind_s) { kind_s } else { "video" }
+    let dur = num_or(out, "duration", 1.0)
+    let clamped_dur = if dur < 0.05 { 0.05 } else { dur }
+    let crossfade = num_or(out, "crossfade", 0.0)
+    let default_name = if kind == "audio" { "Audio" } else { "Clip" }
+    let transform = normalize_transform(out.get_view("transform"), cw, ch)
+    let keyframes = normalize_keyframes(out.get_view("keyframes"))
+    let effects = normalize_effects(out.get_view("effects"), kind)
+    let media_id: Option<str> = match out.get_view("mediaId") {
+        .Some(mv) => mv.as_str(),
+        .None => .None,
+    }
+    let start_v = num_or(out, "start", 0.0)
+    let src_in = num_or(out, "sourceIn", 0.0)
+    let fi = num_or(out, "fadeIn", 0.0)
+    let fo = num_or(out, "fadeOut", 0.0)
+    let vfi = num_or(out, "videoFadeIn", 0.0)
+    let vfo = num_or(out, "videoFadeOut", 0.0)
+
+    out.insert("id", std.json.Value.Str { value: str_or(out, "id", fresh_id_from(seed)) })
+    out.insert("name", std.json.Value.Str { value: str_or(out, "name", default_name) })
+    out.insert("kind", std.json.Value.Str { value: kind })
+    out.insert("start", std.json.Value.from_f64(if start_v < 0.0 { 0.0 } else { start_v }))
+    out.insert("duration", std.json.Value.from_f64(clamped_dur))
+    out.insert("sourceIn", std.json.Value.from_f64(if src_in < 0.0 { 0.0 } else { src_in }))
+    out.insert("transform", transform)
+    out.insert("keyframes", keyframes)
+    out.insert("volume", std.json.Value.from_f64(clamp_f64(num_or(out, "volume", 1.0), 0.0, 1.0)))
+    out.insert("fadeIn", std.json.Value.from_f64(if fi < 0.0 { 0.0 } else { fi }))
+    out.insert("fadeOut", std.json.Value.from_f64(if fo < 0.0 { 0.0 } else { fo }))
+    out.insert("videoFadeIn", std.json.Value.from_f64(if vfi < 0.0 { 0.0 } else { vfi }))
+    out.insert("videoFadeOut", std.json.Value.from_f64(if vfo < 0.0 { 0.0 } else { vfo }))
+    out.insert("muted", std.json.Value.Bool { value: bool_or(out, "muted", false) })
+    out.insert("effects", effects)
+    match media_id {
+        .Some(mid) if !mid.is_empty() => out.insert("mediaId", std.json.Value.Str { value: mid }),
+        _ => { let _ = out.remove("mediaId") }
+    }
+    if crossfade > 0.0 {
+        out.insert("crossfade", std.json.Value.from_f64(crossfade))
+    } else {
+        let _ = out.remove("crossfade")
+    }
+    map_to_obj(out)
+}
+
+priv fn val_start_of(v: std.json.Value) -> f64 {
+    match v.get_view("start") {
+        .Some(s) => match s.as_f64() {
+            .Some(n) if n.is_finite() => n,
+            _ => 0.0,
+        }
+        .None => 0.0,
+    }
+}
+
+priv fn normalize_track(raw: std.json.Value, index: u64, cw: f64, ch: f64) -> std.json.Value {
+    let out = if raw.is_object() { obj_to_map(raw) } else { Map.new() }
+    let kind_s = str_or(out, "kind", "video")
+    let is_audio = kind_s == "audio"
+    let kind_out = if is_audio { "audio" } else { "video" }
+    let clips: Vec<std.json.Value> = []
+    if out.get_view("clips") is .Some(arr) {
+        for i in 0..arr.len() {
+            if arr.at_view(i) is .Some(c) {
+                clips.push(normalize_clip(c.clone(), cw, ch, index * 1000 + i + 1))
+            }
+        }
+    }
+    clips.sort_by { (a: std.json.Value, b: std.json.Value) -> Ordering =>
+        let sa = val_start_of(a)
+        let sb = val_start_of(b)
+        if sa < sb { Ordering.Less } else if sa > sb { Ordering.Greater } else { Ordering.Equal }
+    }
+    let clip_buf: buf<std.json.Value> = std.buf.new()
+    for c in clips { std.buf.push(mut clip_buf, c.clone()) }
+    let pos = index + 1
+    let default_name = if is_audio { "Audio $pos" } else { "Video $pos" }
+    out.insert("id", std.json.Value.Str { value: str_or(out, "id", fresh_id_from(pos + 9999)) })
+    out.insert("kind", std.json.Value.Str { value: kind_out })
+    out.insert("name", std.json.Value.Str { value: str_or(out, "name", default_name) })
+    out.insert("muted", std.json.Value.Bool { value: bool_or(out, "muted", false) })
+    out.insert("locked", std.json.Value.Bool { value: bool_or(out, "locked", false) })
+    out.insert("clips", std.json.Value.List { items: clip_buf })
+    map_to_obj(out)
+}
+
+priv fn normalize_background(raw: Option<view std.json.Value>) -> std.json.Value {
+    let out: Map<str, std.json.Value> = match raw {
+        .Some(v) if v.is_object() => obj_to_map(v.clone()),
+        _ => Map.new(),
+    }
+    let k = str_or(out, "type", "gradient")
+    let kind = if is_valid_bg_type(k) { k } else { "gradient" }
+    let url: Option<str> = match out.get_view("url") {
+        .Some(u) => u.as_str(),
+        .None => .None,
+    }
+    let blur = num_or(out, "blur", 0.0)
+    out.insert("type", std.json.Value.Str { value: kind })
+    out.insert("from", std.json.Value.Str { value: str_or(out, "from", "#0e2a24") })
+    out.insert("to", std.json.Value.Str { value: str_or(out, "to", "#070b12") })
+    out.insert("angle", std.json.Value.from_f64(num_or(out, "angle", 135.0)))
+    out.insert("blur", std.json.Value.from_f64(if blur < 0.0 { 0.0 } else { blur }))
+    match url {
+        .Some(u) if !u.is_empty() => out.insert("url", std.json.Value.Str { value: u }),
+        _ => { let _ = out.remove("url") }
+    }
+    map_to_obj(out)
+}
+
+priv fn normalize_caption(raw: std.json.Value, seed: u64) -> Option<std.json.Value> {
+    if !raw.is_object() { return .None }
+    let out = obj_to_map(raw)
+    let words_buf: buf<std.json.Value> = std.buf.new()
+    if out.get_view("words") is .Some(arr) {
+        for i in 0..arr.len() {
+            if arr.at_view(i) is .Some(w) {
+                if w.is_object() {
+                    let wm = obj_to_map(w.clone())
+                    let st = num_or(wm, "start", std.f64.NAN)
+                    let en = num_or(wm, "end", std.f64.NAN)
+                    if st.is_finite() && en.is_finite() {
+                        let res: Map<str, std.json.Value> = Map.new()
+                        res.insert("text", std.json.Value.Str { value: str_or(wm, "text", "") })
+                        res.insert("start", std.json.Value.from_f64(st))
+                        res.insert("end", std.json.Value.from_f64(en))
+                        std.buf.push(mut words_buf, map_to_obj(res))
+                    }
+                }
+            }
+        }
+    }
+    let st_raw = num_or(out, "start", 0.0)
+    let st = if st_raw < 0.0 { 0.0 } else { st_raw }
+    let en_raw = num_or(out, "end", st)
+    let en = if en_raw < st { st } else { en_raw }
+    out.insert("start", std.json.Value.from_f64(st))
+    out.insert("end", std.json.Value.from_f64(en))
+    out.insert("id", std.json.Value.Str { value: str_or(out, "id", fresh_id_from(seed)) })
+    out.insert("text", std.json.Value.Str { value: str_or(out, "text", "") })
+    out.insert("words", std.json.Value.List { items: words_buf })
+    .Some(map_to_obj(out))
+}
+
+priv fn normalize_keystroke(raw: std.json.Value, seed: u64) -> Option<std.json.Value> {
+    if !raw.is_object() { return .None }
+    let src = obj_to_map(raw)
+    let st_raw = num_or(src, "start", 0.0)
+    let st = if st_raw < 0.0 { 0.0 } else { st_raw }
+    let en_raw = num_or(src, "end", st + 0.5)
+    let en = if en_raw < st + 0.05 { st + 0.05 } else { en_raw }
+    let keys: Vec<str> = []
+    if src.get_view("keys") is .Some(arr) {
+        for i in 0..arr.len() {
+            if arr.at_view(i) is .Some(item) {
+                if item.as_str() is .Some(s) {
+                    if !s.is_empty() { keys.push(s) }
+                }
+            }
+        }
+    }
+    let fallback_label = std.text.join(keys, " ")
+    let label = str_or(src, "text", fallback_label).trim()
+    if label.is_empty() { return .None }
+    let kind_s = str_or(src, "kind", "key")
+    let kind = if KeystrokeKind.from_str(kind_s).is_some() { kind_s } else { "key" }
+    let keys_buf: buf<std.json.Value> = std.buf.new()
+    if keys.is_empty() {
+        std.buf.push(mut keys_buf, std.json.Value.Str { value: label.clone() })
+    } else {
+        for k in keys { std.buf.push(mut keys_buf, std.json.Value.Str { value: k.clone() }) }
+    }
+    let mods_src: Map<str, std.json.Value> = match src.get_view("modifiers") {
+        .Some(m) if m.is_object() => obj_to_map(m.clone()),
+        _ => Map.new(),
+    }
+    let mods: Map<str, std.json.Value> = Map.new()
+    mods.insert("ctrl", std.json.Value.Bool { value: bool_or(mods_src, "ctrl", false) })
+    mods.insert("shift", std.json.Value.Bool { value: bool_or(mods_src, "shift", false) })
+    mods.insert("alt", std.json.Value.Bool { value: bool_or(mods_src, "alt", false) })
+    mods.insert("meta", std.json.Value.Bool { value: bool_or(mods_src, "meta", false) })
+    let kc_raw = num_or(src, "keyCount", 1.0).floor()
+    let kc = if kc_raw < 1.0 { 1.0 } else { kc_raw }
+
+    let out: Map<str, std.json.Value> = Map.new()
+    out.insert("id", std.json.Value.Str { value: str_or(src, "id", fresh_id_from(seed)) })
+    out.insert("start", std.json.Value.from_f64(st))
+    out.insert("end", std.json.Value.from_f64(en))
+    out.insert("text", std.json.Value.Str { value: label })
+    out.insert("kind", std.json.Value.Str { value: kind })
+    out.insert("keys", std.json.Value.List { items: keys_buf })
+    out.insert("modifiers", map_to_obj(mods))
+    out.insert("keyCount", std.json.Value.from_u64(kc.to_u64()))
+    .Some(map_to_obj(out))
+}
+
+priv fn normalize_keystroke_style(raw: Option<view std.json.Value>) -> Option<std.json.Value> {
+    let src = match raw { .Some(v) if v.is_object() => obj_to_map(v.clone()), _ => return .None }
+    let pos_s = str_or(src, "position", "bottom-left")
+    let pos = if is_mig_ks_pos(pos_s) { pos_s } else { "bottom-left" }
+    let out: Map<str, std.json.Value> = Map.new()
+    out.insert("enabled", std.json.Value.Bool { value: bool_or(src, "enabled", true) })
+    out.insert("position", std.json.Value.Str { value: pos })
+    out.insert("size", std.json.Value.from_f64(clamp_f64(num_or(src, "size", 30.0), 10.0, 120.0)))
+    out.insert("opacity", std.json.Value.from_f64(clamp_f64(num_or(src, "opacity", 0.92), 0.0, 1.0)))
+    .Some(map_to_obj(out))
+}
+
+priv fn normalize_project(working: Map<str, std.json.Value>) -> Project fails { ProjectLoadError } {
+    let canvas_src: Map<str, std.json.Value> = match working.get_view("canvas") {
+        .Some(c) if c.is_object() => obj_to_map(c.clone()),
+        _ => Map.new(),
+    }
+    let cw_raw = num_or(canvas_src, "width", 1920.0)
+    let cw = if cw_raw < 1.0 { 1.0 } else { cw_raw }
+    let ch_raw = num_or(canvas_src, "height", 1080.0)
+    let ch = if ch_raw < 1.0 { 1.0 } else { ch_raw }
+    let canvas: Map<str, std.json.Value> = Map.new()
+    canvas.insert("width", std.json.Value.from_u64(cw.to_u64()))
+    canvas.insert("height", std.json.Value.from_u64(ch.to_u64()))
+    canvas.insert("fps", std.json.Value.from_f64(clamp_f64(num_or(canvas_src, "fps", 60.0), 1.0, 240.0)))
+
+    let tracks: Vec<std.json.Value> = []
+    if working.get_view("tracks") is .Some(arr) {
+        for i in 0..arr.len() {
+            if arr.at_view(i) is .Some(t) {
+                tracks.push(normalize_track(t.clone(), i, cw, ch))
+            }
+        }
+    }
+    tracks.sort_by { (a: std.json.Value, b: std.json.Value) -> Ordering =>
+        let ka: u64 = match a.get_view("kind") { .Some(v) if v.as_str() == .Some("audio") => 1, _ => 0 }
+        let kb: u64 = match b.get_view("kind") { .Some(v) if v.as_str() == .Some("audio") => 1, _ => 0 }
+        if ka < kb { Ordering.Less } else if ka > kb { Ordering.Greater } else { Ordering.Equal }
+    }
+    let tracks_buf: buf<std.json.Value> = std.buf.new()
+    for t in tracks { std.buf.push(mut tracks_buf, t.clone()) }
+
+    let captions: Vec<std.json.Value> = []
+    if working.get_view("captions") is .Some(arr) {
+        for i in 0..arr.len() {
+            if arr.at_view(i) is .Some(c) {
+                if normalize_caption(c.clone(), i + 50000) is .Some(nc) {
+                    captions.push(nc)
+                }
+            }
+        }
+    }
+    captions.sort_by { (a: std.json.Value, b: std.json.Value) -> Ordering =>
+        let sa = val_start_of(a)
+        let sb = val_start_of(b)
+        if sa < sb { Ordering.Less } else if sa > sb { Ordering.Greater } else { Ordering.Equal }
+    }
+    let captions_buf: buf<std.json.Value> = std.buf.new()
+    for c in captions { std.buf.push(mut captions_buf, c.clone()) }
+
+    let keystrokes: Vec<std.json.Value> = []
+    if working.get_view("keystrokes") is .Some(arr) {
+        for i in 0..arr.len() {
+            if arr.at_view(i) is .Some(k) {
+                if normalize_keystroke(k.clone(), i + 60000) is .Some(nk) {
+                    keystrokes.push(nk)
+                }
+            }
+        }
+    }
+    keystrokes.sort_by { (a: std.json.Value, b: std.json.Value) -> Ordering =>
+        let sa = val_start_of(a)
+        let sb = val_start_of(b)
+        if sa < sb { Ordering.Less } else if sa > sb { Ordering.Greater } else { Ordering.Equal }
+    }
+    let keystrokes_buf: buf<std.json.Value> = std.buf.new()
+    for k in keystrokes { std.buf.push(mut keystrokes_buf, k.clone()) }
+
+    let out = working.clone()
+    out.insert("version", std.json.Value.from_u64(PROJECT_VERSION.to_u64()))
+    out.insert("id", std.json.Value.Str { value: str_or(out, "id", fresh_id_from(1)) })
+    out.insert("name", std.json.Value.Str { value: str_or(out, "name", "Untitled project") })
+    out.insert("createdAt", std.json.Value.Str { value: str_or(out, "createdAt", DEFAULT_TIMESTAMP) })
+    out.insert("updatedAt", std.json.Value.Str { value: str_or(out, "updatedAt", DEFAULT_TIMESTAMP) })
+    out.insert("canvas", map_to_obj(canvas))
+    out.insert("background", normalize_background(out.get_view("background")))
+    out.insert("tracks", std.json.Value.List { items: tracks_buf })
+    out.insert("captions", std.json.Value.List { items: captions_buf })
+    out.insert("keystrokes", std.json.Value.List { items: keystrokes_buf })
+    match normalize_keystroke_style(out.get_view("keystrokeStyle")) {
+        .Some(st) => out.insert("keystrokeStyle", st),
+        .None => { let _ = out.remove("keystrokeStyle") }
+    }
+    try {
+        decode_project_value(map_to_obj(out))?
+    } catch {
+        _ => fail ProjectLoadError.new(BAD_FIELDS),
+    }
+}
+
+/// Upgrades any stored project JSON value to `PROJECT_VERSION`, preserving unknown fields.
+pub fn migrate_project(raw: std.json.Value) -> Project fails { ProjectLoadError } {
+    if !raw.is_object() {
+        fail ProjectLoadError.new(NOT_A_PROJECT)
+    }
+    let working = obj_to_map(raw)
+    let raw_version: f64 = match working.get_view("version") {
+        .None => 0.0,
+        .Some(v) => match v.as_f64() {
+            .Some(n) => n,
+            .None => fail ProjectLoadError.new(BAD_VERSION),
+        }
+    }
+    if !raw_version.is_finite() || raw_version.fract() != 0.0 || raw_version < 0.0 {
+        fail ProjectLoadError.new(BAD_VERSION)
+    }
+    let version: u32 = raw_version.to_u32()
+    if version > PROJECT_VERSION {
+        fail ProjectLoadError.new(NEWER_VERSION)
+    }
+    while version < PROJECT_VERSION {
+        version += 1
+        working.insert("version", std.json.Value.from_u64(version.to_u64()))
+    }
+    normalize_project(working)?
+}
+
+/// Parses JSON before migrating; error messages are safe to show in the UI.
+pub fn migrate_project_json(json: str) -> Project fails { ProjectLoadError } {
+    let parsed = try {
+        std.json.Value.parse(json)?
+    } catch {
+        _ => fail ProjectLoadError.new(BAD_JSON),
+    }
+    migrate_project(parsed)?
+}

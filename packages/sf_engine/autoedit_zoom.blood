@@ -1,0 +1,1213 @@
+namespace sf_engine.autoedit
+
+// -- NormRect ---------------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct NormRect {
+    pub x: f64 = 0.0,
+    pub y: f64 = 0.0,
+    pub width: f64 = 1.0,
+    pub height: f64 = 1.0,
+}
+
+pub const NormRect.FULL: NormRect = NormRect { x: 0.0, y: 0.0, width: 1.0, height: 1.0 }
+
+pub fn NormRect.default() -> NormRect {
+    NormRect.FULL
+}
+
+pub fn NormRect.map(r: NormRect, x: f64, y: f64) -> (f64, f64) {
+    (r.x + finite_or(x, 0.5) * r.width, r.y + finite_or(y, 0.5) * r.height)
+}
+
+pub fn NormRect.resolved(r: NormRect) -> NormRect {
+    NormRect {
+        x: finite_or(r.x, 0.0),
+        y: finite_or(r.y, 0.0),
+        width: finite_or(r.width, 1.0),
+        height: finite_or(r.height, 1.0),
+    }
+}
+
+pub fn screen_rect_for_clip(clip: sf_core.Clip, canvas_w: f64, canvas_h: f64, padding: Option<f64>) -> NormRect {
+    let cw = if canvas_w.is_finite() && canvas_w > 0.0 { canvas_w } else { 1920.0 }
+    let ch = if canvas_h.is_finite() && canvas_h > 0.0 { canvas_h } else { 1080.0 }
+    let t = clip.transform
+    let ts = if t.scale.is_finite() { t.scale } else { 1.0 }
+    let w = max_f64(t.width * ts, 1.0)
+    let h = max_f64(t.height * ts, 1.0)
+    let x = t.x + t.width * 0.5 - w * 0.5
+    let y = t.y + t.height * 0.5 - h * 0.5
+    let pad = match padding {
+        .Some(p) if p.is_finite() => 1.0 - (clamp(p, 0.0, 100.0) / 100.0) * 0.4,
+        _ => 1.0,
+    }
+    if pad != 1.0 {
+        let px = cw * 0.5
+        let py = ch * 0.5
+        x = px + (x - px) * pad
+        y = py + (y - py) * pad
+        w = w * pad
+        h = h * pad
+    }
+    NormRect { x: x / cw, y: y / ch, width: w / cw, height: h / ch }
+}
+
+// -- Options & errors -------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct AutoZoomOptions {
+    pub cluster_gap: f64 = 3.0,
+    pub margin: f64 = 0.12,
+    pub min_scale: f64 = 1.3,
+    pub mid_scale: f64 = 1.5,
+    pub max_scale: f64 = 2.0,
+    pub lead_in: f64 = 1.2,
+    pub tail: f64 = 1.5,
+    pub min_hold: f64 = 0.8,
+    pub wide_gap: f64 = 1.5,
+    pub far_jump_distance: f64 = 0.34,
+    pub far_jump_min_gap: f64 = 3.5,
+    pub ramp_out: f64 = 1.4,
+    pub min_clicks: u64 = 2,
+    pub min_score: f64 = 2.5,
+    pub max_shot_span: f64 = 8.0,
+    pub max_chain_span: f64 = 12.0,
+    pub edge_overscan: f64 = 0.18,
+    pub screen_rect: NormRect,
+    pub stop_guard: f64 = 0.5,
+    pub drag_distance: f64 = 0.03,
+    pub press_duration: f64 = 0.6,
+    pub buttons: Vec<sf_core.MouseButton>,
+    pub end_time: Option<f64> = .None,
+    pub sample_rate: f64 = 120.0,
+    pub pre_roll: f64 = 1.0,
+    pub post_roll: f64 = 0.5,
+}
+
+pub fn AutoZoomOptions.default() -> AutoZoomOptions {
+    AutoZoomOptions {
+        cluster_gap: 3.0, margin: 0.12,
+        min_scale: 1.3, mid_scale: 1.5, max_scale: 2.0,
+        lead_in: 1.2, tail: 1.5, min_hold: 0.8,
+        wide_gap: 1.5, far_jump_distance: 0.34, far_jump_min_gap: 3.5,
+        ramp_out: 1.4, min_clicks: 2, min_score: 2.5,
+        max_shot_span: 8.0, max_chain_span: 12.0,
+        edge_overscan: ZOOM_EDGE_OVERSCAN_DEFAULT,
+        screen_rect: NormRect.FULL,
+        stop_guard: 0.5, drag_distance: 0.03, press_duration: 0.6,
+        buttons: [sf_core.MouseButton.Left, sf_core.MouseButton.Right],
+        end_time: .None, sample_rate: 120.0, pre_roll: 1.0, post_roll: 0.5,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum AutoZoomSpotlight {
+    Planner,
+    Default,
+    Off,
+    Custom(sf_core.ZoomSpotlight),
+}
+
+@derive(Copy, Eq, Show)
+pub struct ApplyAutoZoomOptions {
+    pub spotlight: AutoZoomSpotlight = AutoZoomSpotlight.Planner,
+    pub ease: Option<sf_core.ZoomEase> = .None,
+    pub replace_existing: bool = false,
+}
+
+pub fn ApplyAutoZoomOptions.default() -> ApplyAutoZoomOptions {
+    ApplyAutoZoomOptions { spotlight: AutoZoomSpotlight.Planner, ease: .None, replace_existing: false }
+}
+
+@derive(Eq)
+pub struct AutoZoomApplyResult {
+    pub project: sf_core.Project,
+    pub added: u64 = 0,
+}
+
+@derive(Eq, Show)
+pub enum AutoZoomError {
+    UnknownClip { clip_id: str },
+}
+
+priv const DEFAULT_SPOTLIGHT: sf_core.ZoomSpotlight = sf_core.ZoomSpotlight {
+    enabled: true, dim: 0.55, radius: 0.55, feather: 0.35,
+}
+priv const CLICK_CONTEXT_PAD: f64 = 0.05
+priv const VIEWPORT_WIDTH_FIT: f64 = 0.60
+priv const VIEWPORT_HEIGHT_FIT: f64 = 0.70
+priv const SCALE_STEP: f64 = 0.05
+priv const ANTICIPATION: f64 = 0.15
+
+// -- Camera sampling (port of camera.rs) ------------------------------------------------------
+
+pub fn track_duration(track: sf_core.TelemetryTrack, end_time: Option<f64>) -> f64 {
+    if end_time is .Some(end) && end.is_finite() {
+        return max_f64(end, 0.0)
+    }
+    let m = 0.0
+    for ev in track.events {
+        let t = ev.time()
+        if t.is_finite() && t > m { m = t }
+    }
+    m
+}
+
+priv fn ease_weight(progress: f64, ease: sf_core.ZoomEase) -> f64 {
+    let x = clamp01(progress)
+    match ease {
+        .Linear => x,
+        .EaseInOut => smoothstep(x),
+        .Spring => {
+            let value = 1.0 - (1.0 + 7.0 * x) * (-7.0 * x).exp()
+            let neg7: f64 = -7.0
+            let end = 1.0 - 8.0 * neg7.exp()
+            clamp01(value / end)
+        }
+    }
+}
+
+priv const CURSOR_SMOOTH_OFFSETS: [f64; 7] = [-0.12, -0.08, -0.04, 0.0, 0.04, 0.08, 0.12]
+priv const CURSOR_SMOOTH_WEIGHTS: [f64; 7] = [
+    0.0183156, 0.169013, 0.641180, 1.0, 0.641180, 0.169013, 0.0183156,
+]
+
+priv fn deadzone_axis(cursor: f64, anchor: f64, deadzone: f64) -> f64 {
+    let delta = cursor - anchor
+    if delta.abs() <= deadzone {
+        anchor
+    } else {
+        cursor - delta.signum() * deadzone
+    }
+}
+
+priv fn blend_envelope(weight_sum: f64) -> f64 {
+    if weight_sum <= 1.0 {
+        weight_sum
+    } else {
+        let excess = weight_sum - 1.0
+        1.0 + excess * (-100.0 * excess).exp()
+    }
+}
+
+pub fn clamp_focus_to_rect(x: f64, y: f64, scale: f64, rect: NormRect, edge_overscan: f64) -> (f64, f64) {
+    let sc = max_f64(scale, 1.0)
+    let r = rect.resolved()
+    let overscan = clamp(finite_or(edge_overscan, 0.0), 0.0, 0.5)
+    let margin = (0.5 - overscan) / sc
+    let min_x = r.x + margin
+    let max_x = r.x + r.width - margin
+    let cx = if min_x > max_x { r.x + r.width * 0.5 } else { clamp(finite_or(x, 0.5), min_x, max_x) }
+    let min_y = r.y + margin
+    let max_y = r.y + r.height - margin
+    let cy = if min_y > max_y { r.y + r.height * 0.5 } else { clamp(finite_or(y, 0.5), min_y, max_y) }
+    (cx, cy)
+}
+
+@derive(Eq, Show)
+priv struct Contribution {
+    weight: f64,
+    scale: f64,
+    cx: f64,
+    cy: f64,
+    velocity: f64,
+    effect: sf_core.ZoomEffect,
+    spotlight: Option<sf_core.ZoomSpotlight>,
+}
+
+priv fn contribution_at(
+    segment: sf_core.ZoomSegment,
+    default_effect: sf_core.ZoomEffect,
+    cursor_path: CursorPath,
+    time: f64,
+    screen_rect: NormRect,
+    edge_overscan: f64,
+) -> Option<Contribution> {
+    if !segment.start.is_finite() || !segment.end.is_finite() {
+        return .None
+    }
+    let start = max_f64(min_f64(segment.start, segment.end), 0.0)
+    let end = max_f64(start, segment.end)
+    let span = end - start
+    let target_scale = clamp(finite_or(segment.scale, 1.0), 1.0, 8.0)
+    if span <= 0.0 || target_scale <= 1.0001 || time < start || time >= end {
+        return .None
+    }
+    let ri_def = min_f64(0.85 + 0.5 * target_scale.ln(), span * 0.48)
+    let ro_def = min_f64(1.4, span * 0.48)
+    let ramp_in = clamp(segment.ramp_in ?? ri_def, 0.0, span)
+    let ramp_out = clamp(segment.ramp_out ?? ro_def, 0.0, span)
+    let in_p = if ramp_in > 0.0 { clamp01((time - start) / ramp_in) } else { 1.0 }
+    let out_p = if ramp_out > 0.0 { clamp01((end - time) / ramp_out) } else { 1.0 }
+    let weight = ease_weight(min_f64(in_p, out_p), segment.ease ?? sf_core.ZoomEase.Spring)
+    if weight <= 0.0 {
+        return .None
+    }
+    let (ax, ay) = clamp_focus_to_rect(
+        finite_or(segment.focus.x, 0.5),
+        finite_or(segment.focus.y, 0.5),
+        target_scale,
+        screen_rect,
+        edge_overscan,
+    )
+    let cx = ax
+    let cy = ay
+    let velocity = 0.0
+    let sample_time = time + ANTICIPATION
+    if segment.focus.mode == sf_core.ZoomFocusMode.Auto && cursor_path.count() > 0 && sample_time >= cursor_path.start {
+        let sx = 0.0
+        let sy = 0.0
+        let ss = 0.0
+        let ws = 0.0
+        let sample = CursorSample.default()
+        for k in 0..7 {
+            sample_cursor(cursor_path, sample_time + CURSOR_SMOOTH_OFFSETS[k], mut sample)
+            let w = CURSOR_SMOOTH_WEIGHTS[k]
+            let sp = if sample.speed.is_finite() { sample.speed } else { sample.vx.hypot(sample.vy) }
+            sx = sx + sample.x * w
+            sy = sy + sample.y * w
+            ss = ss + sp * w
+            ws = ws + w
+        }
+        let sample_x = screen_rect.x + (sx / ws) * screen_rect.width
+        let sample_y = screen_rect.y + (sy / ws) * screen_rect.height
+        let deadzone = 0.30 / target_scale
+        let fx = deadzone_axis(sample_x, ax, deadzone)
+        let fy = deadzone_axis(sample_y, ay, deadzone)
+        let settle = max_f64(ramp_in * 0.5, 0.25)
+        let follow = smoothstep((time - (start + ramp_in)) / settle)
+        cx = lerp(ax, fx, follow)
+        cy = lerp(ay, fy, follow)
+        velocity = (ss / ws) * follow
+    }
+    let (fcx, fcy) = clamp_focus_to_rect(cx, cy, target_scale, screen_rect, edge_overscan)
+    .Some(Contribution {
+        weight,
+        scale: target_scale,
+        cx: fcx,
+        cy: fcy,
+        velocity,
+        effect: segment.resolved_effect(default_effect),
+        spotlight: segment.spotlight,
+    })
+}
+
+priv fn reset_camera_state(mut out: CameraState) {
+    out.scale = 1.0
+    out.cx = 0.5
+    out.cy = 0.5
+    out.velocity = 0.0
+    out.spotlight = CameraSpotlightState.default()
+    out.effect = sf_core.ZoomEffect.Classic
+    out.weight = 0.0
+    out.tilt_x = 0.0
+    out.tilt_y = 0.0
+    out.perspective = 0.0
+    out.tilt_z = 0.0
+    out.window_offset_x = 0.0
+    out.window_offset_y = 0.0
+    out.window_lift = 0.0
+    out.shadow_offset_x = 0.0
+    out.shadow_offset_y = 0.0
+    out.shadow_lift = 0.0
+    out.bg_offset_x = 0.0
+    out.bg_offset_y = 0.0
+    out.bg_scale = 1.0
+    out.bg_blur_boost = 0.0
+    out.lens_distortion = 0.0
+    out.lens_vignette = 0.0
+}
+
+priv fn add_tilt_share(mut tilt: ZoomTilt, effect: sf_core.ZoomEffect, cw: f64, cx: f64, cy: f64, time: f64, share: f64) {
+    if effect == sf_core.ZoomEffect.Classic { return }
+    let part = zoom_effect_tilt(effect, cw, cx, cy, time)
+    let persp = part.perspective * cw
+    tilt.pitch = tilt.pitch + part.pitch * share
+    tilt.yaw = tilt.yaw + part.yaw * share
+    tilt.roll = tilt.roll + part.roll * share
+    tilt.perspective = tilt.perspective + persp * share
+    tilt.window_offset_x = tilt.window_offset_x + part.window_offset_x * share
+    tilt.window_offset_y = tilt.window_offset_y + part.window_offset_y * share
+    tilt.window_lift = tilt.window_lift + part.window_lift * share
+    tilt.shadow_offset_x = tilt.shadow_offset_x + part.shadow_offset_x * share
+    tilt.shadow_offset_y = tilt.shadow_offset_y + part.shadow_offset_y * share
+    tilt.shadow_lift = tilt.shadow_lift + part.shadow_lift * share
+    tilt.bg_offset_x = tilt.bg_offset_x + part.bg_offset_x * share
+    tilt.bg_offset_y = tilt.bg_offset_y + part.bg_offset_y * share
+    tilt.bg_scale = tilt.bg_scale + (part.bg_scale - 1.0) * share
+    tilt.bg_blur_boost = tilt.bg_blur_boost + part.bg_blur_boost * share
+    tilt.lens_distortion = tilt.lens_distortion + part.lens_distortion * share
+    tilt.lens_vignette = tilt.lens_vignette + part.lens_vignette * share
+}
+
+priv fn camera_at_range(
+    segments: Vec<sf_core.ZoomSegment>,
+    first_idx: u64,
+    default_effect: sf_core.ZoomEffect,
+    cursor: CursorPath,
+    time: f64,
+    screen_rect: NormRect,
+    edge_overscan: f64,
+    mut out: CameraState,
+) {
+    reset_camera_state(mut out)
+    if !time.is_finite() || first_idx >= segments.len() {
+        return
+    }
+    let rect = screen_rect.resolved()
+    let weight_sum = 0.0
+    let log_scale_sum = 0.0
+    let cx_sum = 0.0
+    let cy_sum = 0.0
+    let vel_sum = 0.0
+    let active_count: u64 = 0
+    let solo_effect = sf_core.ZoomEffect.Classic
+    let solo_spot: Option<sf_core.ZoomSpotlight> = .None
+    let end_idx = first_idx
+    for idx in first_idx..segments.len() {
+        let seg = segments[idx]
+        if seg.start > time {
+            break
+        }
+        end_idx = idx + 1
+        let .Some(c) = contribution_at(seg, default_effect, cursor, time, rect, edge_overscan) else { continue }
+        weight_sum = weight_sum + c.weight
+        log_scale_sum = log_scale_sum + c.weight * c.scale.ln()
+        cx_sum = cx_sum + c.weight * c.cx
+        cy_sum = cy_sum + c.weight * c.cy
+        vel_sum = vel_sum + c.weight * c.velocity
+        if active_count == 0 {
+            solo_effect = c.effect
+            solo_spot = c.spotlight
+        }
+        active_count += 1
+    }
+    if weight_sum <= 0.0 || !weight_sum.is_finite() {
+        return
+    }
+    let cw = blend_envelope(weight_sum)
+    let target_scale = (log_scale_sum / weight_sum).exp()
+    let scale = log_lerp(1.0, target_scale, cw)
+    let b_cx = lerp(0.5, cx_sum / weight_sum, cw)
+    let b_cy = lerp(0.5, cy_sum / weight_sum, cw)
+    let (cx, cy) = clamp_focus_to_rect(b_cx, b_cy, scale, rect, edge_overscan * cw)
+    out.scale = scale
+    out.cx = cx
+    out.cy = cy
+    out.velocity = (vel_sum / weight_sum) * cw
+    out.weight = cw
+
+    let tilt = ZoomTilt.identity()
+    let spot_i = 0.0
+    let spot_r = 0.0
+    let spot_f = 0.0
+    if active_count == 1 {
+        out.effect = solo_effect
+        add_tilt_share(mut tilt, solo_effect, cw, cx, cy, time, 1.0)
+        if solo_spot is .Some(sp) && sp.enabled {
+            spot_i = clamp01(sp.dim)
+            spot_r = clamp(sp.radius, 0.0, 1.0)
+            spot_f = clamp01(sp.feather)
+        }
+    } else {
+        let dom_w = -1.0
+        for idx in first_idx..end_idx {
+            let .Some(c) = contribution_at(segments[idx], default_effect, cursor, time, rect, edge_overscan) else { continue }
+            let share = c.weight / weight_sum
+            if c.weight > dom_w {
+                dom_w = c.weight
+                out.effect = c.effect
+            }
+            add_tilt_share(mut tilt, c.effect, cw, cx, cy, time, share)
+            if c.spotlight is .Some(sp) && sp.enabled {
+                spot_i = spot_i + share * clamp01(sp.dim)
+                spot_r = spot_r + share * clamp(sp.radius, 0.0, 1.0)
+                spot_f = spot_f + share * clamp01(sp.feather)
+            }
+        }
+    }
+    out.tilt_x = tilt.pitch
+    out.tilt_y = tilt.yaw
+    out.perspective = tilt.perspective
+    out.tilt_z = tilt.roll
+    out.window_offset_x = tilt.window_offset_x
+    out.window_offset_y = tilt.window_offset_y
+    out.window_lift = tilt.window_lift
+    out.shadow_offset_x = tilt.shadow_offset_x
+    out.shadow_offset_y = tilt.shadow_offset_y
+    out.shadow_lift = tilt.shadow_lift
+    out.bg_offset_x = tilt.bg_offset_x
+    out.bg_offset_y = tilt.bg_offset_y
+    out.bg_scale = tilt.bg_scale
+    out.bg_blur_boost = tilt.bg_blur_boost
+    out.lens_distortion = tilt.lens_distortion
+    out.lens_vignette = tilt.lens_vignette
+    if spot_i > 0.0 {
+        out.spotlight.intensity = spot_i * cw
+        out.spotlight.radius = spot_r * cw
+        out.spotlight.feather = spot_f * cw
+    }
+}
+
+priv fn camera_at_parts(
+    segments: Vec<sf_core.ZoomSegment>,
+    default_effect: sf_core.ZoomEffect,
+    cursor: CursorPath,
+    time: f64,
+    screen_rect: NormRect,
+    edge_overscan: f64,
+    mut out: CameraState,
+) {
+    camera_at_range(segments, 0, default_effect, cursor, time, screen_rect, edge_overscan, mut out)
+}
+
+pub fn camera_at(plan: ZoomPlan, time: f64, mut out: CameraState) {
+    camera_at_parts(plan.segments, plan.default_effect, plan.cursor, time, NormRect.FULL, ZOOM_EDGE_OVERSCAN_DEFAULT, mut out)
+}
+
+pub fn sample_camera_into(keyframes: Vec<CameraKeyframe>, time: f64, mut out: CameraPose) {
+    out.scale = 1.0
+    out.cx = 0.5
+    out.cy = 0.5
+    if keyframes.is_empty() { return }
+    let first = keyframes[0]
+    let last = keyframes[keyframes.len() - 1]
+    if time <= first.t || time >= last.t {
+        let f = if time <= first.t { first } else { last }
+        out.scale = f.scale
+        out.cx = f.cx
+        out.cy = f.cy
+        return
+    }
+    let lo: u64 = 0
+    let hi: u64 = keyframes.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if keyframes[mid].t <= time { lo = mid + 1 } else { hi = mid }
+    }
+    let idx = if lo == 0 { 0 } else { lo - 1 }
+    let before = keyframes[idx]
+    let nxt = if idx + 1 < keyframes.len() { idx + 1 } else { keyframes.len() - 1 }
+    let after = keyframes[nxt]
+    let span = after.t - before.t
+    let alpha = if span > 0.0 { clamp01((time - before.t) / span) } else { 0.0 }
+    out.scale = log_lerp(before.scale, after.scale, alpha)
+    out.cx = lerp(before.cx, after.cx, alpha)
+    out.cy = lerp(before.cy, after.cy, alpha)
+}
+
+pub fn sample_camera_at(keyframes: Vec<CameraKeyframe>, time: f64) -> CameraPose {
+    let p = CameraPose.default()
+    sample_camera_into(keyframes, time, mut p)
+    p
+}
+
+pub fn build_camera_keyframes(
+    track: sf_core.TelemetryTrack,
+    segments: Vec<sf_core.ZoomSegment>,
+    options: AutoZoomOptions,
+    cursor_path: CursorPath,
+) -> Vec<CameraKeyframe> {
+    if segments.is_empty() { return [] }
+    let first_start = std.f64.INFINITY
+    let last_end = std.f64.NEG_INFINITY
+    for s in segments {
+        if s.start.is_finite() && s.end.is_finite() {
+            if s.start < first_start { first_start = s.start }
+            if s.end > last_end { last_end = s.end }
+        }
+    }
+    if !first_start.is_finite() || !last_end.is_finite() { return [] }
+    let rate = clamp(options.sample_rate, 24.0, 480.0)
+    let pre = max_f64(options.pre_roll, 0.0)
+    let post = max_f64(options.post_roll, 0.0)
+    let duration = max_f64(track_duration(track, options.end_time), last_end + post)
+    let from = max_f64(first_start - pre, 0.0)
+    let to = min_f64(duration, max_f64(last_end + post, from + 1.0 / rate))
+    let raw_count = ((to - from) * rate).floor().to_u64() + 1
+    let count = if raw_count < 2 { 2 } else { raw_count }
+    let dt = 1.0 / rate
+    let cam = CameraState.default()
+    let frames: Vec<CameraKeyframe> = Vec.with_capacity(count)
+    let rect = options.screen_rect.resolved()
+    let overscan = finite_or(options.edge_overscan, ZOOM_EDGE_OVERSCAN_DEFAULT)
+    let first_idx: u64 = 0
+    for frame in 0..count {
+        let t = from + frame.to_f64() * dt
+        while first_idx < segments.len() && segments[first_idx].end <= t {
+            first_idx += 1
+        }
+        camera_at_range(segments, first_idx, sf_core.ZoomEffect.Classic, cursor_path, t, rect, overscan, mut cam)
+        frames.push(CameraKeyframe { t, scale: cam.scale, cx: cam.cx, cy: cam.cy })
+    }
+    frames
+}
+
+// -- Click extraction, scoring, clustering, drafting ------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv struct RawClick {
+    t: f64,
+    x: f64,
+    y: f64,
+}
+
+@derive(Copy, Eq, Show)
+priv struct ScoredClick {
+    t: f64,
+    x: f64,
+    y: f64,
+    score: f64,
+    typing_follows: bool,
+}
+
+priv struct ClickShot {
+    clicks: Vec<ScoredClick>,
+    bounds: Bounds,
+}
+
+priv fn shot_score_sum(s: ClickShot) -> f64 {
+    let total = 0.0
+    for c in s.clicks { total = total + c.score }
+    total
+}
+
+priv fn shot_score_max(s: ClickShot) -> f64 {
+    let best = std.f64.NEG_INFINITY
+    for c in s.clicks {
+        if c.score > best { best = c.score }
+    }
+    best
+}
+
+priv fn shot_has_typing(s: ClickShot) -> bool {
+    for c in s.clicks {
+        if c.typing_follows { return true }
+    }
+    false
+}
+
+priv struct Draft {
+    segment: sf_core.ZoomSegment,
+    first_t: f64,
+    last_t: f64,
+}
+
+priv fn point_bounds(x: f64, y: f64) -> Bounds {
+    Bounds { x, y, w: 0.0, h: 0.0 }
+}
+
+priv fn union_bounds(a: Bounds, b: Bounds) -> Bounds {
+    let x = min_f64(a.x, b.x)
+    let y = min_f64(a.y, b.y)
+    let right = max_f64(a.x + a.w, b.x + b.w)
+    let bottom = max_f64(a.y + a.h, b.y + b.h)
+    Bounds { x, y, w: right - x, h: bottom - y }
+}
+
+priv fn padded_bounds(b: Bounds) -> Bounds {
+    Bounds { x: b.x - CLICK_CONTEXT_PAD, y: b.y - CLICK_CONTEXT_PAD, w: b.w + 2.0 * CLICK_CONTEXT_PAD, h: b.h + 2.0 * CLICK_CONTEXT_PAD }
+}
+
+priv fn resolved_range(options: AutoZoomOptions) -> (f64, f64) {
+    let lo = clamp(finite_or(options.min_scale, 1.3), 1.0, 8.0)
+    let hi = clamp(finite_or(options.max_scale, 2.0), lo, 8.0)
+    (lo, hi)
+}
+
+priv fn fit_scale(bounds: Bounds, options: AutoZoomOptions) -> f64 {
+    let (min_s, max_s) = resolved_range(options)
+    let p = padded_bounds(bounds)
+    let fw = if p.w > 1e-9 { VIEWPORT_WIDTH_FIT / p.w } else { std.f64.INFINITY }
+    let fh = if p.h > 1e-9 { VIEWPORT_HEIGHT_FIT / p.h } else { std.f64.INFINITY }
+    let c = clamp(min_f64(fw, fh), min_s, max_s)
+    let q = (c / SCALE_STEP).round() * SCALE_STEP
+    clamp(q, min_s, max_s)
+}
+
+priv fn fits_at(bounds: Bounds, scale: f64) -> bool {
+    let p = padded_bounds(bounds)
+    p.w * scale <= VIEWPORT_WIDTH_FIT + 1e-9 && p.h * scale <= VIEWPORT_HEIGHT_FIT + 1e-9
+}
+
+priv fn is_in_hud(rects: Vec<sf_core.TelemetryRect>, t: f64, x: f64, y: f64) -> bool {
+    let lo: u64 = 0
+    let hi: u64 = rects.len()
+    let cutoff = t + 0.35
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if rects[mid].t.is_finite() && rects[mid].t <= cutoff { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { return false }
+    let r = rects[lo - 1]
+    let pad = 0.005
+    x >= r.x - pad && x <= r.x + r.w + pad && y >= r.y - pad && y <= r.y + r.h + pad
+}
+
+priv fn button_allowed(buttons: Vec<sf_core.MouseButton>, b: sf_core.MouseButton) -> bool {
+    for x in buttons {
+        if x == b { return true }
+    }
+    false
+}
+
+priv fn extract_clicks(track: sf_core.TelemetryTrack, options: AutoZoomOptions) -> Vec<RawClick> {
+    let hud_rects: Vec<sf_core.TelemetryRect> = track.hud_rects ?? []
+    let end_time = track_duration(track, options.end_time)
+    let stop_at = match options.end_time {
+        .Some(_) => end_time - max_f64(options.stop_guard, 0.0),
+        .None => std.f64.INFINITY,
+    }
+    let press_dur = max_f64(options.press_duration, 0.05)
+    let drag_dist = max_f64(options.drag_distance, 0.0)
+    let has_p: [bool; 3] = [false, false, false]
+    let pt: [f64; 3] = [0.0, 0.0, 0.0]
+    let px: [f64; 3] = [0.0, 0.0, 0.0]
+    let py: [f64; 3] = [0.0, 0.0, 0.0]
+    let clicks: Vec<RawClick> = []
+    for ev in track.events {
+        match ev {
+            .Down { t, x, y, button } => {
+                if button_allowed(options.buttons, button) && t.is_finite() && x.is_finite() && y.is_finite() {
+                    let i = button_index(button)
+                    has_p[i] = true
+                    pt[i] = t
+                    px[i] = x
+                    py[i] = y
+                }
+            }
+            .Up { t, x, y, button } => {
+                let i = button_index(button)
+                if !has_p[i] { continue }
+                has_p[i] = false
+                let held = t - pt[i]
+                let moved = (x - px[i]).hypot(y - py[i])
+                if held > press_dur || moved > drag_dist || pt[i] > stop_at || is_in_hud(hud_rects, pt[i], px[i], py[i]) {
+                    continue
+                }
+                clicks.push(RawClick { t: pt[i], x: px[i], y: py[i] })
+            }
+            _ => (),
+        }
+    }
+    clicks.sort_by { (a: RawClick, b: RawClick) -> Ordering => f64_cmp(a.t, b.t) }
+    clicks
+}
+
+priv fn key_press_times(track: sf_core.TelemetryTrack) -> Vec<f64> {
+    let times: Vec<f64> = []
+    for ev in track.events {
+        if ev is .Key { t, key, down, .. } && down && t.is_finite() && !is_modifier_key(key) {
+            times.push(t)
+        }
+    }
+    times.sort_by { (a: f64, b: f64) -> Ordering => f64_cmp(a, b) }
+    times
+}
+
+priv fn wheel_times(track: sf_core.TelemetryTrack) -> Vec<f64> {
+    let times: Vec<f64> = []
+    for ev in track.events {
+        if ev is .Wheel { t, .. } && t.is_finite() {
+            times.push(t)
+        }
+    }
+    times.sort_by { (a: f64, b: f64) -> Ordering => f64_cmp(a, b) }
+    times
+}
+
+priv fn count_in_window(times: Vec<f64>, from: f64, to: f64) -> u64 {
+    let lo1: u64 = 0
+    let hi1: u64 = times.len()
+    while lo1 < hi1 {
+        let mid = lo1 + (hi1 - lo1) / 2
+        if times[mid] <= from { lo1 = mid + 1 } else { hi1 = mid }
+    }
+    let lo2: u64 = 0
+    let hi2: u64 = times.len()
+    while lo2 < hi2 {
+        let mid = lo2 + (hi2 - lo2) / 2
+        if times[mid] <= to { lo2 = mid + 1 } else { hi2 = mid }
+    }
+    if hi2 > lo1 { hi2 - lo1 } else { 0 }
+}
+
+priv fn cursor_covers(cursor: CursorPath, from: f64, to: f64) -> bool {
+    cursor.count() > 0 && cursor.start <= from + 1e-9 && cursor.end() + 1e-9 >= to
+}
+
+priv fn cursor_speed_at(cursor: CursorPath, t: f64) -> f64 {
+    let s = CursorSample.default()
+    sample_cursor(cursor, t, mut s)
+    if s.vx.is_finite() && s.vy.is_finite() { s.vx.hypot(s.vy) } else { 0.0 }
+}
+
+priv fn cursor_dwell_before(cursor: CursorPath, t: f64) -> bool {
+    let from = t - 0.4
+    if !cursor_covers(cursor, from, t) { return false }
+    for i in 0..=8 {
+        if cursor_speed_at(cursor, from + 0.4 * i.to_f64() / 8.0) >= 0.08 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn cursor_pathlen(cursor: CursorPath, from: f64, to: f64, steps: u64) -> f64 {
+    if !cursor_covers(cursor, from, to) { return 0.0 }
+    let s = CursorSample.default()
+    let dist = 0.0
+    let has_prev = false
+    let px = 0.0
+    let py = 0.0
+    for i in 0..=steps {
+        let st = from + (to - from) * i.to_f64() / steps.to_f64()
+        sample_cursor(cursor, st, mut s)
+        let cx = finite_or(s.x, 0.5)
+        let cy = finite_or(s.y, 0.5)
+        if has_prev {
+            dist = dist + (cx - px).hypot(cy - py)
+        }
+        has_prev = true
+        px = cx
+        py = cy
+    }
+    dist
+}
+
+priv fn cursor_displacement_between(cursor: CursorPath, from: f64, to: f64) -> f64 {
+    if !cursor_covers(cursor, from, to) { return std.f64.INFINITY }
+    let a = CursorSample.default()
+    let b = CursorSample.default()
+    sample_cursor(cursor, from, mut a)
+    sample_cursor(cursor, to, mut b)
+    (finite_or(b.x, 0.5) - finite_or(a.x, 0.5)).hypot(finite_or(b.y, 0.5) - finite_or(a.y, 0.5))
+}
+
+priv fn score_clicks(clicks: Vec<RawClick>, cursor: CursorPath, options: AutoZoomOptions, track: sf_core.TelemetryTrack) -> Vec<ScoredClick> {
+    let rect = options.screen_rect.resolved()
+    let keys = key_press_times(track)
+    let wheels = wheel_times(track)
+    let scored: Vec<ScoredClick> = Vec.with_capacity(clicks.len())
+    let sample = CursorSample.default()
+    for i in 0..clicks.len() {
+        let c = clicks[i]
+        let prev_dbl = i > 0 && c.t - clicks[i - 1].t < 0.4 && (c.x - clicks[i - 1].x).hypot(c.y - clicks[i - 1].y) < 0.03
+        let next_dbl = i + 1 < clicks.len() && clicks[i + 1].t - c.t < 0.4 && (clicks[i + 1].x - c.x).hypot(clicks[i + 1].y - c.y) < 0.03
+        let dbl = prev_dbl || next_dbl
+        let dwell = cursor_dwell_before(cursor, c.t)
+        let speed = cursor_speed_at(cursor, c.t)
+        let settled = cursor_covers(cursor, c.t - 0.25, c.t) && speed <= 0.35 && (
+            cursor_pathlen(cursor, c.t - 0.25, c.t, 15) <= 0.09 ||
+            (speed <= 0.30 && cursor_displacement_between(cursor, c.t - 0.25, c.t) <= 0.02)
+        )
+        let post_settled = cursor_covers(cursor, c.t - 0.1, c.t + 0.35) && cursor_displacement_between(cursor, c.t, c.t + 0.3) <= 0.05
+        let approach = cursor_pathlen(cursor, c.t - 1.0, c.t, 30) > 0.35
+        let typing = count_in_window(keys, c.t, c.t + 1.5) >= 3
+        let wheel = for wt in wheels {
+            if (wt - c.t).abs() <= 1.0 { break true }
+        } else { false }
+        sample_cursor(cursor, c.t, mut sample)
+        let deliberate_shape = sample.shape is .Pointer | .Grab | .Text
+        let score: f64 = 1.0
+        if dbl { score = score + 2.0 }
+        if dwell || settled { score = score + 1.5 }
+        if post_settled { score = score + 0.5 }
+        if deliberate_shape { score = score + 0.5 }
+        if approach { score = score + 0.5 }
+        if typing { score = score + 1.5 }
+        if wheel { score = score + 0.5 }
+        if speed > 0.9 { score = score - 1.5 }
+        let (mx, my) = rect.map(c.x, c.y)
+        scored.push(ScoredClick { t: c.t, x: mx, y: my, score, typing_follows: typing })
+    }
+    scored
+}
+
+priv fn cluster_clicks(clicks: Vec<ScoredClick>, options: AutoZoomOptions) -> Vec<ClickShot> {
+    let cluster_gap = max_f64(finite_or(options.cluster_gap, 3.0), 0.1)
+    let max_span = max_f64(finite_or(options.max_shot_span, 8.0), 0.1)
+    let (min_scale, _) = resolved_range(options)
+    let shots: Vec<ClickShot> = []
+    for c in clicks {
+        if !shots.is_empty() {
+            let last_i = shots.len() - 1
+            let prev = shots[last_i].clicks[shots[last_i].clicks.len() - 1]
+            let first = shots[last_i].clicks[0]
+            let gap = c.t - prev.t
+            let span = c.t - first.t
+            let ub = union_bounds(shots[last_i].bounds, point_bounds(c.x, c.y))
+            if gap <= cluster_gap && span <= max_span + 1e-9 && fits_at(ub, min_scale) {
+                shots[last_i].clicks.push(c)
+                shots[last_i].bounds = ub
+                continue
+            }
+        }
+        shots.push(ClickShot { clicks: [c], bounds: point_bounds(c.x, c.y) })
+    }
+    shots
+}
+
+priv fn keep_shot(shot: ClickShot, options: AutoZoomOptions) -> bool {
+    let min_clicks = if options.min_clicks < 1 { 1 } else { options.min_clicks }
+    let min_score = finite_or(options.min_score, 2.5)
+    shot.clicks.len() >= min_clicks || shot_score_max(shot) >= min_score || shot_score_sum(shot) >= min_score || shot_has_typing(shot)
+}
+
+priv fn merge_adjacent_shots(shots: Vec<ClickShot>, options: AutoZoomOptions) -> Vec<ClickShot> {
+    let wide_gap = max_f64(finite_or(options.wide_gap, 1.5), 0.0)
+    let max_chain = max_f64(finite_or(options.max_chain_span, 12.0), 0.1)
+    let (min_scale, _) = resolved_range(options)
+    let merged: Vec<ClickShot> = []
+    for shot in shots {
+        if merged.is_empty() {
+            merged.push(shot.clone())
+            continue
+        }
+        let pi = merged.len() - 1
+        let prev_last = merged[pi].clicks[merged[pi].clicks.len() - 1].t
+        let next_first = shot.clicks[0].t
+        let gap = next_first - prev_last
+        let ub = union_bounds(merged[pi].bounds, shot.bounds)
+        let chain_start = merged[pi].clicks[0].t
+        let chain_end = shot.clicks[shot.clicks.len() - 1].t
+        if gap <= wide_gap + 1e-9 && fits_at(ub, min_scale) && chain_end - chain_start <= max_chain + 1e-9 {
+            for c in shot.clicks { merged[pi].clicks.push(c) }
+            merged[pi].bounds = ub
+        } else {
+            merged.push(shot.clone())
+        }
+    }
+    merged
+}
+
+priv fn weighted_centroid(clicks: Vec<ScoredClick>, bounds: Bounds) -> (f64, f64) {
+    let ws = 0.0
+    let xs = 0.0
+    let ys = 0.0
+    for c in clicks {
+        let w = max_f64(c.score, 0.05)
+        ws = ws + w
+        xs = xs + c.x * w
+        ys = ys + c.y * w
+    }
+    if ws > 0.0 {
+        (xs / ws, ys / ws)
+    } else {
+        (bounds.x + bounds.w * 0.5, bounds.y + bounds.h * 0.5)
+    }
+}
+
+priv fn shot_outranks(a: ClickShot, b: ClickShot) -> bool {
+    if a.clicks.len() != b.clicks.len() { return a.clicks.len() > b.clicks.len() }
+    let as_ = shot_score_sum(a)
+    let bs_ = shot_score_sum(b)
+    if (as_ - bs_).abs() > 1e-9 { return as_ > bs_ }
+    let a_span = a.clicks[a.clicks.len() - 1].t - a.clicks[0].t
+    let b_span = b.clicks[b.clicks.len() - 1].t - b.clicks[0].t
+    if (a_span - b_span).abs() > 1e-9 { return a_span > b_span }
+    a.clicks[0].t <= b.clicks[0].t
+}
+
+priv fn fast_far_jump(a: ClickShot, b: ClickShot, distance: f64, min_gap: f64) -> bool {
+    let a_last = a.clicks[a.clicks.len() - 1]
+    let b_first = b.clicks[0]
+    if b_first.t - a_last.t >= min_gap - 1e-9 { return false }
+    let (ax, ay) = weighted_centroid(a.clicks, a.bounds)
+    let (bx, by) = weighted_centroid(b.clicks, b.bounds)
+    (bx - ax).hypot(by - ay) > distance + 1e-9
+}
+
+priv fn prune_far_fast_jumps(mut shots: Vec<ClickShot>, options: AutoZoomOptions) -> Vec<ClickShot> {
+    let distance = max_f64(finite_or(options.far_jump_distance, 0.34), 0.0)
+    let min_gap = max_f64(finite_or(options.far_jump_min_gap, 3.5), 0.0)
+    if distance <= 0.0 && min_gap <= 0.0 { return shots.clone() }
+    let i: u64 = 0
+    while i + 1 < shots.len() {
+        if !fast_far_jump(shots[i], shots[i + 1], distance, min_gap) {
+            i += 1
+            continue
+        }
+        let drop = if shot_outranks(shots[i], shots[i + 1]) { i + 1 } else { i }
+        if drop < shots.len() {
+            let last_s = shots.len() - 1
+            for k in drop..last_s {
+                shots[k] = shots[k + 1].clone()
+            }
+            shots.truncate(last_s)
+        }
+        i = if i > 0 { i - 1 } else { 0 }
+    }
+    shots.clone()
+}
+
+priv fn draft_from_shot(shot: ClickShot, options: AutoZoomOptions) -> Draft {
+    let first = shot.clicks[0]
+    let last = shot.clicks[shot.clicks.len() - 1]
+    let scale = fit_scale(shot.bounds, options)
+    let rect = options.screen_rect.resolved()
+    let overscan = finite_or(options.edge_overscan, ZOOM_EDGE_OVERSCAN_DEFAULT)
+    let (raw_x, raw_y) = weighted_centroid(shot.clicks, shot.bounds)
+    let (cx, cy) = clamp_focus_to_rect(raw_x, raw_y, scale, rect, overscan)
+    let lead_in = max_f64(finite_or(options.lead_in, 1.2), 0.0)
+    let tail = max_f64(finite_or(options.tail, 1.5), 0.05)
+    let min_hold = max_f64(finite_or(options.min_hold, 0.8), 0.0)
+    let ramp_out_lim = max_f64(finite_or(options.ramp_out, 1.4), 0.0)
+    let start = max_f64(first.t - lead_in, 0.0)
+    let ramp_in = max_f64(first.t - start, 0.0)
+    let hold_end = max_f64(last.t + tail, first.t + min_hold)
+    let end = hold_end + ramp_out_lim
+    if options.end_time is .Some(lim) && lim.is_finite() {
+        end = max_f64(min_f64(end, max_f64(lim, 0.0)), start)
+    }
+    let ramp_out = clamp(end - hold_end, 0.0, ramp_out_lim)
+    let seg = sf_core.ZoomSegment {
+        id: "",
+        start,
+        end,
+        scale,
+        focus: sf_core.ZoomFocus { mode: sf_core.ZoomFocusMode.Auto, x: cx, y: cy },
+        spotlight: .Some(sf_core.ZoomSpotlight {
+            enabled: false,
+            dim: DEFAULT_SPOTLIGHT.dim,
+            radius: DEFAULT_SPOTLIGHT.radius,
+            feather: DEFAULT_SPOTLIGHT.feather,
+        }),
+        ease: .Some(sf_core.ZoomEase.Spring),
+        effect: .None,
+        ramp_in: .Some(ramp_in),
+        ramp_out: .Some(ramp_out),
+        clicks: .Some(shot.clicks.len().to_u32()),
+        focus_width: .Some(shot.bounds.w),
+        focus_height: .Some(shot.bounds.h),
+        extra: Map.new(),
+    }
+    Draft { segment: seg, first_t: first.t, last_t: last.t }
+}
+
+priv fn enforce_wide_gaps(mut drafts: Vec<Draft>, wide_gap: f64, min_hold: f64) -> Vec<Draft> {
+    if wide_gap <= 0.0 || drafts.len() < 2 { return drafts.clone() }
+    let i: u64 = 0
+    while i + 1 < drafts.len() {
+        let gap = drafts[i + 1].segment.start - drafts[i].segment.end
+        if gap >= wide_gap - 1e-9 {
+            i += 1
+            continue
+        }
+        let deficit = wide_gap - gap
+        let min_prev_end = min_f64(max_f64(drafts[i].last_t, drafts[i].first_t + min_hold), drafts[i].segment.end)
+        let prev_ro = max_f64(drafts[i].segment.ramp_out ?? 0.0, 0.0)
+        let next_ri = max_f64(drafts[i + 1].segment.ramp_in ?? 0.0, 0.0)
+        let prev_avail = max_f64(drafts[i].segment.end - min_prev_end - prev_ro * 0.5, 0.0)
+        let next_avail = max_f64((drafts[i + 1].first_t - next_ri * 0.5) - drafts[i + 1].segment.start, 0.0)
+        if prev_avail + next_avail + 1e-9 < deficit {
+            let pref = max_f64(prev_ro, next_ri)
+            let next_first = drafts[i + 1].first_t
+            let xf = min_f64(pref, max_f64(next_first - min_prev_end, 0.0))
+            if xf > 1e-9 {
+                drafts[i].segment.end = next_first
+                drafts[i].segment.ramp_out = .Some(xf)
+                drafts[i + 1].segment.start = next_first - xf
+                drafts[i + 1].segment.ramp_in = .Some(xf)
+            }
+            i += 1
+            continue
+        }
+        let trim_prev = min_f64(deficit, prev_avail)
+        let trim_next = deficit - trim_prev
+        let new_end = drafts[i].segment.end - trim_prev
+        let orig_ro = drafts[i].segment.ramp_out ?? 0.0
+        let new_hold_end = min_f64(max_f64(new_end - orig_ro, min_prev_end), new_end)
+        drafts[i].segment.ramp_out = .Some(clamp(new_end - new_hold_end, 0.0, orig_ro))
+        drafts[i].segment.end = new_end
+        let new_start = drafts[i + 1].segment.start + trim_next
+        drafts[i + 1].segment.start = new_start
+        drafts[i + 1].segment.ramp_in = .Some(max_f64(drafts[i + 1].first_t - new_start, 0.0))
+        i += 1
+    }
+    drafts.clone()
+}
+
+priv fn build_zoom_segments_with_cursor(track: sf_core.TelemetryTrack, options: AutoZoomOptions, cursor: CursorPath) -> Vec<sf_core.ZoomSegment> {
+    let clicks = extract_clicks(track, options)
+    if clicks.is_empty() { return [] }
+    let scored = score_clicks(clicks, cursor, options, track)
+    let shots = cluster_clicks(scored, options)
+    let kept: Vec<ClickShot> = []
+    for s in move shots {
+        if keep_shot(s, options) { kept.push(s) }
+    }
+    if kept.is_empty() { return [] }
+    let merged = merge_adjacent_shots(kept, options)
+    let pruned = prune_far_fast_jumps(mut merged, options)
+    let drafts: Vec<Draft> = Vec.with_capacity(pruned.len())
+    for s in pruned {
+        drafts.push(draft_from_shot(s, options))
+    }
+    let gaps = max_f64(finite_or(options.wide_gap, 1.5), 0.0)
+    let min_hold = max_f64(finite_or(options.min_hold, 0.8), 0.0)
+    let final_drafts = enforce_wide_gaps(mut drafts, gaps, min_hold)
+    let out: Vec<sf_core.ZoomSegment> = Vec.with_capacity(final_drafts.len())
+    for i in 0..final_drafts.len() {
+        let seg = final_drafts[i].segment.clone()
+        seg.id = "zoom-${i}"
+        out.push(seg)
+    }
+    out
+}
+
+priv fn zoom_cursor_options(options: AutoZoomOptions) -> CursorOptions {
+    let rate = clamp(finite_or(options.sample_rate, 120.0), 24.0, 480.0)
+    CursorOptions { sample_rate: max_f64(rate, 120.0), ..CursorOptions.default() }
+}
+
+pub fn build_zoom_segments(track: sf_core.TelemetryTrack, options: AutoZoomOptions) -> Vec<sf_core.ZoomSegment> {
+    let cursor = build_cursor_path(track, zoom_cursor_options(options))
+    build_zoom_segments_with_cursor(track, options, cursor)
+}
+
+pub fn plan_auto_zoom(track: sf_core.TelemetryTrack, options: AutoZoomOptions) -> ZoomPlan {
+    let cursor = build_cursor_path(track, zoom_cursor_options(options))
+    let segments = build_zoom_segments_with_cursor(track, options, cursor)
+    let keyframes = build_camera_keyframes(track, segments, options, cursor)
+    ZoomPlan {
+        default_effect: sf_core.ZoomEffect.Classic,
+        segments,
+        keyframes,
+        duration: track_duration(track, options.end_time),
+        cursor,
+    }
+}
+
+priv fn block_prefix(clip_id: str) -> str {
+    "zoom-${clip_id.len()}-${clip_id}-"
+}
+
+priv fn resolve_spotlight(opt: AutoZoomSpotlight) -> Option<sf_core.ZoomSpotlight> {
+    match opt {
+        .Planner => .None,
+        .Default => .Some(DEFAULT_SPOTLIGHT),
+        .Off => .Some(sf_core.ZoomSpotlight {
+            enabled: false,
+            dim: DEFAULT_SPOTLIGHT.dim,
+            radius: DEFAULT_SPOTLIGHT.radius,
+            feather: DEFAULT_SPOTLIGHT.feather,
+        }),
+        .Custom(sp) => .Some(sf_core.ZoomSpotlight {
+            enabled: sp.enabled,
+            dim: clamp01(sp.dim),
+            radius: clamp(sp.radius, 0.0, 1.0),
+            feather: clamp01(sp.feather),
+        }),
+    }
+}
+
+priv fn same_block(a: sf_core.ZoomSegment, b: sf_core.ZoomSegment) -> bool {
+    a.start == b.start && a.end == b.end && a.scale == b.scale && a.focus == b.focus &&
+    a.ease == b.ease && a.ramp_in == b.ramp_in && a.ramp_out == b.ramp_out &&
+    a.clicks == b.clicks && a.focus_width == b.focus_width && a.focus_height == b.focus_height &&
+    a.spotlight == b.spotlight
+}
+
+pub fn zoom_segments_for_clip_with_options(
+    segments: Vec<sf_core.ZoomSegment>,
+    clip: sf_core.Clip,
+    options: ApplyAutoZoomOptions,
+) -> Vec<sf_core.ZoomSegment> {
+    let duration = clip.duration
+    let ws = clip.start
+    let we = clip.start + duration
+    if !ws.is_finite() || !duration.is_finite() || duration <= 0.0 || !we.is_finite() {
+        return []
+    }
+    let source_in = finite_or(clip.source_in, 0.0)
+    let offset = ws - source_in
+    let spot = resolve_spotlight(options.spotlight)
+    let prefix = block_prefix(clip.id)
+    let result: Vec<sf_core.ZoomSegment> = Vec.with_capacity(segments.len())
+    for i in 0..segments.len() {
+        let seg = segments[i]
+        let s = seg.start + offset
+        let e = seg.end + offset
+        if !s.is_finite() || !e.is_finite() { continue }
+        let vs = max_f64(s, ws)
+        let ve = min_f64(e, we)
+        if ve <= vs { continue }
+        let ts = vs - s
+        let te = e - ve
+        let ri: Option<f64> = match seg.ramp_in { .Some(r) => .Some(max_f64(r - ts, 0.0)), .None => .None }
+        let ro: Option<f64> = match seg.ramp_out { .Some(r) => .Some(max_f64(r - te, 0.0)), .None => .None }
+        let block = seg.clone()
+        block.id = "${prefix}${i}"
+        block.start = vs
+        block.end = ve
+        block.spotlight = match spot { .Some(sp) => .Some(sp), .None => seg.spotlight }
+        block.ease = .Some(options.ease ?? (seg.ease ?? sf_core.ZoomEase.Spring))
+        block.ramp_in = ri
+        block.ramp_out = ro
+        result.push(block)
+    }
+    result.sort_by { (a: sf_core.ZoomSegment, b: sf_core.ZoomSegment) -> Ordering =>
+        let c = f64_cmp(a.start, b.start)
+        if c == Ordering.Equal { f64_cmp(a.end, b.end) } else { c }
+    }
+    result
+}
+
+pub fn zoom_segments_for_clip(segments: Vec<sf_core.ZoomSegment>, clip: sf_core.Clip) -> Vec<sf_core.ZoomSegment> {
+    zoom_segments_for_clip_with_options(segments, clip, ApplyAutoZoomOptions.default())
+}
+
+pub fn apply_auto_zoom_with_options(
+    project: sf_core.Project,
+    clip_id: str,
+    plan: ZoomPlan,
+    options: ApplyAutoZoomOptions,
+) -> AutoZoomApplyResult fails { AutoZoomError } {
+    let .Some(clip) = project.find_clip(clip_id) else {
+        fail AutoZoomError.UnknownClip { clip_id: clip_id.clone() }
+    }
+    let generated = zoom_segments_for_clip_with_options(plan.segments, clip, options)
+    let raw_kept = project.zooms ?? []
+    let kept: Vec<sf_core.ZoomSegment> = Vec.with_capacity(raw_kept.len())
+    let removed = false
+    let prefix = block_prefix(clip_id)
+    for b in raw_kept {
+        if options.replace_existing && b.id.starts_with(prefix) {
+            removed = true
+        } else {
+            kept.push(b.clone())
+        }
+    }
+    let taken: Set<str> = Set.new()
+    for b in kept { let _ = taken.insert(b.id.clone()) }
+    let added: u64 = 0
+    for seg in generated {
+        let dup = for b in kept {
+            if same_block(b, seg) { break true }
+        } else { false }
+        if dup { continue }
+        let id = seg.id.clone()
+        if taken.contains(id) {
+            let base = id.clone()
+            let suffix: u32 = 1
+            while taken.contains(id) {
+                suffix += 1
+                id = "${base}-${suffix}"
+            }
+        }
+        let _ = taken.insert(id.clone())
+        let block = seg.clone()
+        block.id = id
+        kept.push(block)
+        added += 1
+    }
+    if added == 0 && !removed {
+        return AutoZoomApplyResult { project: project.clone(), added: 0 }
+    }
+    kept.sort_by { (a: sf_core.ZoomSegment, b: sf_core.ZoomSegment) -> Ordering => f64_cmp(a.start, b.start) }
+    let next = project.clone()
+    next.zooms = .Some(kept)
+    AutoZoomApplyResult { project: next, added }
+}

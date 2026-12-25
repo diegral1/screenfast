@@ -1,0 +1,97 @@
+namespace sf_engine.scene
+
+priv fn bench_project() -> sf_core.Project {
+    let p = sf_core.Project.blank("perf-scene", "Performance fixture")
+    p.background = sf_core.Background {
+        kind: sf_core.BackgroundType.Gradient,
+        from: "#1b1f2a",
+        to: "#07090d",
+        angle: 135.0,
+        url: .None,
+        blur: 0.0,
+        gradient: .None,
+        preset: .None,
+        asset_id: .None,
+        duration: .None,
+        padding: .Some(0.08),
+        extra: Map.new(),
+    }
+    let scr = sf_core.Clip.default()
+    scr.id = "screen"
+    scr.kind = sf_core.ClipKind.Screen
+    scr.start = 0.0
+    scr.duration = 10.0
+    scr.video_fade_in = 0.4
+    scr.video_fade_out = 0.4
+    scr.effects.motion_blur = 0.5
+    scr.effects.cursor = true
+    scr.transform = sf_core.Transform {
+        x: 420.0,
+        y: 110.0,
+        width: 1600.0,
+        height: 900.0,
+        scale: 1.0,
+        rotation: 0.0,
+        opacity: 1.0,
+        radius: 18.0,
+    }
+    scr.keyframes = sf_core.ClipKeyframes {
+        scale: .Some([
+            sf_core.Keyframe { time: 0.0, value: 1.0, easing: .None },
+            sf_core.Keyframe { time: 5.0, value: 1.25, easing: .None },
+        ]),
+        x: .None,
+        y: .None,
+    }
+    scr.crop = .Some(sf_core.CropRect { x: 0.0, y: 0.0, width: 1.0, height: 1.0 })
+    scr.shadow = .Some(sf_core.Shadow { opacity: .Some(0.35), blur: .Some(40.0), offset_y: .Some(20.0) })
+    scr.mask = .Some(sf_core.MaskStyle {
+        shape: sf_core.MaskShape.Rounded,
+        radius: .Some(16.0),
+        feather: .None,
+        border_width: .None,
+        border_color: .None,
+        keyframes: .None,
+    })
+
+    let wc = sf_core.Clip.default()
+    wc.id = "webcam"
+    wc.kind = sf_core.ClipKind.Webcam
+    wc.start = 1.0
+    wc.duration = 8.0
+    wc.media_id = .Some("asset-webcam")
+    wc.crossfade = .Some(0.6)
+    wc.transform = sf_core.Transform {
+        x: 120.0,
+        y: 700.0,
+        width: 480.0,
+        height: 270.0,
+        scale: 1.0,
+        rotation: 0.0,
+        opacity: 1.0,
+        radius: 24.0,
+    }
+
+    let tv = sf_core.Track.default()
+    tv.id = "video"
+    tv.kind = sf_core.TrackKind.Video
+    tv.name = "Screen"
+    tv.clips = [scr, wc]
+    p.tracks = [tv]
+    p
+}
+
+pub fn bench_scene_build(mut b: std.perf.Bencher) -> u64 {
+    let project = bench_project()
+    let opts = BuildSceneOptions.default()
+    let builder = SceneBuilder.new(project.canvas.width, project.canvas.height)
+    let acc: u64 = 0
+    let frame: u64 = 0
+    while b.step() {
+        let t = 2.0 + (frame % 60).to_f64() / 60.0
+        builder.build_into(project, t, opts)
+        acc = acc.wrapping_add(builder.scene.layer_count)
+        frame = frame.wrapping_add(1)
+    }
+    acc
+}

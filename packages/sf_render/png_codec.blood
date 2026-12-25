@@ -1,0 +1,125 @@
+namespace sf_render.png
+
+/// Encode tightly packed RGBA8 pixels as a spec-compliant PNG (8-bit truecolor+alpha).
+/// Uses filter 0 plus a fast RFC 1950 zlib stream made of stored DEFLATE blocks (level 0).
+/// Returns an empty Vec for zero dimensions, a mismatched pixel length, or oversize chunks.
+pub fn encode_rgba_png(w: u32, h: u32, rgba: [u8]) -> Vec<u8> {
+    if w == 0u32 || h == 0u32 { return Vec.new() }
+    let w64: u64 = w.to_u64()
+    let h64: u64 = h.to_u64()
+    let row: u64 = w64 * 4u64
+    if h64 > rgba.len() / row || rgba.len() != row * h64 { return Vec.new() }
+    // raw_len = pixels + one filter byte per scanline; guard the addition.
+    if rgba.len() > 18_446_744_073_709_551_615u64 - h64 { return Vec.new() }
+    let raw_len: u64 = rgba.len() + h64
+    let raw: Vec<u8> = Vec.with_capacity(raw_len)
+    let y: u64 = 0u64
+    while y < h64 {
+        let start: u64 = y * row
+        raw.push(0u8)
+        raw.push_bytes(rgba[start..start + row])
+        y = y + 1u64
+    }
+    let z: Vec<u8> = Vec.with_capacity(raw_len + raw_len / 65_535u64 * 5u64 + 16u64)
+    let _ = std.compress.deflate.deflate_zlib_level_into(raw, 0u8, mut z)
+    // PNG chunk lengths are 31-bit; fail closed rather than emit a corrupt stream.
+    if z.len() > 2_147_483_647u64 { return Vec.new() }
+    let out: Vec<u8> = Vec.with_capacity(8u64 + 25u64 + 12u64 + z.len() + 12u64)
+    out.push_bytes([0x89u8, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+
+    let ihdr: u64 = begin_chunk(mut out, b"IHDR", 13u32)
+    out.push_u32_be(w)
+    out.push_u32_be(h)
+    out.push_bytes([8u8, 6u8, 0u8, 0u8, 0u8])
+    end_chunk(mut out, ihdr)
+
+    let idat: u64 = begin_chunk(mut out, b"IDAT", z.len().to_u32())
+    out.push_bytes(z)
+    end_chunk(mut out, idat)
+
+    let iend: u64 = begin_chunk(mut out, b"IEND", 0u32)
+    end_chunk(mut out, iend)
+    out
+}
+
+/// Read the 8-byte signature and validate the IHDR chunk (fields and CRC).
+/// Returns `(width, height)` only for a PNG whose header is structurally valid.
+pub fn probe_png(bytes: [u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 33u64 { return .None }
+    let sig: [u8; 8] = [0x89u8, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
+    let i: u64 = 0u64
+    while i < 8u64 {
+        if bytes[i] != sig[i] { return .None }
+        i = i + 1u64
+    }
+    if read_u32_be(bytes, 8u64) != 13u32 { return .None }
+    if bytes[12u64] != 0x49u8 || bytes[13u64] != 0x48u8 || bytes[14u64] != 0x44u8 || bytes[15u64] != 0x52u8 {
+        return .None
+    }
+    let w: u32 = read_u32_be(bytes, 16u64)
+    let h: u32 = read_u32_be(bytes, 20u64)
+    if w == 0u32 || h == 0u32 || w > 2_147_483_647u32 || h > 2_147_483_647u32 { return .None }
+    let depth: u8 = bytes[24u64]
+    let color: u8 = bytes[25u64]
+    let depth_ok: bool = depth == 1u8 || depth == 2u8 || depth == 4u8 || depth == 8u8 || depth == 16u8
+    let pair_ok: bool = if color == 0u8 {
+        depth_ok
+    } else if color == 3u8 {
+        depth_ok && depth <= 8u8
+    } else if color == 2u8 || color == 4u8 || color == 6u8 {
+        depth == 8u8 || depth == 16u8
+    } else {
+        false
+    }
+    if !pair_ok || bytes[26u64] != 0u8 || bytes[27u64] != 0u8 || bytes[28u64] > 1u8 { return .None }
+    if read_u32_be(bytes, 29u64) != std.hash.crc32(bytes[12u64..29u64]) { return .None }
+    .Some((w, h))
+}
+
+fn begin_chunk(mut out: Vec<u8>, kind: [u8; 4], len: u32) -> u64 {
+    out.push_u32_be(len)
+    let start: u64 = out.len()
+    out.push_bytes(kind)
+    start
+}
+
+fn end_chunk(mut out: Vec<u8>, type_start: u64) {
+    let crc: u32 = std.hash.crc32(out[type_start..out.len()])
+    out.push_u32_be(crc)
+}
+
+fn read_u32_be(bytes: [u8], at: u64) -> u32 {
+    (bytes[at].to_u32() << 24)
+        | (bytes[at + 1u64].to_u32() << 16)
+        | (bytes[at + 2u64].to_u32() << 8)
+        | bytes[at + 3u64].to_u32()
+}
+
+/// 1280x720 RGBA gradient -> full stored-block PNG encode.
+pub fn bench_png_encode_720p(mut b: std.perf.Bencher) -> u64 {
+    let w: u32 = 1280u32
+    let h: u32 = 720u32
+    let w64: u64 = 1280u64
+    let h64: u64 = 720u64
+    let img: Vec<u8> = Vec.with_capacity(w64 * h64 * 4u64)
+    let y: u64 = 0u64
+    while y < h64 {
+        let x: u64 = 0u64
+        while x < w64 {
+            img.push((x & 0xffu64).to_u8())
+            img.push((y & 0xffu64).to_u8())
+            img.push(((x + y) & 0xffu64).to_u8())
+            img.push(255u8)
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+    b.set_bytes_per_iter(w64 * h64 * 4u64)
+    let acc: u64 = 0u64
+    while b.step() {
+        let png: Vec<u8> = encode_rgba_png(w, h, img)
+        acc = acc.wrapping_add(png.len())
+        acc = acc.wrapping_add(png[png.len() - 1u64].to_u64())
+    }
+    acc
+}
