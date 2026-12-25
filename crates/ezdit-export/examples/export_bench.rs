@@ -1,38 +1,21 @@
 //! Real end-to-end export benchmark: a 5 s 1080p60 clip through the same
-//! `export_project` path the desktop app uses (probe → GPU compositor →
-//! NV12 readback → FFmpeg encoder → MP4).
-//!
-//! ```text
-//! cargo run --release -p ezdit-export --example export_bench -- [input.mp4] [output.mp4]
-//! ```
-//!
-//! Prints wall time, the export timings breakdown (probe / GPU init /
-//! render / encode wait / audio / finalize) and peak RSS (`VmHWM`).
-
-use std::path::PathBuf;
-use std::process::ExitCode;
-use std::sync::Arc;
-use std::time::Instant;
-
 use ezdit_core::{AssetId, ClipId, ProjectId, TrackId};
 use ezdit_media::{
     AudioBuffer, AudioDecodeOptions, FrameLease, MediaEngine, MediaEngineOptions, MediaError,
     MediaProvider,
 };
-use ezdit_model::{
-    Clip, ClipEffects, ClipKeyframes, ClipKind, Extra, Project, Track, TrackKind, Transform,
-};
-
-/// [`ExportMedia`] adapter over the shared [`MediaEngine`].
+use ezdit_model::Project;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Instant;
 struct EngineMedia {
     engine: Arc<MediaEngine>,
 }
-
 impl ezdit_export::ExportMedia for EngineMedia {
     fn frame_lease(&self, asset: &AssetId, source_time: f64) -> Result<FrameLease, MediaError> {
         self.engine.frame_lease(asset, source_time)
     }
-
     fn decode_audio(
         &self,
         asset: &AssetId,
@@ -40,27 +23,21 @@ impl ezdit_export::ExportMedia for EngineMedia {
     ) -> Result<AudioBuffer, MediaError> {
         self.engine.decode_audio(asset, options)
     }
-
     fn prefetch(&self, asset: &AssetId, from: f64, frames: usize) -> Result<(), MediaError> {
         self.engine.prefetch(asset, from, frames)
     }
 }
-
 fn peak_rss_mb() -> f64 {
     let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
-    for line in status.lines() {
-        if let Some(rest) = line.strip_prefix("VmHWM:") {
-            let kb: f64 = rest
-                .split_whitespace()
-                .next()
-                .and_then(|value| value.parse().ok())
-                .unwrap_or(0.0);
-            return kb / 1024.0;
-        }
-    }
-    0.0
+    let kb = status
+        .lines()
+        .filter_map(|line| line.strip_prefix("VmHWM:"))
+        .next()
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|value| value.parse::<f64>().ok())
+        .unwrap_or(0.0);
+    kb / 1024.0
 }
-
 fn run() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
     let input = PathBuf::from(
@@ -75,7 +52,6 @@ fn run() -> Result<(), String> {
         std::fs::create_dir_all(parent)
             .map_err(|error| format!("could not create {}: {error}", parent.display()))?;
     }
-
     // Lean export decode cache: sequential export only ever needs the
     // current frame plus the decode-ahead ring (~8 frames), never the
     // 192 MiB random-access seek cache the interactive preview uses. This
@@ -98,53 +74,27 @@ fn run() -> Result<(), String> {
         meta.fps,
         meta.duration
     );
-
     let mut project = Project::blank(ProjectId::from("export-bench"), "Export Bench");
     project.canvas.width = meta.width.max(16);
     project.canvas.height = meta.height.max(16);
     project.canvas.fps = meta.fps.unwrap_or(60.0);
-    project.tracks = vec![Track {
-        id: TrackId::from("track-video"),
-        kind: TrackKind::Video,
-        name: "Screen".to_owned(),
-        muted: false,
-        locked: false,
-        clips: vec![Clip {
-            id: ClipId::from("clip-screen"),
-            name: "Screen".to_owned(),
-            kind: ClipKind::Screen,
-            start: 0.0,
-            duration: seconds,
-            source_in: 0.0,
-            media_id: Some(asset_id.clone()),
-            transform: Transform {
-                x: 0.0,
-                y: 0.0,
-                width: f64::from(project.canvas.width),
-                height: f64::from(project.canvas.height),
-                scale: 1.0,
-                rotation: 0.0,
-                opacity: 1.0,
-                radius: 0.0,
-            },
-            keyframes: ClipKeyframes::default(),
-            volume: 1.0,
-            fade_in: 0.0,
-            fade_out: 0.0,
-            video_fade_in: 0.0,
-            video_fade_out: 0.0,
-            crossfade: None,
-            muted: false,
-            effects: ClipEffects::default(),
-            shadow: None,
-            crop: None,
-            frame: None,
-            mask: None,
-            extra: Extra::new(),
-        }],
-        extra: Extra::new(),
-    }];
-
+    let demo = ezdit_model::create_demo_project();
+    let Some(demo_clip) = demo.find_clip(&ClipId::from("clip-screen")) else {
+        return Err("demo clip missing".to_owned());
+    };
+    let mut clip = demo_clip.clone();
+    clip.duration = seconds;
+    clip.media_id = Some(asset_id.clone());
+    clip.transform.width = f64::from(project.canvas.width);
+    clip.transform.height = f64::from(project.canvas.height);
+    clip.transform.scale = 1.0;
+    let Some(mut video_track) = demo.tracks.into_iter().next() else {
+        return Err("demo track missing".to_owned());
+    };
+    video_track.id = TrackId::from("track-video");
+    video_track.name = "Screen".to_owned();
+    video_track.clips = vec![clip];
+    project.tracks = vec![video_track];
     let media = EngineMedia { engine };
     let settings = ezdit_export::ExportSettings {
         width: Some(project.canvas.width),
@@ -167,10 +117,10 @@ fn run() -> Result<(), String> {
         media: &media,
         matte_source: None,
         cursor: None,
+        cursor_path: None,
         cancel: None,
         scratch_dir: None,
     };
-
     let started = Instant::now();
     let result = ezdit_export::export_project(
         &project,
@@ -198,7 +148,6 @@ fn run() -> Result<(), String> {
     );
     Ok(())
 }
-
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,

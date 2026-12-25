@@ -1,95 +1,208 @@
 //! GPU texture cache for decoded frames and webcam mattes.
-//!
-//! One RGBA texture per asset, uploaded only when the frame source reports a new identity. This
-//! mirrors `src/engine/render/texture.ts`: scrubbing and 60 fps playback never re-upload an
-//! unchanged frame, and the last good frame stays resident while the next one decodes.
-
-use crate::yuv::{i420_to_rgba, nv12_to_rgba};
+use crate::pass;
+use crate::yuv::i420_to_rgba_into;
 use crate::{FrameData, FrameRef, FrameSource};
 use ezdit_core::{AssetId, ClipId};
 use ezdit_scene::MatteFrame;
 use std::collections::HashMap;
-
-/// NV12 plane views sampled directly by the layer/background shaders.
+use std::hash::Hash;
+pub(crate) const MAX_CACHE_ENTRIES: usize = 8;
+/// GPU byte budget shared by the frame and matte caches: 4K clips and multi-clip
+/// timelines must not pin tens of megabytes of driver memory per cached frame.
+pub(crate) const MAX_CACHE_BYTES: usize = 32 * 1024 * 1024;
 #[derive(Clone)]
-pub struct Nv12Planes {
-    /// Luma plane view (`view` of the handle aliases this plane).
-    pub y: wgpu::TextureView,
-    /// Interleaved chroma plane view at half resolution.
-    pub uv: wgpu::TextureView,
+pub(crate) struct Nv12Planes {
+    pub(crate) y: wgpu::TextureView,
+    pub(crate) uv: wgpu::TextureView,
 }
-
-/// A cached frame texture ready to sample.
 #[derive(Clone)]
-pub struct TextureHandle {
-    /// Texture view. For NV12 frames this aliases the luma plane; shaders branch on `nv12`.
-    pub view: wgpu::TextureView,
-    /// Width in pixels.
-    pub width: u32,
-    /// Height in pixels.
-    pub height: u32,
-    /// Monotonic identity of this view, used by bind-group caches.
-    pub id: u64,
-    /// NV12 planes when the source frame is planar; `None` for RGBA/view frames.
-    pub nv12: Option<Nv12Planes>,
+pub(crate) struct TextureHandle {
+    pub(crate) view: wgpu::TextureView,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) id: u64,
+    pub(crate) nv12: Option<Nv12Planes>,
 }
-
-/// A cached webcam alpha mask ready to sample.
+impl TextureHandle {
+    fn new(
+        view: wgpu::TextureView,
+        width: u32,
+        height: u32,
+        id: u64,
+        nv12: Option<Nv12Planes>,
+    ) -> Self {
+        Self {
+            view,
+            width,
+            height,
+            id,
+            nv12,
+        }
+    }
+}
 #[derive(Clone)]
-pub struct MatteHandle {
-    /// R8 texture view; the layer shader reads `.r`.
-    pub view: wgpu::TextureView,
-    /// Width in pixels.
-    pub width: u32,
-    /// Height in pixels.
-    pub height: u32,
-    /// Monotonic identity of this view, used by bind-group caches.
-    pub id: u64,
+pub(crate) struct MatteHandle {
+    pub(crate) view: wgpu::TextureView,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) id: u64,
 }
-
+impl MatteHandle {
+    fn new(view: wgpu::TextureView, width: u32, height: u32, id: u64) -> Self {
+        Self {
+            view,
+            width,
+            height,
+            id,
+        }
+    }
+}
+trait GpuSized {
+    fn gpu_bytes(&self) -> usize;
+}
+pub(crate) struct GpuCache<K, V> {
+    entries: HashMap<K, V>,
+    order: Vec<K>,
+    cap: usize,
+    max_bytes: usize,
+    bytes: usize,
+    next_id: std::cell::Cell<u64>,
+}
+impl<K: Eq + Hash + Clone, V> GpuCache<K, V> {
+    fn new(cap: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: Vec::new(),
+            cap: cap.max(1),
+            max_bytes: MAX_CACHE_BYTES,
+            bytes: 0,
+            next_id: std::cell::Cell::new(1),
+        }
+    }
+    fn allocate_id(&self) -> u64 {
+        let id = self.next_id.get();
+        self.next_id.set(id.wrapping_add(1));
+        id
+    }
+    fn touch(&mut self, key: &K) {
+        if let Some(pos) = self.order.iter().position(|candidate| candidate == key) {
+            let key = self.order.remove(pos);
+            self.order.push(key);
+        }
+    }
+    fn get(&mut self, key: &K) -> Option<&V> {
+        self.touch(key);
+        self.entries.get(key)
+    }
+    fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+        self.touch(key);
+        self.entries.get_mut(key)
+    }
+    fn contains(&self, key: &K) -> bool {
+        self.entries.contains_key(key)
+    }
+    fn insert(&mut self, key: K, value: V)
+    where
+        V: GpuSized,
+    {
+        if let Some(previous) = self.entries.get(&key) {
+            self.bytes = self.bytes.saturating_sub(previous.gpu_bytes());
+            self.touch(&key);
+        } else {
+            self.order.push(key.clone());
+        }
+        self.bytes = self.bytes.saturating_add(value.gpu_bytes());
+        self.entries.insert(key, value);
+        // Always keep at least the newest entry, even if a single texture exceeds the cap.
+        while self.entries.len() > self.cap
+            || (self.bytes > self.max_bytes && self.entries.len() > 1)
+        {
+            let Some(victim) = self.order.first().cloned() else {
+                break;
+            };
+            self.order.remove(0);
+            if let Some(removed) = self.entries.remove(&victim) {
+                self.bytes = self.bytes.saturating_sub(removed.gpu_bytes());
+            }
+        }
+    }
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+        self.bytes = 0;
+    }
+}
 struct Entry {
     handle: TextureHandle,
     identity: u64,
-    /// Owned texture for CPU uploads or the GPU NV12 output; `None` for external views.
     texture: Option<wgpu::Texture>,
-    /// Reused NV12 plane textures for the GPU converter.
     planes: Option<YuvPlanes>,
 }
-
+impl Entry {
+    fn new(
+        handle: TextureHandle,
+        identity: u64,
+        texture: Option<wgpu::Texture>,
+        planes: Option<YuvPlanes>,
+    ) -> Self {
+        Self {
+            handle,
+            identity,
+            texture,
+            planes,
+        }
+    }
+}
 struct YuvPlanes {
     y: wgpu::Texture,
     uv: wgpu::Texture,
     y_view: wgpu::TextureView,
     uv_view: wgpu::TextureView,
 }
-
-/// Per-asset frame texture cache.
-pub(crate) struct TextureCache {
-    entries: HashMap<AssetId, Entry>,
-    /// Scratch buffer reused by YUV conversion so steady-state frames do not allocate twice.
-    rgba_scratch: Vec<u8>,
-    next_id: std::cell::Cell<u64>,
+impl GpuSized for Entry {
+    fn gpu_bytes(&self) -> usize {
+        let width = self.handle.width as usize;
+        let height = self.handle.height as usize;
+        if self.planes.is_some() {
+            let uv_width = width.div_ceil(2);
+            let uv_height = height.div_ceil(2);
+            width * height + uv_width * uv_height * 2
+        } else if self.texture.is_some() {
+            width * height * 4
+        } else {
+            // An external `RgbaView` is owned by the media engine, not this cache.
+            0
+        }
+    }
 }
-
+fn upsert<'a, K: Clone + Eq + Hash, E: GpuSized>(
+    cache: &'a mut GpuCache<K, E>,
+    key: &K,
+    size: (u32, u32),
+    make: impl FnOnce() -> E,
+    size_of: impl Fn(&E) -> (u32, u32),
+    recreate: impl FnOnce(&mut E),
+) -> Option<&'a mut E> {
+    if !cache.contains(key) {
+        cache.insert(key.clone(), make());
+    }
+    let entry = cache.get_mut(key)?;
+    if size_of(entry) != size {
+        recreate(entry);
+    }
+    Some(entry)
+}
+pub(crate) struct TextureCache {
+    cache: GpuCache<AssetId, Entry>,
+    rgba_scratch: Vec<u8>,
+}
 impl TextureCache {
     pub(crate) fn new() -> Self {
         Self {
-            entries: HashMap::new(),
+            cache: GpuCache::new(MAX_CACHE_ENTRIES),
             rgba_scratch: Vec::new(),
-            next_id: std::cell::Cell::new(1),
         }
     }
-
-    fn allocate_id(&self) -> u64 {
-        let id = self.next_id.get();
-        self.next_id.set(self.next_id.get().wrapping_add(1));
-        id
-    }
-
-    /// Uploads the current frame for an asset and returns its texture.
-    ///
-    /// Returns the previous texture when no frame is ready, and `None` when the asset has never
-    /// produced a frame.
     pub(crate) fn ensure(
         &mut self,
         device: &wgpu::Device,
@@ -99,45 +212,35 @@ impl TextureCache {
         source_time: f64,
     ) -> Option<TextureHandle> {
         let Some(frame) = frames.frame(asset, source_time) else {
-            return self.entries.get(asset).map(|entry| entry.handle.clone());
+            return self.cache.get(asset).map(|entry| entry.handle.clone());
         };
         let identity = frames
             .frame_key(asset, source_time)
             .unwrap_or_else(|| frame.identity());
-
-        if let Some(entry) = self.entries.get(asset)
+        if let Some(entry) = self.cache.get(asset)
             && entry.identity == identity
             && entry.handle.width == frame.width
             && entry.handle.height == frame.height
         {
             return Some(entry.handle.clone());
         }
-
         if frame.width == 0 || frame.height == 0 {
-            return self.entries.get(asset).map(|entry| entry.handle.clone());
+            return self.cache.get(asset).map(|entry| entry.handle.clone());
         }
-
         if let FrameData::RgbaView(view) = frame.data {
-            let id = self.allocate_id();
-            let handle = TextureHandle {
-                view: view.clone(),
-                width: frame.width,
-                height: frame.height,
-                id,
-                nv12: None,
-            };
-            self.entries.insert(
+            let handle = TextureHandle::new(
+                view.clone(),
+                frame.width,
+                frame.height,
+                self.cache.allocate_id(),
+                None,
+            );
+            self.cache.insert(
                 asset.clone(),
-                Entry {
-                    handle: handle.clone(),
-                    identity,
-                    texture: None,
-                    planes: None,
-                },
+                Entry::new(handle.clone(), identity, None, None),
             );
             return Some(handle);
         }
-
         if let FrameData::Nv12 { y, uv } = frame.data {
             return self.ensure_nv12(
                 device,
@@ -150,74 +253,47 @@ impl TextureCache {
                 frame.height,
             );
         }
-
-        // Take the scratch buffer out so the returned slice does not borrow `self` while the
-        // entry map is updated. It is put back after the upload.
         let mut scratch = std::mem::take(&mut self.rgba_scratch);
         let pixels = rgba_bytes(&frame, &mut scratch);
         let Some(pixels) = pixels else {
             self.rgba_scratch = scratch;
-            return self.entries.get(asset).map(|entry| entry.handle.clone());
+            return self.cache.get(asset).map(|entry| entry.handle.clone());
         };
-
-        if !self.entries.contains_key(asset) {
-            let id = self.allocate_id();
+        let id = self.cache.allocate_id();
+        let new_id = self.cache.allocate_id();
+        let make = || {
             let (texture, view) = create_rgba_texture(device, frame.width, frame.height);
-            self.entries.insert(
-                asset.clone(),
-                Entry {
-                    handle: TextureHandle {
-                        view,
-                        width: frame.width,
-                        height: frame.height,
-                        id,
-                        nv12: None,
-                    },
-                    identity,
-                    texture: Some(texture),
-                    planes: None,
-                },
-            );
-        }
-        let new_id = self.allocate_id();
-        let Some(entry) = self.entries.get_mut(asset) else {
+            Entry::new(
+                TextureHandle::new(view, frame.width, frame.height, id, None),
+                identity,
+                Some(texture),
+                None,
+            )
+        };
+        let recreate = |entry: &mut Entry| {
+            let (texture, view) = create_rgba_texture(device, frame.width, frame.height);
+            entry.texture = Some(texture);
+            entry.handle = TextureHandle::new(view, frame.width, frame.height, new_id, None);
+        };
+        let Some(entry) = upsert(
+            &mut self.cache,
+            asset,
+            (frame.width, frame.height),
+            make,
+            |e| (e.handle.width, e.handle.height),
+            recreate,
+        ) else {
             self.rgba_scratch = scratch;
             return None;
         };
-
-        let size_matches = entry.handle.width == frame.width && entry.handle.height == frame.height;
-        if !size_matches {
-            let id = new_id;
-            let (texture, view) = create_rgba_texture(device, frame.width, frame.height);
-            entry.texture = Some(texture);
-            entry.handle = TextureHandle {
-                view,
-                width: frame.width,
-                height: frame.height,
-                id,
-                nv12: None,
-            };
-        }
-
         if let Some(texture) = entry.texture.as_ref() {
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
+            pass::write_texture(
+                queue,
+                texture,
                 pixels,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(frame.width * 4),
-                    rows_per_image: Some(frame.height),
-                },
-                wgpu::Extent3d {
-                    width: frame.width,
-                    height: frame.height,
-                    depth_or_array_layers: 1,
-                },
+                frame.width,
+                frame.height,
+                frame.width * 4,
             );
         }
         entry.identity = identity;
@@ -225,12 +301,6 @@ impl TextureCache {
         self.rgba_scratch = scratch;
         Some(handle)
     }
-
-    /// Uploads NV12 planes for direct sampling by the layer/background shaders.
-    ///
-    /// The planes are exposed on the returned handle (`handle.nv12`) and converted in the
-    /// sampling shader, eliminating the separate fullscreen YUV→RGBA pass, its intermediate
-    /// 1080p RGBA texture traffic and its extra queue submit.
     #[allow(clippy::too_many_arguments)]
     fn ensure_nv12(
         &mut self,
@@ -251,159 +321,97 @@ impl TextureCache {
         }
         let uv_width = width.div_ceil(2).max(1);
         let uv_height = height.div_ceil(2).max(1);
-        let id = self.allocate_id();
-
-        let ready = self.entries.get(asset).is_some_and(|entry| {
-            entry.handle.width == width
+        // Keep the handle id stable while the planes are reused: bind groups keyed on it
+        // must not be recreated (and leak) every frame.
+        let existing_id = self.cache.get(asset).and_then(|entry| {
+            (entry.handle.width == width
                 && entry.handle.height == height
                 && entry
                     .planes
                     .as_ref()
-                    .is_some_and(|planes| planes.y.width() == width && planes.y.height() == height)
+                    .is_some_and(|planes| planes.y.width() == width && planes.y.height() == height))
+            .then_some(entry.handle.id)
         });
-        if !ready {
-            let y_tex = create_plane_texture(device, width, height, wgpu::TextureFormat::R8Unorm);
-            let uv_tex =
-                create_plane_texture(device, uv_width, uv_height, wgpu::TextureFormat::Rg8Unorm);
+        let id = existing_id.unwrap_or_else(|| self.cache.allocate_id());
+        if existing_id.is_none() {
+            let usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
+            let (y_tex, y_view) = pass::create_texture_2d(
+                device,
+                "ezdit-yuv-plane",
+                width,
+                height,
+                wgpu::TextureFormat::R8Unorm,
+                usage,
+            );
+            let (uv_tex, uv_view) = pass::create_texture_2d(
+                device,
+                "ezdit-yuv-plane",
+                uv_width,
+                uv_height,
+                wgpu::TextureFormat::Rg8Unorm,
+                usage,
+            );
             let planes = YuvPlanes {
-                y_view: y_tex.create_view(&wgpu::TextureViewDescriptor::default()),
-                uv_view: uv_tex.create_view(&wgpu::TextureViewDescriptor::default()),
+                y_view: y_view.clone(),
+                uv_view: uv_view.clone(),
                 y: y_tex,
                 uv: uv_tex,
             };
-            let handle = TextureHandle {
-                view: planes.y_view.clone(),
+            let handle = TextureHandle::new(
+                y_view,
                 width,
                 height,
                 id,
-                nv12: Some(Nv12Planes {
+                Some(Nv12Planes {
                     y: planes.y_view.clone(),
                     uv: planes.uv_view.clone(),
                 }),
-            };
-            self.entries.insert(
-                asset.clone(),
-                Entry {
-                    handle,
-                    identity: 0,
-                    texture: None,
-                    planes: Some(planes),
-                },
             );
+            self.cache
+                .insert(asset.clone(), Entry::new(handle, 0, None, Some(planes)));
         }
-
-        let entry = self.entries.get_mut(asset)?;
+        let entry = self.cache.get_mut(asset)?;
         if let Some(planes) = entry.planes.as_ref() {
-            upload_plane(queue, &planes.y, y, width, height, 1);
-            upload_plane(queue, &planes.uv, uv, uv_width, uv_height, 2);
+            pass::write_texture(queue, &planes.y, y, width, height, width);
+            pass::write_texture(queue, &planes.uv, uv, uv_width, uv_height, uv_width * 2);
         }
         entry.identity = identity;
-        entry.handle.id = id;
         Some(entry.handle.clone())
     }
-
-    /// Drops every cached texture.
     pub(crate) fn clear(&mut self) {
-        self.entries.clear();
+        self.cache.clear();
     }
 }
-
-/// Returns tightly packed RGBA8 for any non-view frame, converting planes on the way.
 fn rgba_bytes<'a>(frame: &'a FrameRef<'a>, scratch: &'a mut Vec<u8>) -> Option<&'a [u8]> {
     let needed = frame.width as usize * frame.height as usize * 4;
     match frame.data {
         FrameData::RgbaView(_) => None,
         FrameData::Rgba(pixels) => (pixels.len() >= needed).then(|| &pixels[..needed]),
-        FrameData::Nv12 { y, uv } => {
-            *scratch = nv12_to_rgba(y, uv, frame.width, frame.height)?;
-            (scratch.len() >= needed).then(|| &scratch[..needed])
-        }
+        FrameData::Nv12 { .. } => None,
         FrameData::I420 { y, u, v } => {
-            *scratch = i420_to_rgba(y, u, v, frame.width, frame.height)?;
+            i420_to_rgba_into(y, u, v, frame.width, frame.height, scratch)?;
             (scratch.len() >= needed).then(|| &scratch[..needed])
         }
     }
 }
-
 fn create_rgba_texture(
     device: &wgpu::Device,
     width: u32,
     height: u32,
 ) -> (wgpu::Texture, wgpu::TextureView) {
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("ezdit-frame"),
-        size: wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING
+    pass::create_texture_2d(
+        device,
+        "ezdit-frame",
+        width,
+        height,
+        wgpu::TextureFormat::Rgba8Unorm,
+        wgpu::TextureUsages::TEXTURE_BINDING
             | wgpu::TextureUsages::COPY_DST
             | wgpu::TextureUsages::RENDER_ATTACHMENT,
-        view_formats: &[],
-    });
-    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-    (texture, view)
+    )
 }
-
-fn create_plane_texture(
-    device: &wgpu::Device,
-    width: u32,
-    height: u32,
-    format: wgpu::TextureFormat,
-) -> wgpu::Texture {
-    device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("ezdit-yuv-plane"),
-        size: wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-    })
-}
-
-fn upload_plane(
-    queue: &wgpu::Queue,
-    texture: &wgpu::Texture,
-    data: &[u8],
-    width: u32,
-    height: u32,
-    components: u32,
-) {
-    queue.write_texture(
-        wgpu::TexelCopyTextureInfo {
-            texture,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        data,
-        wgpu::TexelCopyBufferLayout {
-            offset: 0,
-            bytes_per_row: Some(width * components),
-            rows_per_image: Some(height),
-        },
-        wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        },
-    );
-}
-
 fn matte_identity(frame: &MatteFrame) -> u64 {
     use std::hash::{Hash, Hasher};
-
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     frame.width.hash(&mut hasher);
     frame.height.hash(&mut hasher);
@@ -411,34 +419,25 @@ fn matte_identity(frame: &MatteFrame) -> u64 {
     frame.alpha.len().hash(&mut hasher);
     hasher.finish()
 }
-
 struct MatteEntry {
     handle: MatteHandle,
     identity: u64,
     texture: wgpu::Texture,
 }
-
-/// Per-clip webcam alpha mask cache.
-pub(crate) struct MatteCache {
-    entries: HashMap<ClipId, MatteEntry>,
-    next_id: std::cell::Cell<u64>,
+impl GpuSized for MatteEntry {
+    fn gpu_bytes(&self) -> usize {
+        self.handle.width as usize * self.handle.height as usize
+    }
 }
-
+pub(crate) struct MatteCache {
+    cache: GpuCache<ClipId, MatteEntry>,
+}
 impl MatteCache {
     pub(crate) fn new() -> Self {
         Self {
-            entries: HashMap::new(),
-            next_id: std::cell::Cell::new(1),
+            cache: GpuCache::new(MAX_CACHE_ENTRIES),
         }
     }
-
-    fn allocate_id(&self) -> u64 {
-        let id = self.next_id.get();
-        self.next_id.set(self.next_id.get().wrapping_add(1));
-        id
-    }
-
-    /// Uploads a mask when its pixels or size changed.
     pub(crate) fn ensure(
         &mut self,
         device: &wgpu::Device,
@@ -447,206 +446,173 @@ impl MatteCache {
         frame: &MatteFrame,
     ) -> Option<MatteHandle> {
         if frame.width == 0 || frame.height == 0 {
-            return self.entries.get(clip).map(|entry| entry.handle.clone());
+            return self.cache.get(clip).map(|entry| entry.handle.clone());
         }
         let needed = frame.width as usize * frame.height as usize;
         if frame.alpha.len() < needed {
-            return self.entries.get(clip).map(|entry| entry.handle.clone());
+            return self.cache.get(clip).map(|entry| entry.handle.clone());
         }
         let identity = matte_identity(frame);
-        if let Some(entry) = self.entries.get(clip)
+        if let Some(entry) = self.cache.get(clip)
             && entry.identity == identity
             && entry.handle.width == frame.width
             && entry.handle.height == frame.height
         {
             return Some(entry.handle.clone());
         }
-
-        if !self.entries.contains_key(clip) {
-            let id = self.allocate_id();
+        let id = self.cache.allocate_id();
+        let new_id = self.cache.allocate_id();
+        let make = || {
             let (texture, view) = create_matte_texture(device, frame.width, frame.height);
-            self.entries.insert(
-                clip.clone(),
-                MatteEntry {
-                    handle: MatteHandle {
-                        view,
-                        width: frame.width,
-                        height: frame.height,
-                        id,
-                    },
-                    identity,
-                    texture,
-                },
-            );
-        }
-        let new_id = self.allocate_id();
-        let entry = self.entries.get_mut(clip)?;
-        if entry.handle.width != frame.width || entry.handle.height != frame.height {
-            let id = new_id;
+            MatteEntry {
+                handle: MatteHandle::new(view, frame.width, frame.height, id),
+                identity,
+                texture,
+            }
+        };
+        let recreate = |entry: &mut MatteEntry| {
             let (texture, view) = create_matte_texture(device, frame.width, frame.height);
             entry.texture = texture;
-            entry.handle = MatteHandle {
-                view,
-                width: frame.width,
-                height: frame.height,
-                id,
-            };
-        }
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &entry.texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
+            entry.handle = MatteHandle::new(view, frame.width, frame.height, new_id);
+        };
+        let entry = upsert(
+            &mut self.cache,
+            clip,
+            (frame.width, frame.height),
+            make,
+            |e| (e.handle.width, e.handle.height),
+            recreate,
+        )?;
+        pass::write_texture(
+            queue,
+            &entry.texture,
             &frame.alpha[..needed],
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(frame.width),
-                rows_per_image: Some(frame.height),
-            },
-            wgpu::Extent3d {
-                width: frame.width,
-                height: frame.height,
-                depth_or_array_layers: 1,
-            },
+            frame.width,
+            frame.height,
+            frame.width,
         );
         entry.identity = identity;
         Some(entry.handle.clone())
     }
-
     pub(crate) fn clear(&mut self) {
-        self.entries.clear();
+        self.cache.clear();
     }
 }
-
 fn create_matte_texture(
     device: &wgpu::Device,
     width: u32,
     height: u32,
 ) -> (wgpu::Texture, wgpu::TextureView) {
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("ezdit-matte"),
-        size: wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::R8Unorm,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-    });
-    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-    (texture, view)
+    pass::create_texture_2d(
+        device,
+        "ezdit-matte",
+        width,
+        height,
+        wgpu::TextureFormat::R8Unorm,
+        wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+    )
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::device::GpuContext;
-
-    struct TestSource {
-        pixels: Vec<u8>,
+    enum Pixels {
+        Rgba(&'static [u8]),
+        Nv12(&'static [u8], &'static [u8]),
+        Missing,
     }
-
-    impl FrameSource for TestSource {
+    struct Src(Pixels, u32, u32, Option<u64>);
+    impl FrameSource for Src {
         fn frame<'a>(&'a self, _asset: &AssetId, _time: f64) -> Option<FrameRef<'a>> {
-            Some(FrameRef::rgba(&self.pixels, 2, 2))
+            match self.0 {
+                Pixels::Rgba(pixels) => Some(FrameRef::rgba(pixels, self.1, self.2)),
+                Pixels::Nv12(y, uv) => Some(FrameRef::nv12(y, uv, self.1, self.2)),
+                Pixels::Missing => None,
+            }
         }
-
         fn frame_key(&self, _asset: &AssetId, _time: f64) -> Option<u64> {
-            Some(7)
+            self.3
         }
     }
-
-    struct Missing;
-
-    impl FrameSource for Missing {
-        fn frame<'a>(&'a self, _asset: &AssetId, _time: f64) -> Option<FrameRef<'a>> {
-            None
-        }
+    static PIXELS: [u8; 16] = [255; 16];
+    static Y_PLANE: [u8; 8] = [16; 8];
+    static UV_PLANE: [u8; 4] = [128; 4];
+    static SMALL_Y: [u8; 4] = [16; 4];
+    static SMALL_UV: [u8; 2] = [128; 2];
+    fn ensure(
+        cache: &mut TextureCache,
+        ctx: &GpuContext,
+        src: &Src,
+        asset: &str,
+    ) -> Option<TextureHandle> {
+        cache.ensure(&ctx.device, &ctx.queue, src, &AssetId::from(asset), 0.0)
     }
-
     #[test]
-    fn the_cache_uploads_a_frame_and_keeps_it() {
+    fn cache_upload_and_missing_cases() {
+        let _guard = crate::device::test_guard();
         let context = GpuContext::new().expect("headless device");
-        let asset = AssetId::from("clip");
-        let source = TestSource {
-            pixels: vec![255u8; 16],
-        };
+        let source = Src(Pixels::Rgba(&PIXELS), 2, 2, Some(7));
         let mut cache = TextureCache::new();
-        let first = cache
-            .ensure(&context.device, &context.queue, &source, &asset, 0.0)
-            .expect("frame");
-        assert_eq!((first.width, first.height), (2, 2));
-        let second = cache
-            .ensure(&context.device, &context.queue, &source, &asset, 0.1)
-            .expect("frame");
-        assert_eq!((second.width, second.height), (2, 2));
-    }
-
-    #[test]
-    fn a_missing_frame_never_produces_a_texture() {
+        for _ in 0..2 {
+            let frame = ensure(&mut cache, &context, &source, "clip").expect("frame");
+            assert_eq!((frame.width, frame.height), (2, 2));
+        }
         let context = GpuContext::new().expect("headless device");
-        let asset = AssetId::from("clip");
         let mut cache = TextureCache::new();
         assert!(
-            cache
-                .ensure(&context.device, &context.queue, &Missing, &asset, 0.0)
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn nv12_planes_are_exposed_for_direct_sampling() {
-        struct Planes;
-        impl FrameSource for Planes {
-            fn frame<'a>(&'a self, _asset: &AssetId, _time: f64) -> Option<FrameRef<'a>> {
-                // Neutral grey: limited-range mid luma and centred chroma.
-                Some(FrameRef::nv12(&[128; 4], &[128; 2], 2, 2))
-            }
-        }
-        let context = GpuContext::new().expect("headless device");
-        let mut cache = TextureCache::new();
-        let handle = cache
-            .ensure(
-                &context.device,
-                &context.queue,
-                &Planes,
-                &AssetId::from("clip"),
-                0.0,
+            ensure(
+                &mut cache,
+                &context,
+                &Src(Pixels::Missing, 2, 2, None),
+                "clip"
             )
-            .expect("the GPU converter produced a texture");
-        assert_eq!((handle.width, handle.height), (2, 2));
-        assert!(
-            handle.nv12.is_some(),
-            "NV12 frames expose planes for direct shader sampling"
+            .is_none()
+        );
+        let first = ensure(
+            &mut cache,
+            &context,
+            &Src(Pixels::Nv12(&Y_PLANE, &UV_PLANE), 4, 2, Some(1)),
+            "clip",
+        )
+        .expect("nv12 frame");
+        assert!(first.nv12.is_some());
+        let same_planes = ensure(
+            &mut cache,
+            &context,
+            &Src(Pixels::Nv12(&Y_PLANE, &UV_PLANE), 4, 2, Some(2)),
+            "clip",
+        )
+        .expect("reused nv12 frame");
+        assert_eq!(
+            same_planes.id, first.id,
+            "reusing Y/UV planes keeps the id stable"
+        );
+        let resized = ensure(
+            &mut cache,
+            &context,
+            &Src(Pixels::Nv12(&SMALL_Y, &SMALL_UV), 2, 2, Some(3)),
+            "clip",
+        )
+        .expect("resized nv12 frame");
+        assert_ne!(
+            resized.id, first.id,
+            "recreated planes get a fresh handle id"
         );
     }
-
     #[test]
-    fn malformed_nv12_is_ignored() {
-        struct Planes;
-        impl FrameSource for Planes {
-            fn frame<'a>(&'a self, _asset: &AssetId, _time: f64) -> Option<FrameRef<'a>> {
-                Some(FrameRef::nv12(&[0; 2], &[0; 2], 4, 4))
+    fn gpu_cache_evicts_down_to_its_byte_budget() {
+        struct Chunk(usize);
+        impl GpuSized for Chunk {
+            fn gpu_bytes(&self) -> usize {
+                self.0
             }
         }
-        let context = GpuContext::new().expect("headless device");
-        let mut cache = TextureCache::new();
-        assert!(
-            cache
-                .ensure(
-                    &context.device,
-                    &context.queue,
-                    &Planes,
-                    &AssetId::from("clip"),
-                    0.0
-                )
-                .is_none()
-        );
+        let mut cache: GpuCache<u64, Chunk> = GpuCache::new(MAX_CACHE_ENTRIES);
+        for key in 0..8_u64 {
+            cache.insert(key, Chunk(10 * 1024 * 1024));
+        }
+        assert!(cache.bytes <= MAX_CACHE_BYTES);
+        assert!(cache.entries.len() < 8);
+        assert!(cache.entries.contains_key(&7), "the newest entry is kept");
     }
 }

@@ -1,36 +1,24 @@
 //! Timeline geometry: mapping, ruler ticks, lane layout, snapping and fades.
-
-use std::collections::HashSet;
-
-use ezdit_core::{ClipId, Rect};
+use crate::timecode::format_ruler_time;
+use crate::util::{clamp, finite, js_round, round_time};
+use ezdit_core::ClipId;
 use ezdit_model::{Clip, Project, Track, TrackKind};
 use serde::{Deserialize, Serialize};
-
-use crate::timecode::format_ruler_time;
-use crate::util::{clamp, js_round, round_time};
-
+use std::cmp::Ordering;
+use std::collections::HashSet;
 /// Toolbar height above the ruler.
 pub const TIMELINE_TOOLBAR_HEIGHT: f64 = 36.0;
-/// The shell's default timeline panel height.
-pub const DEFAULT_TIMELINE_HEIGHT: f64 = 304.0;
 /// Ruler height.
 pub const RULER_HEIGHT: f64 = 28.0;
 /// Width of the track label column.
 pub const LABEL_WIDTH: f64 = 176.0;
-/// Effects lane height.
-pub const EFFECTS_LANE_HEIGHT: f64 = 28.0;
-/// Add-video strip height.
-pub const TOP_STRIP_HEIGHT: f64 = 20.0;
-/// Divider between video and audio tracks.
-pub const DIVIDER_HEIGHT: f64 = 18.0;
-/// Add-audio strip height.
-pub const BOTTOM_STRIP_HEIGHT: f64 = 18.0;
-/// Captions lane height.
-pub const CAPTIONS_LANE_HEIGHT: f64 = 30.0;
-/// Collapsed lanes keep an add affordance.
-pub const ADD_STRIP_HEIGHT: f64 = 24.0;
-/// Below this viewport height the timeline drops to compact density.
-pub const COMPACT_VIEWPORT_HEIGHT: f64 = 860.0;
+pub(crate) const EFFECTS_LANE_HEIGHT: f64 = 28.0;
+pub(crate) const TOP_STRIP_HEIGHT: f64 = 20.0;
+pub(crate) const DIVIDER_HEIGHT: f64 = 18.0;
+pub(crate) const BOTTOM_STRIP_HEIGHT: f64 = 18.0;
+pub(crate) const CAPTIONS_LANE_HEIGHT: f64 = 30.0;
+pub(crate) const ADD_STRIP_HEIGHT: f64 = 24.0;
+pub(crate) const COMPACT_VIEWPORT_HEIGHT: f64 = 860.0;
 /// Shortest clip the timeline allows.
 pub const MIN_CLIP_DURATION: f64 = 0.1;
 /// Minimum horizontal zoom.
@@ -43,114 +31,96 @@ pub const DEFAULT_PIXELS_PER_SECOND: f64 = 70.0;
 pub const SNAP_THRESHOLD_PX: f64 = 8.0;
 /// How close two clip edges must be to count as a crossfade candidate.
 pub const CROSSFADE_EPSILON: f64 = 0.03;
-
 const TICK_STEPS: [f64; 13] = [
     0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0,
 ];
-
 /// Clamps a horizontal zoom to the supported range.
-#[must_use]
 pub fn clamp_pixels_per_second(value: f64) -> f64 {
-    if !value.is_finite() {
-        return DEFAULT_PIXELS_PER_SECOND;
-    }
-    clamp(value, MIN_PIXELS_PER_SECOND, MAX_PIXELS_PER_SECOND)
+    clamp(
+        finite(value, DEFAULT_PIXELS_PER_SECOND),
+        MIN_PIXELS_PER_SECOND,
+        MAX_PIXELS_PER_SECOND,
+    )
 }
-
 /// Converts a timeline time to a content-space x coordinate (never negative).
-#[must_use]
 pub fn time_to_x(time: f64, pixels_per_second: f64) -> f64 {
     (time * pixels_per_second).max(0.0)
 }
-
 /// Converts a content-space x coordinate to seconds (never negative).
-#[must_use]
 pub fn x_to_time(x: f64, pixels_per_second: f64) -> f64 {
     (x / pixels_per_second).max(0.0)
 }
-
 /// Smallest "nice" interval whose major ticks are at least `min_spacing_px` apart.
-#[must_use]
 pub fn major_tick_interval(pixels_per_second: f64, min_spacing_px: f64) -> f64 {
-    for step in TICK_STEPS {
-        if step * pixels_per_second >= min_spacing_px {
-            return step;
-        }
-    }
-    600.0
+    TICK_STEPS
+        .iter()
+        .copied()
+        .find(|s| s * pixels_per_second >= min_spacing_px)
+        .unwrap_or(600.0)
 }
-
 /// Alias for [`major_tick_interval`] with the default spacing.
-#[must_use]
 pub fn tick_interval(pixels_per_second: f64) -> f64 {
     major_tick_interval(pixels_per_second, 78.0)
 }
-
-/// One ruler tick.
-#[allow(missing_docs)]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+/// One ruler tick.
 pub struct RulerTick {
+    /// Tick time in seconds.
     pub time: f64,
+    /// Whether this is a major (labelled) tick.
     pub major: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Formatted label, on major ticks only.
     pub label: Option<String>,
 }
-
-/// A half-open visible time window.
-#[allow(missing_docs)]
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+/// A half-open visible time window.
 pub struct TimeRange {
+    /// Window start in seconds.
     pub start: f64,
+    /// Window end in seconds.
     pub end: f64,
 }
-
 /// Builds ruler ticks, optionally limited to a visible window.
-#[must_use]
 pub fn build_ticks(
     duration: f64,
     pixels_per_second: f64,
     range: Option<TimeRange>,
 ) -> Vec<RulerTick> {
-    let safe_duration = duration.max(0.0);
     let major = major_tick_interval(pixels_per_second, 78.0);
     let minor = major / 5.0;
-    let fraction_digits = u32::from(major < 1.0);
+    let digits = u32::from(major < 1.0);
+    let last = duration.max(0.0) + major;
+    let first = range.map_or(0.0, |r| (r.start - minor).max(0.0));
+    let end = range.map_or(last, |r| last.min(r.end + minor));
     let mut ticks = Vec::new();
-    let last_time = safe_duration + major;
-    let max_ticks = 5000usize;
-    let first_time = range.map_or(0.0, |range| (range.start - minor).max(0.0));
-    let end_time = range.map_or(last_time, |range| last_time.min(range.end + minor));
-    let mut index = (first_time / minor - 1e-9).floor().max(0.0) as i64;
+    let mut index = (first / minor - 1e-9).floor().max(0.0) as i64;
     loop {
-        if ticks.len() >= max_ticks {
+        if ticks.len() >= 5000 {
             break;
         }
-        let raw_time = index as f64 * minor;
-        if raw_time > end_time + 1e-9 {
+        let raw = index as f64 * minor;
+        if raw > end + 1e-9 {
             break;
         }
-        let time = round_time(raw_time);
+        let time = round_time(raw);
         let is_major = index % 5 == 0;
         ticks.push(RulerTick {
             time,
             major: is_major,
-            label: is_major.then(|| format_ruler_time(time, fraction_digits)),
+            label: is_major.then(|| format_ruler_time(time, digits)),
         });
         index += 1;
     }
     ticks
 }
-
 /// Total scrollable timeline width in pixels.
-#[must_use]
 pub fn timeline_width(duration: f64, pixels_per_second: f64) -> f64 {
     (time_to_x(duration, pixels_per_second) + 240.0).max(640.0)
 }
-
 /// The time window currently on screen, expanded by an overscan band.
-#[must_use]
 pub fn visible_time_range(
     scroll_left: f64,
     viewport_width: f64,
@@ -165,191 +135,212 @@ pub fn visible_time_range(
         };
     }
     let pps = pixels_per_second.max(f64::EPSILON);
-    let left = (scroll_left - label_width - overscan_px).max(0.0);
-    let right = (scroll_left + viewport_width - label_width + overscan_px).max(0.0);
     TimeRange {
-        start: left / pps,
-        end: right / pps,
+        start: (scroll_left - label_width - overscan_px).max(0.0) / pps,
+        end: (scroll_left + viewport_width - label_width + overscan_px).max(0.0) / pps,
     }
 }
-
 /// Returns `true` when a clip intersects a time range.
-#[must_use]
 pub fn clip_intersects_range(start: f64, duration: f64, range: TimeRange) -> bool {
     start + duration >= range.start && start <= range.end
 }
-
-/// Timeline density name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+/// Timeline density name.
 pub enum TimelineDensityName {
-    /// Full-size lanes.
+    /// Full-height density.
     Normal,
-    /// Reduced lane heights for short viewports.
+    /// Reduced-height density.
     Compact,
 }
-
-/// Lane metrics for one density.
-#[allow(missing_docs)]
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+/// Lane metrics for one density.
 pub struct TimelineDensity {
+    /// Density this metric set describes.
     pub name: TimelineDensityName,
+    /// Track heights for this density.
     pub track_height: TrackHeight,
+    /// Effects lane height.
     pub effects_lane: f64,
+    /// Add-video strip height.
     pub top_strip: f64,
+    /// Video/audio divider height.
     pub divider: f64,
+    /// Add-audio strip height.
     pub bottom_strip: f64,
+    /// Captions lane height.
     pub captions_lane: f64,
+    /// Collapsed-lane add strip height.
     pub add_strip: f64,
 }
-
 /// Video and audio track heights.
-#[allow(missing_docs)]
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TrackHeight {
+    /// The `video`.
     pub video: f64,
+    /// The `audio`.
     pub audio: f64,
 }
-
-/// Normal density metrics.
-#[must_use]
+/// Normal or compact density metrics.
 pub fn density_metrics(name: TimelineDensityName) -> TimelineDensity {
-    let (video, audio) = match name {
-        TimelineDensityName::Normal => (48.0, 38.0),
-        TimelineDensityName::Compact => (42.0, 34.0),
+    let normal = name == TimelineDensityName::Normal;
+    let track_height = if normal {
+        TrackHeight {
+            video: 48.0,
+            audio: 38.0,
+        }
+    } else {
+        TrackHeight {
+            video: 42.0,
+            audio: 34.0,
+        }
     };
     TimelineDensity {
         name,
-        track_height: TrackHeight { video, audio },
+        track_height,
         effects_lane: EFFECTS_LANE_HEIGHT,
-        top_strip: match name {
-            TimelineDensityName::Normal => TOP_STRIP_HEIGHT,
-            TimelineDensityName::Compact => 18.0,
-        },
+        top_strip: if normal { TOP_STRIP_HEIGHT } else { 18.0 },
         divider: DIVIDER_HEIGHT,
-        bottom_strip: match name {
-            TimelineDensityName::Normal => BOTTOM_STRIP_HEIGHT,
-            TimelineDensityName::Compact => 16.0,
-        },
+        bottom_strip: if normal { BOTTOM_STRIP_HEIGHT } else { 16.0 },
         captions_lane: CAPTIONS_LANE_HEIGHT,
         add_strip: ADD_STRIP_HEIGHT,
     }
 }
-
 /// Chooses compact density on short viewports.
-#[must_use]
 pub fn timeline_density(viewport_height: f64) -> TimelineDensityName {
-    if !viewport_height.is_finite() {
-        return TimelineDensityName::Normal;
-    }
-    if viewport_height < COMPACT_VIEWPORT_HEIGHT {
+    if viewport_height.is_finite() && viewport_height < COMPACT_VIEWPORT_HEIGHT {
         TimelineDensityName::Compact
     } else {
         TimelineDensityName::Normal
     }
 }
-
-/// Visibility of the collapsible effects and captions lanes.
-#[allow(missing_docs)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+/// Visibility of the collapsible effects and captions lanes.
 pub struct TimelineLaneVisibility {
+    /// Effects lane visibility override, when set.
     pub effects: Option<bool>,
+    /// Captions lane visibility override, when set.
     pub captions: Option<bool>,
 }
-
-/// One laid-out track row.
-#[allow(missing_docs)]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+/// One laid-out track row.
 pub struct TrackLayoutRow {
+    /// Track this row lays out.
     pub track_id: ezdit_core::TrackId,
+    /// Track kind (video or audio).
     pub kind: TrackKind,
+    /// Row top offset in pixels.
     pub top: f64,
+    /// Row height in pixels.
     pub height: f64,
 }
-
-/// The stacked timeline layout.
-#[allow(missing_docs)]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+/// The stacked timeline layout.
 pub struct TrackLayout {
+    /// Laid-out track rows in stack order.
     pub rows: Vec<TrackLayoutRow>,
+    /// Effects lane top offset.
     pub effects_top: f64,
+    /// Effects lane height.
     pub effects_height: f64,
+    /// Whether the effects lane is collapsed.
     pub effects_collapsed: bool,
+    /// Add-video strip top offset.
     pub video_strip_top: f64,
+    /// First video track top offset.
     pub video_top: f64,
+    /// Total video tracks height.
     pub video_height: f64,
+    /// Divider top offset.
     pub divider_top: f64,
+    /// First audio track top offset.
     pub audio_top: f64,
+    /// Total audio tracks height.
     pub audio_height: f64,
+    /// Add-audio strip top offset.
     pub bottom_top: f64,
+    /// Captions lane top offset.
     pub captions_top: f64,
+    /// Captions lane height.
     pub captions_height: f64,
+    /// Whether the captions lane is collapsed.
     pub captions_collapsed: bool,
+    /// Total stacked height in pixels.
     pub total_height: f64,
 }
-
+fn add_rows(
+    tracks: &[Track],
+    kind: TrackKind,
+    height: f64,
+    y: &mut f64,
+    rows: &mut Vec<TrackLayoutRow>,
+) {
+    for track in tracks.iter().filter(|t| t.kind == kind) {
+        rows.push(TrackLayoutRow {
+            track_id: track.id.clone(),
+            kind,
+            top: *y,
+            height,
+        });
+        *y += height;
+    }
+}
 /// Stacks effects, video, audio and captions lanes.
-#[must_use]
 pub fn layout_tracks(
     tracks: &[Track],
     density: TimelineDensityName,
     visibility: TimelineLaneVisibility,
 ) -> TrackLayout {
-    let metrics = density_metrics(density);
+    let m = density_metrics(density);
     let mut rows = Vec::new();
     let mut y = 0.0;
-    let effects_top = y;
     let effects_collapsed = visibility.effects == Some(false);
     let effects_height = if effects_collapsed {
-        metrics.add_strip
+        m.add_strip
     } else {
-        metrics.effects_lane
+        m.effects_lane
     };
     y += effects_height;
     let video_strip_top = y;
-    y += metrics.top_strip;
+    y += m.top_strip;
     let video_top = y;
-    for track in tracks.iter().filter(|track| track.kind == TrackKind::Video) {
-        rows.push(TrackLayoutRow {
-            track_id: track.id.clone(),
-            kind: track.kind,
-            top: y,
-            height: metrics.track_height.video,
-        });
-        y += metrics.track_height.video;
-    }
+    add_rows(
+        tracks,
+        TrackKind::Video,
+        m.track_height.video,
+        &mut y,
+        &mut rows,
+    );
     let video_height = y - video_top;
     let divider_top = y;
-    y += metrics.divider;
+    y += m.divider;
     let audio_top = y;
-    for track in tracks.iter().filter(|track| track.kind == TrackKind::Audio) {
-        rows.push(TrackLayoutRow {
-            track_id: track.id.clone(),
-            kind: track.kind,
-            top: y,
-            height: metrics.track_height.audio,
-        });
-        y += metrics.track_height.audio;
-    }
+    add_rows(
+        tracks,
+        TrackKind::Audio,
+        m.track_height.audio,
+        &mut y,
+        &mut rows,
+    );
     let audio_height = y - audio_top;
     let bottom_top = y;
-    y += metrics.bottom_strip;
+    y += m.bottom_strip;
     let captions_top = y;
     let captions_collapsed = visibility.captions == Some(false);
     let captions_height = if captions_collapsed {
-        metrics.add_strip
+        m.add_strip
     } else {
-        metrics.captions_lane
+        m.captions_lane
     };
     y += captions_height;
     TrackLayout {
         rows,
-        effects_top,
+        effects_top: 0.0,
         effects_height,
         effects_collapsed,
         video_strip_top,
@@ -365,39 +356,39 @@ pub fn layout_tracks(
         total_height: y,
     }
 }
-
 const TIMELINE_PANEL_MIN: f64 = 240.0;
 const TIMELINE_PANEL_MAX: f64 = 480.0;
-const TIMELINE_PANEL_GUTTER: f64 = 2.0;
-const TIMELINE_STAGE_RESERVE: f64 = 260.0;
-
-/// Panel height that shows every default lane without a vertical scrollbar.
-#[must_use]
+/// Panel height showing every default lane; computed arithmetically (no layout rows/clones).
 pub fn default_timeline_panel_height(
     tracks: &[Track],
     density: TimelineDensityName,
     visibility: TimelineLaneVisibility,
     viewport_height: f64,
 ) -> f64 {
-    let content = TIMELINE_TOOLBAR_HEIGHT
-        + RULER_HEIGHT
-        + layout_tracks(tracks, density, visibility).total_height
-        + TIMELINE_PANEL_GUTTER;
-    let safe_viewport = if viewport_height.is_finite() {
-        viewport_height
+    let m = density_metrics(density);
+    let count = |kind: TrackKind| tracks.iter().filter(|t| t.kind == kind).count() as f64;
+    let total = (if visibility.effects == Some(false) {
+        m.add_strip
     } else {
-        900.0
-    };
-    let stage_floor = TIMELINE_PANEL_MIN.max(safe_viewport - TIMELINE_STAGE_RESERVE);
+        m.effects_lane
+    }) + m.top_strip
+        + count(TrackKind::Video) * m.track_height.video
+        + m.divider
+        + count(TrackKind::Audio) * m.track_height.audio
+        + m.bottom_strip
+        + if visibility.captions == Some(false) {
+            m.add_strip
+        } else {
+            m.captions_lane
+        };
+    let content = TIMELINE_TOOLBAR_HEIGHT + RULER_HEIGHT + total + 2.0;
     js_round(
         TIMELINE_PANEL_MAX
-            .min(stage_floor)
+            .min(TIMELINE_PANEL_MIN.max(finite(viewport_height, 900.0) - 260.0))
             .min(content.max(TIMELINE_PANEL_MIN)),
     )
 }
-
 /// Whether a row falls inside the visible band (with overscan).
-#[must_use]
 pub fn is_row_visible(
     top: f64,
     height: f64,
@@ -407,64 +398,62 @@ pub fn is_row_visible(
 ) -> bool {
     top - overscan < view_bottom && top + height + overscan > view_top
 }
-
-/// What produced a snap target.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
+/// What produced a snap target.
 pub enum SnapKind {
-    /// The playhead.
+    /// The playhead position.
     Playhead,
     /// A clip's start edge.
     ClipStart,
     /// A clip's end edge.
     ClipEnd,
-    /// Timeline zero.
+    /// The timeline origin (0s).
     TimelineStart,
-    /// The background grid.
+    /// A background grid line.
     Grid,
 }
-
-/// A candidate edge or playhead the user can snap to.
-#[allow(missing_docs)]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+/// A candidate edge or playhead the user can snap to.
 pub struct SnapTarget {
+    /// Target time in seconds.
     pub time: f64,
+    /// What produced this target.
     pub kind: SnapKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Owning clip, for clip-edge targets.
     pub clip_id: Option<ClipId>,
 }
-
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 /// The result of snapping one time value.
-#[allow(missing_docs)]
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct SnapResult {
+    /// Snapped time in seconds.
     pub time: f64,
+    /// Target snapped to, when inside the threshold.
     pub target: Option<SnapTarget>,
 }
-
-/// The result of snapping a moving clip.
-#[allow(missing_docs)]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+/// The result of snapping a moving clip.
 pub struct MoveSnapResult {
+    /// Snapped clip start in seconds.
     pub start: f64,
+    /// Guide time to draw, when snapped.
     pub guide: Option<f64>,
+    /// Target snapped to, when inside the threshold.
     pub target: Option<SnapTarget>,
 }
-
-/// Nearest line of the background grid, or `None` when disabled.
-#[must_use]
-pub fn nearest_grid_time(time: f64, grid_step: f64) -> Option<f64> {
-    if !time.is_finite() || !grid_step.is_finite() || grid_step <= 0.0 {
-        return None;
-    }
-    Some((js_round(time / grid_step) * grid_step).max(0.0))
+fn grid_target(time: f64) -> SnapTarget {
+    snap_target(time, SnapKind::Grid, None)
 }
-
+/// Nearest line of the background grid, or `None` when disabled.
+pub fn nearest_grid_time(time: f64, grid_step: f64) -> Option<f64> {
+    (time.is_finite() && grid_step.is_finite() && grid_step > 0.0)
+        .then(|| (js_round(time / grid_step) * grid_step).max(0.0))
+}
 /// Snaps a single time to the closest target inside `threshold`.
-#[must_use]
 pub fn snap_time(
     time: f64,
     targets: &[SnapTarget],
@@ -473,16 +462,11 @@ pub fn snap_time(
 ) -> SnapResult {
     let mut best: Option<SnapTarget> = None;
     let mut best_delta = threshold;
-    if let Some(grid) = grid_step.and_then(|step| nearest_grid_time(time, step)) {
-        let delta = (time - grid).abs();
-        if delta <= best_delta {
-            best_delta = delta;
-            best = Some(SnapTarget {
-                time: grid,
-                kind: SnapKind::Grid,
-                clip_id: None,
-            });
-        }
+    if let Some(grid) = grid_step.and_then(|s| nearest_grid_time(time, s))
+        && (time - grid).abs() <= best_delta
+    {
+        best_delta = (time - grid).abs();
+        best = Some(grid_target(grid));
     }
     for target in targets {
         let delta = (time - target.time).abs();
@@ -491,14 +475,12 @@ pub fn snap_time(
             best = Some(target.clone());
         }
     }
-    best.map_or(SnapResult { time, target: None }, |target| SnapResult {
-        time: target.time,
-        target: Some(target),
+    best.map_or(SnapResult { time, target: None }, |t| SnapResult {
+        time: t.time,
+        target: Some(t),
     })
 }
-
 /// Snaps a moving clip so either its start or its end lands on a target.
-#[must_use]
 pub fn snap_move(
     start: f64,
     duration: f64,
@@ -506,114 +488,79 @@ pub fn snap_move(
     threshold: f64,
     grid_step: Option<f64>,
 ) -> MoveSnapResult {
-    let mut best_start = start;
-    let mut best_guide: Option<f64> = None;
-    let mut best_target: Option<SnapTarget> = None;
-    let mut best_delta = threshold;
-
+    let (mut best_start, mut best_guide, mut best_target, mut best_delta) =
+        (start, None, None, threshold);
     macro_rules! consider {
-        ($candidate_start:expr, $guide:expr, $target:expr) => {{
-            let delta = ($candidate_start - start).abs();
-            if delta <= best_delta {
-                best_delta = delta;
-                best_start = $candidate_start;
+        ($cand:expr, $guide:expr, $target:expr) => {{
+            let d = ($cand - start).abs();
+            if d <= best_delta {
+                best_delta = d;
+                best_start = $cand;
                 best_guide = Some($guide);
                 best_target = Some($target);
             }
         }};
     }
-
     if let Some(step) = grid_step {
-        if let Some(grid_start) = nearest_grid_time(start, step) {
-            consider!(
-                grid_start,
-                grid_start,
-                SnapTarget {
-                    time: grid_start,
-                    kind: SnapKind::Grid,
-                    clip_id: None,
-                }
-            );
+        if let Some(g) = nearest_grid_time(start, step) {
+            consider!(g, g, grid_target(g));
         }
-        if let Some(grid_end) = nearest_grid_time(start + duration, step) {
-            consider!(
-                grid_end - duration,
-                grid_end,
-                SnapTarget {
-                    time: grid_end,
-                    kind: SnapKind::Grid,
-                    clip_id: None,
-                }
-            );
+        if let Some(g) = nearest_grid_time(start + duration, step) {
+            consider!(g - duration, g, grid_target(g));
         }
     }
-
     for target in targets {
-        let start_delta = (start - target.time).abs();
-        if start_delta <= best_delta {
+        if (start - target.time).abs() <= best_delta {
             consider!(target.time, target.time, target.clone());
         }
-        let end_delta = (start + duration - target.time).abs();
-        if end_delta <= best_delta {
+        if (start + duration - target.time).abs() <= best_delta {
             consider!(target.time - duration, target.time, target.clone());
         }
     }
-
-    let clamped_start = best_start.max(0.0);
-    let guide = best_guide.filter(|_| (clamped_start - best_start).abs() < 1e-9);
+    let clamped = best_start.max(0.0);
     MoveSnapResult {
-        start: clamped_start,
-        guide,
+        start: clamped,
+        guide: best_guide.filter(|_| (clamped - best_start).abs() < 1e-9),
         target: best_target,
     }
 }
-
+fn snap_target(time: f64, kind: SnapKind, clip_id: Option<ClipId>) -> SnapTarget {
+    SnapTarget {
+        time,
+        kind,
+        clip_id,
+    }
+}
 /// Collects snap targets from every visible clip, the playhead and the origin.
-#[must_use]
 pub fn collect_snap_targets(
     project: &Project,
-    exclude_clip_ids: &HashSet<ClipId>,
+    exclude: &HashSet<ClipId>,
     playhead_time: f64,
 ) -> Vec<SnapTarget> {
-    let mut targets = vec![SnapTarget {
-        time: 0.0,
-        kind: SnapKind::TimelineStart,
-        clip_id: None,
-    }];
+    let mut targets = vec![snap_target(0.0, SnapKind::TimelineStart, None)];
     if playhead_time.is_finite() && playhead_time >= 0.0 {
-        targets.push(SnapTarget {
-            time: playhead_time,
-            kind: SnapKind::Playhead,
-            clip_id: None,
-        });
+        targets.push(snap_target(playhead_time, SnapKind::Playhead, None));
     }
     for track in &project.tracks {
         for clip in &track.clips {
-            if exclude_clip_ids.contains(&clip.id) {
-                continue;
+            if !exclude.contains(&clip.id) {
+                targets.push(snap_target(
+                    clip.start,
+                    SnapKind::ClipStart,
+                    Some(clip.id.clone()),
+                ));
+                targets.push(snap_target(
+                    clip.start + clip.duration,
+                    SnapKind::ClipEnd,
+                    Some(clip.id.clone()),
+                ));
             }
-            targets.push(SnapTarget {
-                time: clip.start,
-                kind: SnapKind::ClipStart,
-                clip_id: Some(clip.id.clone()),
-            });
-            targets.push(SnapTarget {
-                time: clip.start + clip.duration,
-                kind: SnapKind::ClipEnd,
-                clip_id: Some(clip.id.clone()),
-            });
         }
     }
-    targets.sort_by(|a, b| {
-        a.time
-            .partial_cmp(&b.time)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    targets.sort_by(|a, b| a.time.partial_cmp(&b.time).unwrap_or(Ordering::Equal));
     targets
 }
-
 /// Snaps the edge of a trim gesture, including the optional grid.
-#[must_use]
 pub fn snap_edge(
     time: f64,
     targets: &[SnapTarget],
@@ -622,32 +569,30 @@ pub fn snap_edge(
 ) -> SnapResult {
     snap_time(time, targets, threshold, grid_step)
 }
-
-/// A timed lane segment (zoom, caption, keystroke).
-#[allow(missing_docs)]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+/// A timed lane segment (zoom, caption, keystroke).
 pub struct TimeSegment {
+    /// Segment identifier.
     pub id: String,
+    /// Segment start in seconds.
     pub start: f64,
+    /// Segment end in seconds (exclusive).
     pub end: f64,
 }
-
 /// Returns the id of the last segment containing `time` (end exclusive).
-#[must_use]
 pub fn hit_test_segment(segments: &[TimeSegment], time: f64) -> Option<String> {
-    if !time.is_finite() {
-        return None;
-    }
-    segments
-        .iter()
-        .rev()
-        .find(|segment| time >= segment.start && time < segment.end)
-        .map(|segment| segment.id.clone())
+    time.is_finite()
+        .then(|| {
+            segments
+                .iter()
+                .rev()
+                .find(|s| time >= s.start && time < s.end)
+                .map(|s| s.id.clone())
+        })
+        .flatten()
 }
-
 /// Same as [`hit_test_segment`] with an x offset in lane pixels.
-#[must_use]
 pub fn hit_test_segment_at_x(
     segments: &[TimeSegment],
     x: f64,
@@ -655,20 +600,20 @@ pub fn hit_test_segment_at_x(
 ) -> Option<String> {
     hit_test_segment(segments, x_to_time(x, pixels_per_second))
 }
-
-/// One viewport sample for scroll refresh decisions.
-#[allow(missing_docs)]
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+/// One viewport sample for scroll refresh decisions.
 pub struct ViewportSample {
+    /// Horizontal scroll offset in pixels.
     pub scroll_left: f64,
+    /// Vertical scroll offset in pixels.
     pub scroll_top: f64,
+    /// Viewport width in pixels.
     pub width: f64,
+    /// Viewport height in pixels.
     pub height: f64,
 }
-
 /// Whether the rendered viewport window needs to move.
-#[must_use]
 pub fn viewport_needs_refresh(
     previous: ViewportSample,
     next: ViewportSample,
@@ -679,64 +624,61 @@ pub fn viewport_needs_refresh(
         || (previous.scroll_left - next.scroll_left).abs() >= threshold
         || (previous.scroll_top - next.scroll_top).abs() >= threshold
 }
-
-/// A crossfade seam between two adjacent clips.
-#[allow(missing_docs)]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+/// A crossfade seam between two adjacent clips.
 pub struct CrossfadeMark {
+    /// Clip before the seam.
     pub left_clip_id: ClipId,
+    /// Clip after the seam.
     pub right_clip_id: ClipId,
+    /// Seam time in seconds.
     pub time: f64,
+    /// Crossfade length at the seam in seconds.
     pub crossfade: f64,
 }
-
-/// Adjacent clips that touch (or overlap via `crossfade`) form a seam.
-#[must_use]
+/// Adjacent clips that touch (or overlap via `crossfade`) form a seam. Sorts references only.
 pub fn find_crossfades(clips: &[Clip], tolerance: f64) -> Vec<CrossfadeMark> {
-    let mut sorted = clips.to_vec();
-    sorted.sort_by(|a, b| {
-        a.start
-            .partial_cmp(&b.start)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    let mut sorted: Vec<&Clip> = clips.iter().collect();
+    sorted.sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap_or(Ordering::Equal));
     let mut marks = Vec::new();
     for pair in sorted.windows(2) {
-        let (previous, next) = (&pair[0], &pair[1]);
-        let crossfade = next.crossfade.unwrap_or(0.0);
-        let boundary = previous.start + previous.duration;
-        if crossfade > 0.0 {
-            marks.push(CrossfadeMark {
-                left_clip_id: previous.id.clone(),
+        let (prev, next) = (pair[0], pair[1]);
+        let boundary = prev.start + prev.duration;
+        let cf = next.crossfade.unwrap_or(0.0);
+        let mark = if cf > 0.0 {
+            Some(CrossfadeMark {
+                left_clip_id: prev.id.clone(),
                 right_clip_id: next.id.clone(),
-                time: next.start + crossfade / 2.0,
-                crossfade,
-            });
+                time: next.start + cf / 2.0,
+                crossfade: cf,
+            })
         } else if (boundary - next.start).abs() <= tolerance {
-            marks.push(CrossfadeMark {
-                left_clip_id: previous.id.clone(),
+            Some(CrossfadeMark {
+                left_clip_id: prev.id.clone(),
                 right_clip_id: next.id.clone(),
                 time: boundary,
                 crossfade: 0.0,
-            });
+            })
+        } else {
+            None
+        };
+        if let Some(m) = mark {
+            marks.push(m);
         }
     }
     marks
 }
-
 /// New scrollLeft that keeps the time under the cursor fixed while zooming.
-#[must_use]
 pub fn anchored_scroll_left(
     time_at_cursor: f64,
-    next_pixels_per_second: f64,
+    next_pps: f64,
     cursor_offset_px: f64,
     label_width: f64,
 ) -> f64 {
-    (time_at_cursor * next_pixels_per_second + label_width - cursor_offset_px).max(0.0)
+    (time_at_cursor * next_pps + label_width - cursor_offset_px).max(0.0)
 }
-
 /// Time under a cursor offset for the current scroll and zoom.
-#[must_use]
 pub fn time_at_cursor(
     scroll_left: f64,
     cursor_offset_px: f64,
@@ -745,71 +687,42 @@ pub fn time_at_cursor(
 ) -> f64 {
     ((scroll_left + cursor_offset_px - label_width) / pixels_per_second).max(0.0)
 }
-
 /// Fade lengths may not overlap: `fade_in + fade_out <= duration`.
-#[must_use]
 pub fn clamp_fade(value: f64, duration: f64, other_fade: f64) -> f64 {
-    if !value.is_finite() {
-        return 0.0;
+    if value.is_finite() {
+        clamp(value, 0.0, (duration - other_fade.max(0.0)).max(0.0))
+    } else {
+        0.0
     }
-    let limit = (duration - other_fade.max(0.0)).max(0.0);
-    clamp(value, 0.0, limit)
 }
-
 /// Deterministic fallback peaks for clips without waveform data.
-#[must_use]
 pub fn synthetic_peaks(seed_key: &str, count: f64) -> Vec<f64> {
-    let safe_count = (count.floor() as i64).max(1) as usize;
+    let count = (count.floor() as i64).max(1) as usize;
     let mut seed: u32 = 2_166_136_261;
     for byte in seed_key.encode_utf16() {
         seed ^= u32::from(byte);
         seed = seed.wrapping_mul(16_777_619);
     }
-    let mut peaks = Vec::with_capacity(safe_count);
-    for index in 0..safe_count {
-        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-        let noise = f64::from((seed >> 8) & 255) / 255.0;
-        let phase = index as f64 / safe_count as f64;
-        let envelope = 0.12
-            + 0.72 * (phase * std::f64::consts::PI * 7.0 + 0.4).sin().abs() * (0.6 + 0.4 * noise);
-        let transient = if noise > 0.86 { 0.22 } else { 0.0 };
-        peaks.push((envelope + transient).min(1.0));
-    }
-    peaks
+    (0..count)
+        .map(|i| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let noise = f64::from((seed >> 8) & 255) / 255.0;
+            let envelope = 0.12
+                + 0.72
+                    * (i as f64 / count as f64 * std::f64::consts::PI * 7.0 + 0.4)
+                        .sin()
+                        .abs()
+                    * (0.6 + 0.4 * noise);
+            (envelope + if noise > 0.86 { 0.22 } else { 0.0 }).min(1.0)
+        })
+        .collect()
 }
-
 /// Interleaved min/max pairs become one normalised amplitude per bucket.
-#[must_use]
 pub fn peaks_from_min_max(peaks: &[f64]) -> Vec<f64> {
-    let mut result = Vec::with_capacity(peaks.len() / 2);
-    let mut index = 0;
-    while index + 1 < peaks.len() {
-        let min = peaks[index];
-        let max = peaks[index + 1];
-        result.push(min.abs().max(max.abs()).min(1.0));
-        index += 2;
-    }
-    result
-}
-
-/// A generic geometry view used by preview fitting without pulling in render crates.
-#[allow(missing_docs)]
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ViewRect {
-    pub x: f64,
-    pub y: f64,
-    pub width: f64,
-    pub height: f64,
-}
-
-impl From<Rect> for ViewRect {
-    fn from(rect: Rect) -> Self {
-        Self {
-            x: rect.x,
-            y: rect.y,
-            width: rect.width,
-            height: rect.height,
-        }
-    }
+    peaks
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|p| p[0].abs().max(p[1].abs()).min(1.0))
+        .collect()
 }

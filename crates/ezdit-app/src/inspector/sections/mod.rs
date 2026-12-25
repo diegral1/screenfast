@@ -1,18 +1,12 @@
-//! Inspector cards, one module per card.
-//!
-//! Each card is a pure function of the host state; handlers edit the document through
-//! [`super::Host`] so the store owns undo and transactions.
-
-pub mod appearance;
-pub mod audio;
-pub mod background;
-pub mod blur;
-pub mod camera_focus_segment;
-pub mod captions;
-pub mod cursor;
-pub mod keys;
-pub mod project;
-pub mod transform;
-pub mod webcam;
-pub mod zoom;
-pub mod zoom_segment;
+pub(crate) mod appearance;
+pub(crate) mod audio;
+pub(crate) mod background;
+pub(crate) mod blur;
+pub(crate) mod camera_focus_segment;
+pub(crate) mod captions;
+pub(crate) mod cursor;
+pub(crate) mod keys;
+pub(crate) mod transform;
+pub(crate) mod webcam;
+pub(crate) mod zoom;
+pub(crate) mod zoom_segment;

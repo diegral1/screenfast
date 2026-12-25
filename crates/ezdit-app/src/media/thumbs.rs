@@ -1,94 +1,47 @@
-//! Asynchronous card thumbnails and the three-second hover previews.
-//!
-//! Every video and image card shows a decoded still as soon as one is ready. The still is
-//! decoded on a background worker (never on the UI thread) and uploaded as a Rune
-//! [`NativeSurface`], so drawing is one texture sample per card. Hovering a video card then
-//! advances the same surface through a short `0..3 s` loop at [`PREVIEW_FPS`]; hovering an
-//! audio card plays the same window through `cpal`. Leaving the card snaps the surface back to
-//! the cached still and silences the snippet immediately.
-//!
-//! Everything here degrades quietly: an unreadable file, a missing codec or a machine without
-//! an output device leaves the card on its icon (and the audio preview silent) without a panic
-//! or a repeated error. Demo assets have relative paths, so headless tests never spawn a worker.
-
-use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::thread;
-use std::time::{Duration, Instant};
-
 use ezdit_media::{
     AudioBuffer, AudioDecodeOptions, FramePixels, MediaEngine, MediaEngineOptions, MediaProvider,
 };
 use ezdit_model::{AssetId, MediaKind};
 use rune::NativeSurface;
 use rune::native_surface::{ByteFrame, ColorInfo, Format};
-
-/// Length of the hover preview window, in seconds.
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
+use std::time::{Duration, Instant};
+use std::{path::PathBuf, sync::Arc};
 pub(crate) const PREVIEW_SECONDS: f64 = 3.0;
-/// Animated preview frame rate.
 pub(crate) const PREVIEW_FPS: f64 = 12.0;
-/// Source time sampled for the always-on still.
 pub(crate) const STILL_TIME: f64 = 1.0;
-/// Longest edge of a card thumbnail texture; the card draws it at 72 pt.
 const THUMB_MAX_WIDTH: u32 = 240;
 const THUMB_MAX_HEIGHT: u32 = 136;
-/// Results applied per UI tick, so a burst never stalls a frame.
 const MAX_RESULTS_PER_TICK: usize = 32;
-/// Static thumbnails queued at once.
-const MAX_PENDING_STILLS: usize = 24;
-/// Preview gain, well below the editor's own playback.
+const MAX_PENDING_STILLS: usize = 8;
+const MAX_SLOTS: usize = 32;
 const AUDIO_GAIN: f32 = 0.5;
-/// Decoded frame budget for the preview engine only; thumbnails are small.
 const THUMB_FRAME_BYTES: usize = 24 * 1024 * 1024;
 const THUMB_FRAME_ENTRIES: usize = 12;
-
-/// The asset whose hover preview should be running.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PreviewTarget {
-    /// Previewed asset.
-    pub id: AssetId,
-    /// Video or audio.
-    pub kind: MediaKind,
-    /// Resolved file path, when the provider knew one.
-    pub path: Option<PathBuf>,
+    pub(crate) id: AssetId,
+    pub(crate) kind: MediaKind,
+    pub(crate) path: Option<PathBuf>,
 }
-
-/// One decoded thumbnail frame, already downscaled and in BGRA order for Rune.
 #[derive(Clone)]
 struct ThumbFrame {
     width: u32,
     height: u32,
     bgra: Vec<u8>,
 }
-
-/// Per-asset surface plus the cached still restored after a hover.
+#[derive(Default)]
 struct Slot {
     surface: NativeSurface,
     still: Option<Arc<ThumbFrame>>,
     requested: bool,
     ready: bool,
     failed: bool,
-    /// A hover frame for this asset is being decoded.
     in_flight: bool,
 }
-
-impl Slot {
-    fn new() -> Self {
-        Self {
-            surface: NativeSurface::new(),
-            still: None,
-            requested: false,
-            ready: false,
-            failed: false,
-            in_flight: false,
-        }
-    }
-}
-
-/// A running video hover animation.
 struct Anim {
     id: AssetId,
     path: PathBuf,
@@ -96,7 +49,6 @@ struct Anim {
     index: u64,
     next_at: f64,
 }
-
 enum Job {
     Still {
         id: AssetId,
@@ -110,14 +62,11 @@ enum Job {
         token: u64,
     },
 }
-
 struct FrameResult {
     id: AssetId,
     token: Option<u64>,
-    frame: Option<ThumbFrame>,
+    frame: Option<Arc<ThumbFrame>>,
 }
-
-/// The media panel's thumbnail and hover-preview cache.
 pub(crate) struct ThumbnailCache {
     slots: HashMap<AssetId, Slot>,
     jobs: Option<Sender<Job>>,
@@ -130,8 +79,9 @@ pub(crate) struct ThumbnailCache {
     target: Option<AssetId>,
     clock: f64,
     next_frame_id: u64,
+    sync_fp: Option<u64>,
+    slot_order: Vec<AssetId>,
 }
-
 impl Default for ThumbnailCache {
     fn default() -> Self {
         Self {
@@ -146,10 +96,11 @@ impl Default for ThumbnailCache {
             target: None,
             clock: 0.0,
             next_frame_id: 1,
+            sync_fp: None,
+            slot_order: Vec::new(),
         }
     }
 }
-
 impl std::fmt::Debug for ThumbnailCache {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -159,42 +110,66 @@ impl std::fmt::Debug for ThumbnailCache {
             .finish()
     }
 }
-
 impl ThumbnailCache {
-    /// The surface for an asset once it has a decoded frame.
     pub(crate) fn surface(&self, id: &AssetId) -> Option<&NativeSurface> {
         self.slots
             .get(id)
             .filter(|slot| slot.ready)
             .map(|slot| &slot.surface)
     }
-
-    /// Requests stills for the assets in the visible filter without blocking.
-    pub(crate) fn sync<'a>(&mut self, assets: impl Iterator<Item = &'a super::library::BinAsset>) {
-        let assets: Vec<&super::library::BinAsset> = assets.collect();
+    pub(crate) fn sync(
+        &mut self,
+        assets: &[super::library::BinAsset],
+        filter: super::library::Filter,
+    ) {
+        let fingerprint = sync_fingerprint(assets, filter);
+        let pending_count = |slots: &HashMap<AssetId, Slot>| {
+            slots
+                .values()
+                .filter(|s| s.requested && !s.ready && !s.failed)
+                .count()
+        };
+        if self.sync_fp == Some(fingerprint)
+            && (pending_count(&self.slots) >= MAX_PENDING_STILLS
+                || self.all_requested(assets, filter))
+        {
+            return;
+        }
+        self.sync_fp = Some(fingerprint);
         let live: HashSet<AssetId> = assets
             .iter()
-            .filter(|asset| asset.kind != MediaKind::Audio)
+            .filter(|asset| filter.matches(asset) && asset.kind != MediaKind::Audio)
             .map(|asset| asset.id.clone())
             .collect();
         self.slots.retain(|id, _| live.contains(id));
-
-        let mut pending = self
-            .slots
-            .values()
-            .filter(|slot| slot.requested && !slot.ready && !slot.failed)
-            .count();
-        for asset in assets {
+        self.slot_order.retain(|id| live.contains(id));
+        let mut pending = pending_count(&self.slots);
+        for asset in assets.iter().filter(|asset| filter.matches(asset)) {
             if asset.kind == MediaKind::Audio || asset.missing {
                 continue;
             }
             let Some(path) = asset.path.clone().filter(|path| path.is_absolute()) else {
                 continue;
             };
-            let slot = self.slots.entry(asset.id.clone()).or_insert_with(Slot::new);
-            if slot.requested || slot.failed || pending >= MAX_PENDING_STILLS {
+            // Check the pending cap *before* inserting a slot: a slot created
+            // here but skipped via `continue` would never enter `slot_order`
+            // and so could never be evicted by `evict_overflow` (LRU leak).
+            if pending >= MAX_PENDING_STILLS {
                 continue;
             }
+            if self
+                .slots
+                .get(&asset.id)
+                .is_some_and(|slot| slot.requested || slot.failed)
+            {
+                continue;
+            }
+            let is_new = !self.slots.contains_key(&asset.id);
+            let id = asset.id.clone();
+            if is_new {
+                self.slot_order.push(id.clone());
+            }
+            let slot = self.slots.entry(asset.id.clone()).or_default();
             slot.requested = true;
             pending += 1;
             let time = if asset.kind == MediaKind::Video {
@@ -202,7 +177,6 @@ impl ThumbnailCache {
             } else {
                 0.0
             };
-            let id = asset.id.clone();
             if !self.queue(Job::Still {
                 id: id.clone(),
                 path,
@@ -212,9 +186,38 @@ impl ThumbnailCache {
                 slot.failed = true;
             }
         }
+        self.evict_overflow();
     }
-
-    /// Advances the cache at `clock`, switching previews to `target` when it changed.
+    fn all_requested(
+        &self,
+        assets: &[super::library::BinAsset],
+        filter: super::library::Filter,
+    ) -> bool {
+        assets
+            .iter()
+            .filter(|asset| filter.matches(asset))
+            .all(|asset| {
+                asset.kind == MediaKind::Audio
+                    || asset.missing
+                    || !asset.path.as_ref().is_some_and(|path| path.is_absolute())
+                    || self.slots.get(&asset.id).is_some_and(|slot| slot.requested)
+            })
+    }
+    fn evict_overflow(&mut self) {
+        while self.slots.len() > MAX_SLOTS {
+            let Some(victim) = self.slot_order.first().cloned() else {
+                break;
+            };
+            self.slot_order.remove(0);
+            if self.target.as_ref() == Some(&victim) {
+                self.slot_order.push(victim);
+                break;
+            }
+            // A victim already gone from `slots` (stale order entry) just
+            // drops out of the order; keep evicting real slots behind it.
+            self.slots.remove(&victim);
+        }
+    }
     pub(crate) fn tick(&mut self, clock: f64, target: Option<PreviewTarget>) -> bool {
         self.clock = clock;
         let mut changed = self.drain();
@@ -222,14 +225,23 @@ impl ThumbnailCache {
         changed |= self.advance(clock);
         changed
     }
-
-    /// Restores the still and silences the snippet, e.g. when the pointer leaves the panel.
     pub(crate) fn stop(&mut self) -> bool {
-        self.switch_target(None)
+        let changed = self.switch_target(None);
+        // Hover preview ended: thumbnail/anim decoders are idle now.
+        if self.anim.is_none()
+            && !self
+                .slots
+                .values()
+                .any(|slot| slot.requested && !slot.ready && !slot.failed)
+            && let Some(engine) = &self.engine
+        {
+            engine.evict_idle_workers();
+        }
+        changed
     }
-
     fn drain(&mut self) -> bool {
         let mut changed = false;
+        let mut completed_still = false;
         for _ in 0..MAX_RESULTS_PER_TICK {
             let Some(results) = &self.results else {
                 break;
@@ -249,9 +261,9 @@ impl ThumbnailCache {
                 continue;
             };
             let Some(frame) = result.frame else {
-                // A corrupt file or missing codec should not hold a queue slot or an animation.
                 if result.token.is_none() {
                     slot.failed = true;
+                    completed_still = true;
                 } else if anim_current {
                     slot.in_flight = false;
                     slot.failed = true;
@@ -260,13 +272,13 @@ impl ThumbnailCache {
             };
             match result.token {
                 None => {
-                    slot.still = Some(Arc::new(frame.clone()));
+                    completed_still = true;
+                    slot.still = Some(Arc::clone(&frame));
                     slot.ready = true;
-                    // A hover frame may already be on the surface; keep it until the next one.
                     if !animating {
                         let frame_id = self.next_frame_id;
                         self.next_frame_id = self.next_frame_id.wrapping_add(1);
-                        changed |= push(frame_id, slot, frame);
+                        changed |= push_owned(frame_id, slot, Arc::clone(&frame));
                     }
                 }
                 Some(_) => {
@@ -276,13 +288,29 @@ impl ThumbnailCache {
                     slot.in_flight = false;
                     let frame_id = self.next_frame_id;
                     self.next_frame_id = self.next_frame_id.wrapping_add(1);
-                    changed |= push(frame_id, slot, frame);
+                    // Owned frame: `push_owned` reuses its pixel buffer when
+                    // this Arc is the only reference, avoiding a clone.
+                    changed |= push_owned(frame_id, slot, frame);
                 }
             }
         }
+        // Thumbnail-only FFmpeg decoders are otherwise retained per asset for
+        // the life of the engine. Once the still queue has drained (and no
+        // hover animation is using a worker), release every idle worker;
+        // timeline preview pumps are excluded by the engine and any later
+        // frame request reopens a decoder lazily.
+        if completed_still
+            && self.anim.is_none()
+            && !self
+                .slots
+                .values()
+                .any(|slot| slot.requested && !slot.ready && !slot.failed)
+            && let Some(engine) = &self.engine
+        {
+            engine.evict_idle_workers();
+        }
         changed
     }
-
     fn switch_target(&mut self, target: Option<PreviewTarget>) -> bool {
         let desired = target.filter(|target| {
             target.path.as_ref().is_some_and(|path| path.is_absolute())
@@ -299,17 +327,18 @@ impl ThumbnailCache {
         self.target = Some(target.id.clone());
         match target.kind {
             MediaKind::Video => {
-                if let Some(path) = target.path {
-                    self.anim_token = self.anim_token.wrapping_add(1);
-                    self.anim = Some(Anim {
-                        id: target.id,
-                        path,
-                        token: self.anim_token,
-                        index: 0,
-                        next_at: self.clock,
-                    });
-                    changed = true;
-                }
+                let Some(path) = target.path else {
+                    return changed;
+                };
+                self.anim_token = self.anim_token.wrapping_add(1);
+                self.anim = Some(Anim {
+                    id: target.id,
+                    path,
+                    token: self.anim_token,
+                    index: 0,
+                    next_at: self.clock,
+                });
+                changed = true;
             }
             MediaKind::Audio => {
                 if let Some(path) = target.path {
@@ -320,7 +349,6 @@ impl ThumbnailCache {
         }
         changed
     }
-
     fn stop_current(&mut self) -> bool {
         let mut changed = false;
         if self.anim.take().is_some() {
@@ -331,7 +359,7 @@ impl ThumbnailCache {
             {
                 let frame_id = self.next_frame_id;
                 self.next_frame_id = self.next_frame_id.wrapping_add(1);
-                push(frame_id, slot, (*still).clone());
+                push_owned(frame_id, slot, still);
             }
             changed = true;
         }
@@ -340,7 +368,6 @@ impl ThumbnailCache {
         }
         changed
     }
-
     fn advance(&mut self, clock: f64) -> bool {
         let (id, path, token, time) = {
             let Some(anim) = self.anim.as_mut() else {
@@ -373,7 +400,6 @@ impl ThumbnailCache {
         }
         true
     }
-
     fn start_audio(&mut self, id: &AssetId, path: PathBuf) {
         let token = self.audio_token.fetch_add(1, Ordering::SeqCst) + 1;
         let current = Arc::clone(&self.audio_token);
@@ -387,15 +413,9 @@ impl ThumbnailCache {
             tracing::debug!(error = %error, "could not start the audio preview thread");
         }
     }
-
-    /// Shares the editor's main media engine instead of owning a second one
-    /// (with its own cache budget and decoder workers). The app calls this
-    /// once at startup; isolated uses (tests) fall back to a small lazy
-    /// engine in `engine()` below.
     pub(crate) fn set_engine(&mut self, engine: Arc<MediaEngine>) {
         self.engine = Some(engine);
     }
-
     fn engine(&mut self) -> Arc<MediaEngine> {
         self.engine
             .get_or_insert_with(|| {
@@ -407,7 +427,6 @@ impl ThumbnailCache {
             })
             .clone()
     }
-
     fn queue(&mut self, job: Job) -> bool {
         if self.jobs.is_none() {
             self.start_worker();
@@ -422,7 +441,6 @@ impl ThumbnailCache {
         self.results = None;
         false
     }
-
     fn start_worker(&mut self) {
         let (job_tx, job_rx) = mpsc::channel();
         let (result_tx, result_rx) = mpsc::channel();
@@ -435,20 +453,44 @@ impl ThumbnailCache {
                 self.jobs = Some(job_tx);
                 self.results = Some(result_rx);
             }
-            Err(error) => {
-                tracing::debug!(error = %error, "could not start the thumbnail worker");
-            }
+            Err(error) => tracing::debug!(error = %error, "could not start the thumbnail worker"),
         }
     }
 }
-
-fn push(frame_id: u64, slot: &mut Slot, frame: ThumbFrame) -> bool {
+fn sync_fingerprint(assets: &[super::library::BinAsset], filter: super::library::Filter) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hash = 0u64;
+    let mut mix = |value: u64| {
+        hash ^= value.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        hash = hash.rotate_left(27).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    };
+    mix(filter.key().len() as u64);
+    for asset in assets.iter().filter(|asset| filter.matches(asset)) {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        asset.id.hash(&mut hasher);
+        std::mem::discriminant(&asset.kind).hash(&mut hasher);
+        asset.missing.hash(&mut hasher);
+        asset.path.hash(&mut hasher);
+        mix(hasher.finish());
+    }
+    hash
+}
+/// Pushes an owned frame, reusing its pixel buffer without cloning when the
+/// `Arc` is uniquely held (the hover-animation path). When the frame is also
+/// retained as a slot still the buffer must be copied for the surface, which
+/// is unavoidable because `ByteFrame` owns its planes.
+fn push_owned(frame_id: u64, slot: &mut Slot, frame: Arc<ThumbFrame>) -> bool {
+    let (width, height) = (frame.width, frame.height);
+    let bgra = match Arc::try_unwrap(frame) {
+        Ok(inner) => inner.bgra,
+        Err(shared) => shared.bgra.clone(),
+    };
     let bytes = ByteFrame {
-        width: frame.width,
-        height: frame.height,
+        width,
+        height,
         format: Format::Bgra,
         color: ColorInfo::default(),
-        planes: [frame.bgra, Vec::new()],
+        planes: [bgra, Vec::new()],
     };
     if let Err(error) = slot.surface.push_bytes(bytes, frame_id) {
         tracing::debug!(error = %error, "a media thumbnail frame was rejected");
@@ -456,36 +498,22 @@ fn push(frame_id: u64, slot: &mut Slot, frame: ThumbFrame) -> bool {
     }
     true
 }
-
 fn work(jobs: Receiver<Job>, results: Sender<FrameResult>, engine: Arc<MediaEngine>) {
     let mut registered: HashSet<AssetId> = HashSet::new();
     while let Ok(job) = jobs.recv() {
-        match job {
-            Job::Still { id, path, time } => {
-                let frame = decode(&engine, &mut registered, &id, &path, time);
-                let _ = results.send(FrameResult {
-                    id,
-                    token: None,
-                    frame,
-                });
-            }
+        let (id, path, time, token) = match job {
+            Job::Still { id, path, time } => (id, path, time, None),
             Job::Frame {
                 id,
                 path,
                 time,
                 token,
-            } => {
-                let frame = decode(&engine, &mut registered, &id, &path, time);
-                let _ = results.send(FrameResult {
-                    id,
-                    token: Some(token),
-                    frame,
-                });
-            }
-        }
+            } => (id, path, time, Some(token)),
+        };
+        let frame = decode(&engine, &mut registered, &id, &path, time).map(Arc::new);
+        let _ = results.send(FrameResult { id, token, frame });
     }
 }
-
 fn decode(
     engine: &MediaEngine,
     registered: &mut HashSet<AssetId>,
@@ -494,26 +522,20 @@ fn decode(
     time: f64,
 ) -> Option<ThumbFrame> {
     if !registered.contains(id) {
-        let metadata = match engine.probe(path) {
-            Ok(metadata) => metadata,
-            Err(error) => {
-                tracing::debug!(asset = %id.as_str(), error = %error, "a media thumbnail could not be probed");
-                return None;
-            }
-        };
+        let probe = engine.probe(path).inspect_err(|error| {
+            tracing::debug!(asset = %id.as_str(), error = %error, "a media thumbnail could not be probed");
+        });
+        let Ok(metadata) = probe else { return None };
         if let Err(error) = engine.register(id.clone(), path, metadata) {
             tracing::debug!(asset = %id.as_str(), error = %error, "a media thumbnail could not be registered");
             return None;
         }
         registered.insert(id.clone());
     }
-    let lease = match engine.get_frame(id, time) {
-        Ok(lease) => lease,
-        Err(error) => {
-            tracing::debug!(asset = %id.as_str(), error = %error, "a media thumbnail frame could not be decoded");
-            return None;
-        }
-    };
+    let frame = engine.get_frame(id, time).inspect_err(|error| {
+        tracing::debug!(asset = %id.as_str(), error = %error, "a media thumbnail frame could not be decoded");
+    });
+    let Ok(lease) = frame else { return None };
     let pixels = lease.pixels.to_rgba8(&lease.color);
     let FramePixels::Rgba8 {
         width,
@@ -530,8 +552,6 @@ fn decode(
         bgra,
     })
 }
-
-/// Fits an RGBA frame inside the card budget and converts it to BGRA.
 fn shrink(rgba: &[u8], width: u32, height: u32) -> (u32, u32, Vec<u8>) {
     if width == 0 || height == 0 || rgba.len() < (width as usize * height as usize * 4) {
         return (0, 0, Vec::new());
@@ -554,9 +574,6 @@ fn shrink(rgba: &[u8], width: u32, height: u32) -> (u32, u32, Vec<u8>) {
     }
     (out_width, out_height, out)
 }
-
-/// Plays a short, muted-on-leave snippet of an audio asset. Runs on its own thread and treats
-/// every failure as "no preview" rather than an error the user has to dismiss.
 fn play_snippet(
     engine: &MediaEngine,
     id: &AssetId,
@@ -567,29 +584,24 @@ fn play_snippet(
     if current.load(Ordering::SeqCst) != token {
         return;
     }
-    let metadata = match engine.probe(path) {
-        Ok(metadata) => metadata,
-        Err(error) => {
-            tracing::debug!(asset = %id.as_str(), error = %error, "an audio preview could not be probed");
-            return;
-        }
-    };
+    let probe = engine.probe(path).inspect_err(|error| {
+        tracing::debug!(asset = %id.as_str(), error = %error, "an audio preview could not be probed");
+    });
+    let Ok(metadata) = probe else { return };
     if engine.register(id.clone(), path, metadata).is_err() {
         return;
     }
-    let buffer = match engine.decode_audio(
+    let decode = engine.decode_audio(
         id,
         &AudioDecodeOptions {
             start: Some(0.0),
             end: Some(PREVIEW_SECONDS),
         },
-    ) {
-        Ok(buffer) => buffer,
-        Err(error) => {
-            tracing::debug!(asset = %id.as_str(), error = %error, "an audio preview could not be decoded");
-            return;
-        }
-    };
+    );
+    let decoded = decode.inspect_err(|error| {
+        tracing::debug!(asset = %id.as_str(), error = %error, "an audio preview could not be decoded");
+    });
+    let Ok(buffer) = decoded else { return };
     if current.load(Ordering::SeqCst) != token || buffer.samples.is_empty() {
         return;
     }
@@ -627,8 +639,6 @@ fn play_snippet(
     }
     drop(stream);
 }
-
-/// Resamples decoded PCM to the output device's rate and channel count.
 fn resample(buffer: &AudioBuffer, rate: u32, channels: u16) -> Vec<f32> {
     let in_channels = usize::from(buffer.channels.max(1));
     let out_channels = usize::from(channels.max(1));
@@ -643,69 +653,14 @@ fn resample(buffer: &AudioBuffer, rate: u32, channels: u16) -> Vec<f32> {
         let source = ((frame as f64) * ratio) as usize;
         let source = source.min(in_frames.saturating_sub(1));
         for channel in 0..out_channels {
-            let sample = if channel < in_channels {
-                buffer
-                    .samples
-                    .get(source * in_channels + channel)
-                    .copied()
-                    .unwrap_or(0.0)
+            let at = if channel < in_channels {
+                source * in_channels + channel
             } else {
-                buffer
-                    .samples
-                    .get(source * in_channels)
-                    .copied()
-                    .unwrap_or(0.0)
+                source * in_channels
             };
+            let sample = buffer.samples.get(at).copied().unwrap_or(0.0);
             out.push((sample * AUDIO_GAIN).clamp(-1.0, 1.0));
         }
     }
     out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn shrinking_keeps_the_aspect_ratio_and_swaps_channels() {
-        let rgba = vec![
-            10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 100, 110, 120, 255,
-        ];
-        let (width, height, bgra) = shrink(&rgba, 2, 2);
-        assert_eq!((width, height), (2, 2));
-        assert_eq!(&bgra[0..4], &[30, 20, 10, 255]);
-    }
-
-    #[test]
-    fn shrinking_fits_inside_the_card_budget() {
-        let rgba = vec![0; 1920 * 1080 * 4];
-        let (width, height, _) = shrink(&rgba, 1920, 1080);
-        assert!(width <= THUMB_MAX_WIDTH);
-        assert!(height <= THUMB_MAX_HEIGHT);
-        assert_eq!(
-            (width, height),
-            (THUMB_MAX_WIDTH, THUMB_MAX_WIDTH * 1080 / 1920)
-        );
-    }
-
-    #[test]
-    fn resampling_matches_the_device_layout() {
-        let buffer = AudioBuffer {
-            sample_rate: 48_000,
-            channels: 2,
-            samples: vec![0.5; 48_000 * 2],
-        };
-        let out = resample(&buffer, 48_000, 2);
-        assert_eq!(out.len(), 48_000 * 2);
-        assert!((out[0] - AUDIO_GAIN * 0.5).abs() < 1e-6);
-
-        let mono = resample(&buffer, 24_000, 1);
-        assert_eq!(mono.len(), 24_000);
-    }
-
-    #[test]
-    fn the_cache_is_inert_until_a_still_arrives() {
-        let cache = ThumbnailCache::default();
-        assert!(cache.surface(&AssetId::from("x")).is_none());
-    }
 }

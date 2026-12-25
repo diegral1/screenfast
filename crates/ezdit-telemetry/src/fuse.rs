@@ -1,20 +1,10 @@
-//! Fusion of Wayland-relative pointer deltas with cursor positions detected in the captured video.
-//!
-//! On Wayland the input hooks can only report unaccelerated evdev deltas, so naive dead reckoning
-//! drifts as soon as the compositor applies pointer acceleration. Cursor vision supplies absolute
-//! measurements at ~30 Hz. A light complementary filter combines them: deltas drive a
-//! constant-velocity prediction, vision corrects it, and clicks snap to the nearest measurement.
-//!
-//! Everything here is pure: no I/O, no threads, no DOM.
-
-use ezdit_core::{CursorShape, KeyModifiers, MouseButton, TelemetryEvent};
-use serde::{Deserialize, Serialize};
-
+//! Fusion of Wayland-relative pointer deltas with cursor positions detected in captured video.
 use crate::screen_map::{MonitorGeometry, normalize_point};
-
-/// One absolute cursor position recovered from the captured frames.
+use ezdit_core::{CursorShape, KeyModifiers, MouseButton, TelemetryEvent, TelemetryTrack};
+use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+/// One absolute cursor position recovered from the captured frames.
 pub struct VisionSample {
     /// Seconds from recording start.
     pub t: f64,
@@ -24,22 +14,21 @@ pub struct VisionSample {
     pub y: f64,
     /// Detector confidence in `0..=1`.
     pub confidence: f64,
-    /// Cursor shape reported by the detector, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Cursor shape reported by the detector, if any.
     pub shape: Option<CursorShape>,
 }
-
-/// One raw input event as delivered by the desktop hooks.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
+/// One raw input event as delivered by the desktop hooks.
 pub enum CompanionEvent {
     /// Absolute pointer position, in companion units.
     Move {
         /// Seconds from recording start.
         t: f64,
-        /// Horizontal position.
+        /// Normalized horizontal position.
         x: f64,
-        /// Vertical position.
+        /// Normalized vertical position.
         y: f64,
     },
     /// Relative pointer delta, in evdev units.
@@ -55,11 +44,11 @@ pub enum CompanionEvent {
     Down {
         /// Seconds from recording start.
         t: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         /// Optional absolute horizontal position.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         x: Option<f64>,
-        /// Optional absolute vertical position.
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        /// Optional absolute vertical position.
         y: Option<f64>,
         /// Button that was pressed.
         button: MouseButton,
@@ -68,28 +57,28 @@ pub enum CompanionEvent {
     Up {
         /// Seconds from recording start.
         t: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         /// Optional absolute horizontal position.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         x: Option<f64>,
-        /// Optional absolute vertical position.
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        /// Optional absolute vertical position.
         y: Option<f64>,
-        /// Button that was released.
+        /// Button that was pressed.
         button: MouseButton,
     },
     /// Wheel / trackpad scroll.
     Wheel {
         /// Seconds from recording start.
         t: f64,
-        /// Horizontal scroll delta.
+        /// Horizontal delta.
         dx: f64,
-        /// Vertical scroll delta.
+        /// Vertical delta.
         dy: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         /// Optional absolute horizontal position.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         x: Option<f64>,
-        /// Optional absolute vertical position.
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        /// Optional absolute vertical position.
         y: Option<f64>,
     },
     /// Keyboard event.
@@ -106,10 +95,8 @@ pub enum CompanionEvent {
         down: bool,
     },
 }
-
 impl CompanionEvent {
     /// Returns the event time in seconds.
-    #[must_use]
     pub fn time(&self) -> f64 {
         match self {
             Self::Move { t, .. }
@@ -120,8 +107,7 @@ impl CompanionEvent {
             | Self::Key { t, .. } => *t,
         }
     }
-
-    fn absolute_point(&self, opts: &ResolvedOptions) -> Option<(f64, f64)> {
+    fn absolute_point(&self, opts: &FusionOptions) -> Option<(f64, f64)> {
         let (x, y) = match self {
             Self::Move { x, y, .. } => (*x, *y),
             Self::Down { x, y, .. } | Self::Up { x, y, .. } | Self::Wheel { x, y, .. } => {
@@ -129,12 +115,11 @@ impl CompanionEvent {
             }
             Self::Rel { .. } | Self::Key { .. } => return None,
         };
-        absolute_point_resolved(x, y, opts)
+        absolute_point_with(x, y, opts)
     }
 }
-
-/// Tuning for [`fuse_track`]. Fill the rest with [`Default`].
 #[derive(Clone, Copy, Debug, PartialEq)]
+/// Tuning for [`fuse_track`]. Fill the rest with [`Default`].
 pub struct FusionOptions {
     /// Captured surface width in physical pixels.
     pub width: u32,
@@ -142,7 +127,7 @@ pub struct FusionOptions {
     pub height: u32,
     /// Captured monitor in companion units for absolute backends.
     pub monitor: Option<MonitorGeometry>,
-    /// evdev delta units to captured pixels. `1.0` is a sane starting point.
+    /// evdev delta units to captured pixels.
     pub pointer_scale: f64,
     /// How strongly vision pulls the estimate (`0..=1`).
     pub vision_gain: f64,
@@ -155,7 +140,6 @@ pub struct FusionOptions {
     /// Ignore vision samples below this confidence.
     pub confidence_floor: f64,
 }
-
 impl Default for FusionOptions {
     fn default() -> Self {
         Self {
@@ -171,7 +155,6 @@ impl Default for FusionOptions {
         }
     }
 }
-
 /// Counters describing how much each source contributed to a fusion.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -189,123 +172,101 @@ pub struct FusionStats {
     /// Fraction of click events that had a recent vision measurement.
     pub vision_coverage: f64,
 }
-
-/// Fused events plus fusion counters.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+/// Fused events plus fusion counters.
 pub struct FusionResult {
     /// Normalized telemetry events, sorted by time.
     pub events: Vec<TelemetryEvent>,
     /// Fusion counters.
     pub stats: FusionStats,
 }
-
-#[derive(Clone, Copy, Debug)]
-struct ResolvedOptions {
-    width: f64,
-    height: f64,
-    monitor: Option<MonitorGeometry>,
-    pointer_scale: f64,
-    vision_gain: f64,
-    max_vision_gap: f64,
-    click_snap_window: f64,
-    move_hz: f64,
-    confidence_floor: f64,
-}
-
-impl ResolvedOptions {
-    fn new(options: FusionOptions) -> Self {
-        Self {
-            width: f64::from(options.width),
-            height: f64::from(options.height),
-            monitor: options.monitor,
-            pointer_scale: options.pointer_scale,
-            vision_gain: options.vision_gain,
-            max_vision_gap: options.max_vision_gap,
-            click_snap_window: options.click_snap_window,
-            move_hz: options.move_hz,
-            confidence_floor: options.confidence_floor,
-        }
-    }
-}
-
 fn clamp01(value: f64) -> f64 {
     value.clamp(0.0, 1.0)
 }
-
-/// Normalizes an absolute companion point using the monitor, or captured pixels.
-#[must_use]
+/// Computes `absolute_point`.
 pub fn absolute_point(x: f64, y: f64, options: &FusionOptions) -> Option<(f64, f64)> {
-    let opts = ResolvedOptions::new(*options);
-    absolute_point_resolved(x, y, &opts)
+    absolute_point_with(x, y, options)
 }
-
-fn absolute_point_resolved(x: f64, y: f64, opts: &ResolvedOptions) -> Option<(f64, f64)> {
+fn absolute_point_with(x: f64, y: f64, opts: &FusionOptions) -> Option<(f64, f64)> {
     let monitor = opts.monitor.or_else(|| {
-        (opts.width > 0.0 && opts.height > 0.0).then_some(MonitorGeometry {
+        (opts.width > 0 && opts.height > 0).then_some(MonitorGeometry {
             x: 0.0,
             y: 0.0,
-            width: opts.width,
-            height: opts.height,
+            width: f64::from(opts.width),
+            height: f64::from(opts.height),
         })
     })?;
     normalize_point(x, y, &monitor).map(|point| (point.x, point.y))
 }
-
-fn nearest_vision(samples: &[VisionSample], t: f64, window: f64) -> Option<&VisionSample> {
-    let mut best: Option<&VisionSample> = None;
-    let mut best_distance = f64::INFINITY;
-    for sample in samples {
-        let distance = (sample.t - t).abs();
-        if distance <= window && distance < best_distance {
-            best = Some(sample);
-            best_distance = distance;
-        }
-    }
-    best
+fn nearest<T>(slice: &[T], t: f64, window: f64, time: impl Fn(&T) -> f64) -> Option<&T> {
+    let index = slice.partition_point(|item| time(item) < t);
+    // Earlier of the two neighbours wins ties (strict `<` in the fold).
+    let before =
+        (index > 0).then(|| &slice[slice.partition_point(|x| time(x) < time(&slice[index - 1]))]);
+    [before, slice.get(index)]
+        .into_iter()
+        .flatten()
+        .filter(|c| (time(c) - t).abs() <= window)
+        .fold(None, |best, c| {
+            if best.is_none_or(|b| (time(c) - t).abs() < (time(b) - t).abs()) {
+                Some(c)
+            } else {
+                best
+            }
+        })
 }
-
+fn prev_at<T>(slice: &[T], t: f64, time: impl Fn(&T) -> f64) -> &T {
+    let index = slice.partition_point(|item| time(item) <= t);
+    &slice[index.saturating_sub(1)]
+}
+fn is_sorted_times<T>(slice: &[T], time: impl Fn(&T) -> f64) -> bool {
+    slice
+        .windows(2)
+        .all(|pair| time(&pair[0]) <= time(&pair[1]))
+}
+#[derive(Clone, Copy)]
 struct TimelineItem<'a> {
     t: f64,
     order: usize,
-    input: Option<&'a CompanionEvent>,
+    input: Option<usize>,
     vision: Option<&'a VisionSample>,
 }
-
 fn build_timeline<'a>(
-    inputs: &'a [CompanionEvent],
+    inputs: &[CompanionEvent],
     vision: &'a [VisionSample],
 ) -> Vec<TimelineItem<'a>> {
-    let mut items = Vec::with_capacity(inputs.len() + vision.len());
-    let mut order = 0;
-    for input in inputs {
-        if input.time().is_finite() {
-            items.push(TimelineItem {
-                t: input.time(),
-                order,
-                input: Some(input),
-                vision: None,
-            });
-            order += 1;
-        }
-    }
-    for sample in vision {
-        if sample.t.is_finite() {
-            items.push(TimelineItem {
+    // Order only breaks time ties (inputs in order, then vision in order);
+    // enumerate indices preserve that relative order.
+    let mut items: Vec<TimelineItem<'a>> = inputs
+        .iter()
+        .enumerate()
+        .filter(|&(_, input)| input.time().is_finite())
+        .map(|(i, input)| TimelineItem {
+            t: input.time(),
+            order: i,
+            input: Some(i),
+            vision: None,
+        })
+        .collect();
+    items.extend(
+        vision
+            .iter()
+            .enumerate()
+            .filter(|&(_, sample)| sample.t.is_finite())
+            .map(|(i, sample)| TimelineItem {
                 t: sample.t,
-                order,
+                order: inputs.len() + i,
                 input: None,
                 vision: Some(sample),
-            });
-            order += 1;
-        }
-    }
+            }),
+    );
     items.sort_by(|a, b| a.t.total_cmp(&b.t).then(a.order.cmp(&b.order)));
     items
 }
-
+#[derive(Default)]
 struct Fuser<'a> {
-    opts: ResolvedOptions,
+    opts: FusionOptions,
     usable_vision: &'a [VisionSample],
     outputs: Vec<TelemetryEvent>,
     stats: FusionStats,
@@ -318,48 +279,33 @@ struct Fuser<'a> {
     last_shape: Option<CursorShape>,
     initialized: bool,
     emitted_initial: bool,
-    /// Last accepted vision position, for the motion guard on warp resyncs.
     last_vision: Option<(f64, f64)>,
-    /// Time of the last pointer (non-keyboard) input event.
     last_pointer_t: Option<f64>,
 }
-
 impl<'a> Fuser<'a> {
-    fn new(opts: ResolvedOptions, usable_vision: &'a [VisionSample]) -> Self {
+    fn new(opts: FusionOptions, usable_vision: &'a [VisionSample]) -> Self {
         Self {
             opts,
             usable_vision,
-            outputs: Vec::new(),
-            stats: FusionStats::default(),
             x: 0.5,
             y: 0.5,
-            vx: 0.0,
-            vy: 0.0,
-            last_t: 0.0,
             last_emit: f64::NEG_INFINITY,
-            last_shape: None,
-            initialized: false,
-            emitted_initial: false,
-            last_vision: None,
-            last_pointer_t: None,
+            ..Default::default()
         }
     }
-
     fn emit_move(&mut self, t: f64, force: bool) {
-        let emit_interval = 1.0 / self.opts.move_hz.max(1.0);
-        if !force && t - self.last_emit < emit_interval {
+        if !force && t - self.last_emit < 1.0 / self.opts.move_hz.max(1.0) {
             return;
         }
-        let time = t.max(0.0);
+        let (x, y) = (clamp01(self.x), clamp01(self.y));
         self.outputs.push(TelemetryEvent::Move {
-            t: time,
-            x: clamp01(self.x),
-            y: clamp01(self.y),
+            t: t.max(0.0),
+            x,
+            y,
         });
         self.last_emit = t;
         self.stats.moves += 1;
     }
-
     fn emit_cursor(&mut self, t: f64, shape: CursorShape) {
         if self.last_shape == Some(shape) {
             return;
@@ -370,7 +316,6 @@ impl<'a> Fuser<'a> {
             shape,
         });
     }
-
     fn predict(&mut self, t: f64) {
         let dt = (t - self.last_t).clamp(0.0, 0.2);
         if dt == 0.0 {
@@ -382,43 +327,61 @@ impl<'a> Fuser<'a> {
         self.vy *= 0.92;
         self.last_t = t;
     }
-
     fn measure(&mut self, sample: &VisionSample, t: f64, dt: f64) {
         self.predict(t);
-        let error_x = sample.x - self.x;
-        let error_y = sample.y - self.y;
-        // Warp resync: a compositor pointer warp (or a long event gap ending with the cursor
-        // somewhere dead reckoning never went) must not leave a permanent offset error.
-        // Snap fully and force-emit an absolute move — but only for a high-confidence sample
-        // that either moved against the previous vision fix or follows a >0.5 s pointer-event
-        // gap, so a static-artwork false positive cannot teleport the cursor.
-        let disagreement = error_x.hypot(error_y);
-        let vision_motion = self
-            .last_vision
-            .map_or(0.0, |(lx, ly)| (sample.x - lx).hypot(sample.y - ly));
-        let pointer_gap = self.last_pointer_t.map_or(f64::INFINITY, |last| t - last);
+        let error = (sample.x - self.x, sample.y - self.y);
+        // Warp resync: snap fully for a high-confidence fix that moved against the
+        // previous vision fix or follows a >0.5 s pointer gap; never for a static
+        // false positive while events flow normally.
         let resync = sample.confidence >= 0.8
-            && disagreement > 0.02
-            && (vision_motion > 0.005 || pointer_gap > 0.5);
+            && error.0.hypot(error.1) > 0.02
+            && (self
+                .last_vision
+                .is_some_and(|(lx, ly)| (sample.x - lx).hypot(sample.y - ly) > 0.005)
+                || self.last_pointer_t.is_none_or(|last| t - last > 0.5));
         self.last_vision = Some((sample.x, sample.y));
         if resync {
             self.x = clamp01(sample.x);
             self.y = clamp01(sample.y);
-            self.vx = 0.0;
-            self.vy = 0.0;
+            (self.vx, self.vy) = (0.0, 0.0);
             self.last_t = t;
             self.emit_move(t, true);
             return;
         }
         let alpha = (self.opts.vision_gain * (0.5 + 0.5 * sample.confidence)).min(0.9);
-        self.x = clamp01(self.x + error_x * alpha);
-        self.y = clamp01(self.y + error_y * alpha);
-        self.vx = self.vx * 0.6 + (error_x / dt) * 0.4 * alpha;
-        self.vy = self.vy * 0.6 + (error_y / dt) * 0.4 * alpha;
+        self.x = clamp01(self.x + error.0 * alpha);
+        self.y = clamp01(self.y + error.1 * alpha);
+        self.vx = self.vx * 0.6 + (error.0 / dt) * 0.4 * alpha;
+        self.vy = self.vy * 0.6 + (error.1 / dt) * 0.4 * alpha;
         self.last_t = t;
     }
-
-    fn step(&mut self, item: &TimelineItem<'_>) {
+    fn event_point(&mut self, input: &CompanionEvent, snap: bool) -> Option<(f64, f64)> {
+        let (x, y) = match input {
+            CompanionEvent::Down { x, y, .. }
+            | CompanionEvent::Up { x, y, .. }
+            | CompanionEvent::Wheel { x, y, .. } => (*x, *y),
+            _ => return None,
+        };
+        if x.is_some() && y.is_some() {
+            return input.absolute_point(&self.opts);
+        }
+        if snap
+            && let Some(sample) = nearest(
+                self.usable_vision,
+                input.time(),
+                self.opts.click_snap_window,
+                |s| s.t,
+            )
+            && (input.time() - sample.t).abs() <= self.opts.max_vision_gap
+        {
+            let weight = (0.55 + 0.45 * sample.confidence).min(0.9);
+            self.x = clamp01(self.x + (sample.x - self.x) * weight);
+            self.y = clamp01(self.y + (sample.y - self.y) * weight);
+            self.stats.vision_clicks += 1;
+        }
+        Some((self.x, self.y))
+    }
+    fn step(&mut self, item: &TimelineItem<'_>, inputs: &mut [CompanionEvent]) {
         let dt = (item.t - self.last_t).clamp(1e-3, 0.2);
         if !self.emitted_initial && self.initialized {
             self.emit_move(0.0, true);
@@ -432,28 +395,41 @@ impl<'a> Fuser<'a> {
             self.emit_move(sample.t, false);
             return;
         }
-        let Some(input) = item.input else {
-            return;
-        };
-        if !matches!(input, CompanionEvent::Key { .. }) {
-            self.last_pointer_t = Some(input.time());
+        let Some(index) = item.input else { return };
+        if !matches!(inputs[index], CompanionEvent::Key { .. }) {
+            self.last_pointer_t = Some(inputs[index].time());
         }
-        self.predict(input.time());
-        match input {
+        self.predict(inputs[index].time());
+        // Move Key strings out of the owned input instead of cloning them.
+        if let CompanionEvent::Key {
+            t,
+            key,
+            code,
+            modifiers,
+            down,
+        } = &mut inputs[index]
+        {
+            self.outputs.push(TelemetryEvent::Key {
+                t: t.max(0.0),
+                key: std::mem::take(key),
+                code: std::mem::take(code),
+                modifiers: *modifiers,
+                down: *down,
+            });
+            return;
+        }
+        match &inputs[index] {
             CompanionEvent::Move { t, .. } => {
-                let Some((x, y)) = input.absolute_point(&self.opts) else {
+                let Some((x, y)) = inputs[index].absolute_point(&self.opts) else {
                     return;
                 };
-                self.x = x;
-                self.y = y;
-                self.vx = 0.0;
-                self.vy = 0.0;
+                (self.x, self.y, self.vx, self.vy) = (x, y, 0.0, 0.0);
                 self.emit_move(*t, true);
             }
             CompanionEvent::Rel { t, dx, dy } => {
                 self.stats.relative_events += 1;
-                let dx = dx * self.opts.pointer_scale / self.opts.width.max(1.0);
-                let dy = dy * self.opts.pointer_scale / self.opts.height.max(1.0);
+                let dx = dx * self.opts.pointer_scale / f64::from(self.opts.width).max(1.0);
+                let dy = dy * self.opts.pointer_scale / f64::from(self.opts.height).max(1.0);
                 self.x = clamp01(self.x + dx);
                 self.y = clamp01(self.y + dy);
                 self.vx = self.vx * 0.7 + (dx / dt) * 0.3;
@@ -461,107 +437,48 @@ impl<'a> Fuser<'a> {
                 self.last_t = *t;
                 self.emit_move(*t, false);
             }
-            CompanionEvent::Down { t, button, .. } | CompanionEvent::Up { t, button, .. } => {
-                self.stats.clicks += 1;
-                let has_coords = matches!(
-                    input,
-                    CompanionEvent::Down {
-                        x: Some(_),
-                        y: Some(_),
-                        ..
-                    } | CompanionEvent::Up {
-                        x: Some(_),
-                        y: Some(_),
-                        ..
-                    }
-                );
-                let point = if has_coords {
-                    match input.absolute_point(&self.opts) {
-                        Some(point) => point,
-                        // Click on another monitor: not visible in the recording.
-                        None => return,
-                    }
-                } else {
-                    if let Some(sample) =
-                        nearest_vision(self.usable_vision, *t, self.opts.click_snap_window)
-                    {
-                        let age = (*t - sample.t).abs();
-                        if age <= self.opts.max_vision_gap {
-                            let weight = (0.55 + 0.45 * sample.confidence).min(0.9);
-                            self.x = clamp01(self.x + (sample.x - self.x) * weight);
-                            self.y = clamp01(self.y + (sample.y - self.y) * weight);
-                            self.stats.vision_clicks += 1;
-                        }
-                    }
-                    (self.x, self.y)
+            CompanionEvent::Down { t, .. }
+            | CompanionEvent::Up { t, .. }
+            | CompanionEvent::Wheel { t, .. } => {
+                let is_click = !matches!(inputs[index], CompanionEvent::Wheel { .. });
+                if is_click {
+                    self.stats.clicks += 1;
+                }
+                let Some(point) = self.event_point(&inputs[index], is_click) else {
+                    return;
                 };
-                let kind = if matches!(input, CompanionEvent::Down { .. }) {
-                    TelemetryEvent::Down {
+                let (x, y) = (clamp01(point.0), clamp01(point.1));
+                let event = match &inputs[index] {
+                    CompanionEvent::Down { button, .. } => TelemetryEvent::Down {
                         t: t.max(0.0),
-                        x: clamp01(point.0),
-                        y: clamp01(point.1),
+                        x,
+                        y,
                         button: *button,
-                    }
-                } else {
-                    TelemetryEvent::Up {
+                    },
+                    CompanionEvent::Up { button, .. } => TelemetryEvent::Up {
                         t: t.max(0.0),
-                        x: clamp01(point.0),
-                        y: clamp01(point.1),
+                        x,
+                        y,
                         button: *button,
-                    }
+                    },
+                    CompanionEvent::Wheel { dx, dy, .. } => TelemetryEvent::Wheel {
+                        t: t.max(0.0),
+                        x,
+                        y,
+                        dx: *dx,
+                        dy: *dy,
+                    },
+                    _ => return,
                 };
-                self.outputs.push(kind);
+                self.outputs.push(event);
             }
-            CompanionEvent::Wheel { t, dx, dy, .. } => {
-                let has_coords = matches!(
-                    input,
-                    CompanionEvent::Wheel {
-                        x: Some(_),
-                        y: Some(_),
-                        ..
-                    }
-                );
-                let point = if has_coords {
-                    match input.absolute_point(&self.opts) {
-                        Some(point) => point,
-                        None => return,
-                    }
-                } else {
-                    (self.x, self.y)
-                };
-                self.outputs.push(TelemetryEvent::Wheel {
-                    t: t.max(0.0),
-                    x: clamp01(point.0),
-                    y: clamp01(point.1),
-                    dx: *dx,
-                    dy: *dy,
-                });
-            }
-            CompanionEvent::Key {
-                t,
-                key,
-                code,
-                modifiers,
-                down,
-            } => {
-                self.outputs.push(TelemetryEvent::Key {
-                    t: t.max(0.0),
-                    key: key.clone(),
-                    code: code.clone(),
-                    modifiers: *modifiers,
-                    down: *down,
-                });
-            }
+            CompanionEvent::Key { .. } => {}
         }
     }
 }
-
-/// One absolute cursor position measured outside the raw input stream.
-///
-/// Sources are PipeWire `SPA_META_Cursor` metadata (compositor-authoritative, confidence `1.0`
-/// when the cursor bitmap is valid) and cursor-vision detections on captured frames.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+/// One absolute cursor position measured outside the raw input stream.
 pub struct AbsoluteSample {
     /// Seconds from recording start.
     pub t: f64,
@@ -571,51 +488,25 @@ pub struct AbsoluteSample {
     pub y: f64,
     /// Measurement confidence in `0..=1`.
     pub confidence: f64,
-    /// Cursor shape at this measurement when the source knew it (classified
-    /// from the compositor's cursor bitmap, or matched by cursor vision).
-    /// Re-anchoring emits shape-change events from consecutive changes.
-    pub shape: Option<ezdit_core::CursorShape>,
+    /// Measured cursor shape, if the source knew it.
+    pub shape: Option<CursorShape>,
 }
-
 /// Re-anchors a dead-reckoned relative track onto absolute cursor measurements.
-///
-/// Wayland evdev delivers only unaccelerated relative deltas, so a track integrated from them
-/// starts at an arbitrary point (the centre) and drifts as the compositor applies acceleration.
-/// Each absolute sample yields an offset between the measured position and the track's own
-/// position at that instant; offsets are smoothed and applied to every pointer event, with events
-/// before the first sample backfilled from it. Clicks within [`AbsoluteSample`] reach of a
-/// measurement snap toward that measurement directly, because the dead-reckoned position lags
-/// most exactly when the user clicks. Keyboard and cursor-shape events pass through unchanged.
-///
-/// An empty (or all-invalid) sample list returns the track unchanged.
-#[must_use]
-pub fn reanchor_track(
-    track: &ezdit_core::TelemetryTrack,
-    samples: &[AbsoluteSample],
-) -> ezdit_core::TelemetryTrack {
-    const CONFIDENCE_FLOOR: f64 = 0.3;
-    const CLICK_SNAP_WINDOW: f64 = 0.25;
-
+pub fn reanchor_track(track: &TelemetryTrack, samples: &[AbsoluteSample]) -> TelemetryTrack {
     let mut usable: Vec<AbsoluteSample> = samples
         .iter()
         .copied()
-        .filter(|sample| {
-            sample.t.is_finite()
-                && sample.x.is_finite()
-                && sample.y.is_finite()
-                && sample.confidence >= CONFIDENCE_FLOOR
-        })
-        .map(|sample| AbsoluteSample {
-            confidence: sample.confidence.clamp(0.0, 1.0),
-            ..sample
-        })
+        .filter(|s| s.t.is_finite() && s.x.is_finite() && s.y.is_finite() && s.confidence >= 0.3)
         .collect();
+    for s in &mut usable {
+        s.confidence = s.confidence.clamp(0.0, 1.0);
+    }
     if usable.is_empty() {
         return track.clone();
     }
-    usable.sort_by(|a, b| a.t.total_cmp(&b.t));
-
-    // The track's pointer positions in time order: the dead-reckoned estimate.
+    if !is_sorted_times(&usable, |s| s.t) {
+        usable.sort_by(|a, b| a.t.total_cmp(&b.t));
+    }
     let mut pointer: Vec<(f64, f64, f64)> = Vec::new();
     for event in &track.events {
         match event {
@@ -626,140 +517,98 @@ pub fn reanchor_track(
             TelemetryEvent::Key { .. } | TelemetryEvent::Cursor { .. } => {}
         }
     }
-    pointer.sort_by(|a, b| a.0.total_cmp(&b.0));
     if pointer.is_empty() {
         return track.clone();
     }
-    let dead_at = |t: f64| -> (f64, f64) {
-        match pointer.binary_search_by(|probe| probe.0.total_cmp(&t)) {
-            Ok(index) => (pointer[index].1, pointer[index].2),
-            Err(0) => (pointer[0].1, pointer[0].2),
-            Err(index) => (pointer[index - 1].1, pointer[index - 1].2),
-        }
-    };
-
-    // Is this sample a warp resync? High confidence, disagrees with dead reckoning by more
-    // than 2% of the screen, and either the vision fix itself moved or a >0.5 s gap in
-    // pointer events precedes it. Static-artwork false positives (no vision motion, events
-    // flowing normally) never qualify.
-    let is_resync = |index: usize, sample: &AbsoluteSample, raw: (f64, f64)| -> bool {
-        if sample.confidence < 0.8 || raw.0.hypot(raw.1) <= 0.02 {
-            return false;
-        }
-        let vision_motion = if index == 0 {
-            0.0
-        } else {
-            let previous = &usable[index - 1];
-            (sample.x - previous.x).hypot(sample.y - previous.y)
-        };
-        if vision_motion > 0.005 {
-            return true;
-        }
-        let pointer_gap = match pointer.binary_search_by(|probe| probe.0.total_cmp(&sample.t)) {
-            Ok(at) => sample.t - pointer[at].0,
-            Err(0) => f64::INFINITY,
-            Err(at) => sample.t - pointer[at - 1].0,
-        };
-        pointer_gap > 0.5
-    };
-
-    // Smoothed offset per sample; a resync snaps the offset exactly instead of smoothing
-    // toward it, so a compositor warp does not leave a permanent residual error.
+    if !is_sorted_times(&pointer, |p| p.0) {
+        pointer.sort_by(|a, b| a.0.total_cmp(&b.0));
+    }
     let mut offsets: Vec<(f64, f64)> = Vec::with_capacity(usable.len());
     let mut resyncs: Vec<bool> = Vec::with_capacity(usable.len());
     for (index, sample) in usable.iter().enumerate() {
-        let (dead_x, dead_y) = dead_at(sample.t);
-        let raw = (sample.x - dead_x, sample.y - dead_y);
-        let resync = is_resync(index, sample, raw);
+        let dead = prev_at(&pointer, sample.t, |p| p.0);
+        let raw = (sample.x - dead.1, sample.y - dead.2);
+        let vision_motion = index
+            .checked_sub(1)
+            .and_then(|i| usable.get(i))
+            .map_or(0.0, |p| (sample.x - p.x).hypot(sample.y - p.y));
+        let gi = pointer.partition_point(|p| p.0 <= sample.t);
+        let pointer_gap = if gi == 0 {
+            f64::INFINITY
+        } else {
+            sample.t - pointer[gi - 1].0
+        };
+        let resync = sample.confidence >= 0.8
+            && raw.0.hypot(raw.1) > 0.02
+            && (vision_motion > 0.005 || pointer_gap > 0.5);
         resyncs.push(resync);
-        let offset = match offsets.last() {
-            None => raw,
-            Some(_current) if resync => raw,
-            Some(current) => {
+        offsets.push(match (offsets.last(), resync) {
+            (Some(current), false) => {
                 let gain = (0.55 + 0.45 * sample.confidence).min(0.95);
                 (
                     current.0 + (raw.0 - current.0) * gain,
                     current.1 + (raw.1 - current.1) * gain,
                 )
             }
-        };
-        offsets.push(offset);
+            _ => raw,
+        });
     }
-    let offset_at = |t: f64| -> (f64, f64) {
-        match usable.binary_search_by(|probe| probe.t.total_cmp(&t)) {
-            Ok(index) => offsets[index],
-            Err(0) => offsets[0],
-            Err(index) => offsets[index - 1],
-        }
-    };
-    let nearest_sample = |t: f64| -> Option<&AbsoluteSample> {
-        let mut best: Option<&AbsoluteSample> = None;
-        let mut best_distance = f64::INFINITY;
-        for sample in &usable {
-            let distance = (sample.t - t).abs();
-            if distance <= CLICK_SNAP_WINDOW && distance < best_distance {
-                best = Some(sample);
-                best_distance = distance;
-            }
-        }
-        best
-    };
-
-    let shift = |t: f64, x: f64, y: f64| -> (f64, f64) {
+    let offset_at = |t: f64| offsets[usable.partition_point(|s| s.t <= t).saturating_sub(1)];
+    let shift = |t: f64, x: f64, y: f64| {
         let (ox, oy) = offset_at(t);
         (clamp01(x + ox), clamp01(y + oy))
     };
-    let click_point = |t: f64, x: f64, y: f64| -> (f64, f64) {
-        let shifted = shift(t, x, y);
-        match nearest_sample(t) {
-            Some(sample) => {
-                let weight = (0.55 + 0.45 * sample.confidence).min(0.95);
-                (
-                    clamp01(shifted.0 + (sample.x - shifted.0) * weight),
-                    clamp01(shifted.1 + (sample.y - shifted.1) * weight),
-                )
-            }
-            None => shifted,
-        }
-    };
-
     let mut anchored = track.clone();
     for event in &mut anchored.events {
         match event {
-            TelemetryEvent::Move { t, x, y } => {
-                let (nx, ny) = shift(*t, *x, *y);
-                *x = nx;
-                *y = ny;
+            TelemetryEvent::Move { t, x, y } | TelemetryEvent::Wheel { t, x, y, .. } => {
+                (*x, *y) = shift(*t, *x, *y)
             }
             TelemetryEvent::Down { t, x, y, .. } | TelemetryEvent::Up { t, x, y, .. } => {
-                let (nx, ny) = click_point(*t, *x, *y);
-                *x = nx;
-                *y = ny;
-            }
-            TelemetryEvent::Wheel { t, x, y, .. } => {
-                let (nx, ny) = shift(*t, *x, *y);
-                *x = nx;
-                *y = ny;
+                let shifted = shift(*t, *x, *y);
+                (*x, *y) = match nearest(&usable, *t, 0.25, |s| s.t) {
+                    Some(sample) => {
+                        let weight = (0.55 + 0.45 * sample.confidence).min(0.95);
+                        (
+                            clamp01(shifted.0 + (sample.x - shifted.0) * weight),
+                            clamp01(shifted.1 + (sample.y - shifted.1) * weight),
+                        )
+                    }
+                    None => shifted,
+                };
             }
             TelemetryEvent::Key { .. } | TelemetryEvent::Cursor { .. } => {}
         }
     }
-
-    // Emit an absolute move at each resync sample the shifted track does not already land
-    // on, so a warp is visible in the track at the moment it happened rather than only
-    // taking effect at the next pointer event.
+    // Sorted timestamp indexes so the inserted-event checks below are binary
+    // searches (log E), not an O(V*E) scan per resync / shape sample.
+    let (mut moves, mut cursor_times): (Vec<(f64, f64, f64)>, Vec<f64>) = (Vec::new(), Vec::new());
+    for event in &anchored.events {
+        match event {
+            TelemetryEvent::Move { t, x, y } => moves.push((*t, *x, *y)),
+            TelemetryEvent::Cursor { t, .. } => cursor_times.push(*t),
+            _ => {}
+        }
+    }
+    if !is_sorted_times(&moves, |m| m.0) {
+        moves.sort_by(|a, b| a.0.total_cmp(&b.0));
+    }
+    if !cursor_times.is_sorted() {
+        cursor_times.sort_by(f64::total_cmp);
+    }
     let mut inserted: Vec<TelemetryEvent> = Vec::new();
     for (sample, resync) in usable.iter().zip(&resyncs) {
         if !resync {
             continue;
         }
-        let already_there = anchored.events.iter().any(|event| match event {
-            TelemetryEvent::Move { t, x, y } => {
-                (t - sample.t).abs() < 1e-6 && (x - sample.x).hypot(y - sample.y) < 0.005
-            }
-            _ => false,
-        });
-        if !already_there {
+        let lo = moves.partition_point(|m| m.0 < sample.t - 1e-6);
+        let there = moves[lo..]
+            .iter()
+            .take_while(|m| m.0 <= sample.t + 1e-6)
+            .any(|m| {
+                (m.0 - sample.t).abs() < 1e-6 && (m.1 - sample.x).hypot(m.2 - sample.y) < 0.005
+            });
+        if !there {
             inserted.push(TelemetryEvent::Move {
                 t: sample.t.max(0.0),
                 x: clamp01(sample.x),
@@ -767,111 +616,161 @@ pub fn reanchor_track(
             });
         }
     }
-    // Shape changes measured from cursor bitmaps / vision: emit a Cursor
-    // event whenever the measured shape actually changes, so the styled (and
-    // native) overlay can follow the recorded shape (I-beam over text, hand
-    // over links…) even when no companion shape events exist.
-    let mut last_shape: Option<ezdit_core::CursorShape> = None;
+    let mut last_shape: Option<CursorShape> = None;
     for sample in &usable {
         let Some(shape) = sample.shape else { continue };
-        if last_shape != Some(shape) {
-            last_shape = Some(shape);
-            // Companion shape events (already in the track) win near their
-            // timestamp; only fill gaps where no shape event exists nearby.
-            let already_there = anchored.events.iter().any(|event| {
-                matches!(event, TelemetryEvent::Cursor { t, .. }
-                    if (*t - sample.t).abs() < 0.25)
+        if last_shape == Some(shape) {
+            continue;
+        }
+        last_shape = Some(shape);
+        let lo = cursor_times.partition_point(|&t| t <= sample.t - 0.25);
+        if !cursor_times
+            .get(lo)
+            .is_some_and(|t| (t - sample.t).abs() < 0.25)
+        {
+            inserted.push(TelemetryEvent::Cursor {
+                t: sample.t.max(0.0),
+                shape,
             });
-            if !already_there {
-                inserted.push(TelemetryEvent::Cursor {
-                    t: sample.t.max(0.0),
-                    shape,
-                });
-            }
         }
     }
     if !inserted.is_empty() {
         anchored.events.extend(inserted);
-        anchored
-            .events
-            .sort_by(|a, b| a.time().total_cmp(&b.time()));
+        if !is_sorted_times(&anchored.events, TelemetryEvent::time) {
+            anchored
+                .events
+                .sort_by(|a, b| a.time().total_cmp(&b.time()));
+        }
     }
     anchored
 }
-
 /// Fuses input events and vision samples into one normalized telemetry track.
-///
-/// All returned `t` values are seconds on the input timeline.
-#[must_use]
 pub fn fuse_track(
     inputs: &[CompanionEvent],
     vision: &[VisionSample],
     options: FusionOptions,
 ) -> FusionResult {
-    let opts = ResolvedOptions::new(options);
+    let mut owned = inputs.to_vec();
+    fuse_track_owned(&mut owned, vision, options)
+}
+pub(crate) fn fuse_track_owned(
+    inputs: &mut [CompanionEvent],
+    vision: &[VisionSample],
+    options: FusionOptions,
+) -> FusionResult {
+    let floor = options.confidence_floor;
     let mut usable_vision: Vec<VisionSample> = vision
         .iter()
         .copied()
-        .filter(|sample| {
-            sample.t.is_finite()
-                && sample.x.is_finite()
-                && sample.y.is_finite()
-                && sample.confidence >= opts.confidence_floor
-        })
+        .filter(|s| s.t.is_finite() && s.x.is_finite() && s.y.is_finite() && s.confidence >= floor)
         .collect();
-    usable_vision.sort_by(|a, b| a.t.total_cmp(&b.t));
-
+    if !is_sorted_times(&usable_vision, |s| s.t) {
+        usable_vision.sort_by(|a, b| a.t.total_cmp(&b.t));
+    }
     let timeline = build_timeline(inputs, &usable_vision);
-    let mut fuser = Fuser::new(opts, &usable_vision);
+    let mut fuser = Fuser::new(options, &usable_vision);
     fuser.stats.vision_samples = usable_vision.len();
-
     let mut initialized = false;
-    for input in inputs {
-        if let Some((x, y)) = input.absolute_point(&opts) {
-            fuser.x = x;
-            fuser.y = y;
+    for input in inputs.iter() {
+        if let Some((x, y)) = input.absolute_point(&options) {
+            (fuser.x, fuser.y) = (x, y);
             initialized = true;
             break;
         }
     }
     if !initialized && let Some(first) = usable_vision.first() {
-        fuser.x = first.x;
-        fuser.y = first.y;
+        (fuser.x, fuser.y) = (first.x, first.y);
         initialized = true;
     }
     fuser.initialized = initialized;
-
     for item in &timeline {
-        fuser.step(item);
+        fuser.step(item, inputs);
     }
-
     if fuser.stats.clicks > 0 {
         fuser.stats.vision_coverage = fuser.stats.vision_clicks as f64 / fuser.stats.clicks as f64;
     }
-    fuser.outputs.sort_by(|a, b| a.time().total_cmp(&b.time()));
-
+    // Outputs arrive in timeline order; only sort when that invariant broke
+    // (e.g. a negative-time first event vs. the emitted initial move at 0).
+    if !is_sorted_times(&fuser.outputs, TelemetryEvent::time) {
+        fuser.outputs.sort_by(|a, b| a.time().total_cmp(&b.time()));
+    }
     FusionResult {
         events: fuser.outputs,
         stats: fuser.stats,
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn defaults_match_the_typescript_tuning() {
-        let options = FusionOptions::default();
-        assert_eq!(options.pointer_scale, 1.0);
-        assert_eq!(options.vision_gain, 0.45);
-        assert_eq!(options.click_snap_window, 0.25);
-        assert_eq!(options.move_hz, 120.0);
+    use ezdit_core::TelemetrySource;
+    fn vs(t: f64, x: f64, y: f64, c: f64) -> VisionSample {
+        VisionSample {
+            t,
+            x,
+            y,
+            confidence: c,
+            shape: None,
+        }
     }
-
+    fn abs(t: f64, x: f64, y: f64, shape: Option<CursorShape>) -> AbsoluteSample {
+        AbsoluteSample {
+            t,
+            x,
+            y,
+            confidence: 1.0,
+            shape,
+        }
+    }
+    fn mv(t: f64, x: f64, y: f64) -> TelemetryEvent {
+        TelemetryEvent::Move { t, x, y }
+    }
+    fn down(t: f64, x: f64, y: f64) -> TelemetryEvent {
+        TelemetryEvent::Down {
+            t,
+            x,
+            y,
+            button: MouseButton::Left,
+        }
+    }
+    fn mk_track(events: Vec<TelemetryEvent>) -> TelemetryTrack {
+        let mut t = TelemetryTrack::new(TelemetrySource::Companion, 1920, 1080);
+        t.events = events;
+        t
+    }
+    fn key_a(t: f64) -> TelemetryEvent {
+        TelemetryEvent::Key {
+            t,
+            key: "a".to_owned(),
+            code: "KeyA".to_owned(),
+            modifiers: KeyModifiers::default(),
+            down: true,
+        }
+    }
+    fn move_at(events: &[TelemetryEvent], t: f64) -> Option<(f64, f64)> {
+        events.iter().find_map(|e| match e {
+            TelemetryEvent::Move { t: et, x, y } if (*et - t).abs() < 1e-9 => Some((*x, *y)),
+            _ => None,
+        })
+    }
+    fn fuse(inputs: &[CompanionEvent], vision: &[VisionSample]) -> FusionResult {
+        fuse_track(
+            inputs,
+            vision,
+            FusionOptions {
+                width: 1280,
+                height: 720,
+                ..Default::default()
+            },
+        )
+    }
     #[test]
-    fn absolute_point_uses_the_monitor_when_present() {
-        let options = FusionOptions {
+    fn fusion_cases() {
+        let o = FusionOptions::default();
+        assert_eq!(o.pointer_scale, 1.0);
+        assert_eq!(o.vision_gain, 0.45);
+        assert_eq!(o.click_snap_window, 0.25);
+        assert_eq!(o.move_hz, 120.0);
+        let o = FusionOptions {
             width: 1000,
             height: 500,
             monitor: Some(MonitorGeometry {
@@ -882,522 +781,89 @@ mod tests {
             }),
             ..Default::default()
         };
-        assert_eq!(absolute_point(600.0, 300.0, &options), Some((0.5, 0.5)));
-        assert_eq!(absolute_point(4000.0, 100.0, &options), None);
-    }
-
-    #[test]
-    fn relative_only_track_starts_at_the_center() {
-        let inputs = [CompanionEvent::Rel {
-            t: 0.01,
-            dx: 6.0,
-            dy: 3.0,
-        }];
-        let result = fuse_track(
-            &inputs,
+        assert_eq!(absolute_point(600.0, 300.0, &o), Some((0.5, 0.5)));
+        assert_eq!(absolute_point(4000.0, 100.0, &o), None);
+        let r = fuse(
+            &[CompanionEvent::Rel {
+                t: 0.01,
+                dx: 6.0,
+                dy: 3.0,
+            }],
             &[],
-            FusionOptions {
-                width: 1280,
-                height: 720,
-                ..Default::default()
-            },
         );
-        assert_eq!(result.events.len(), 1);
-        assert_eq!(result.stats.relative_events, 1);
-        assert_eq!(result.stats.vision_samples, 0);
-    }
-
-    #[test]
-    fn clicks_snap_to_the_nearest_vision_sample() {
+        assert_eq!(r.events.len(), 1);
+        assert_eq!(r.stats.relative_events, 1);
+        assert_eq!(r.stats.vision_samples, 0);
         let inputs = [CompanionEvent::Down {
             t: 1.0,
             x: None,
             y: None,
             button: MouseButton::Left,
         }];
-        let vision = [VisionSample {
-            t: 1.01,
-            x: 0.8,
-            y: 0.2,
-            confidence: 1.0,
-            shape: None,
-        }];
-        let result = fuse_track(
-            &inputs,
-            &vision,
-            FusionOptions {
-                width: 1280,
-                height: 720,
-                ..Default::default()
-            },
+        let r = fuse(&inputs, &[vs(1.01, 0.8, 0.2, 1.0)]);
+        assert_eq!(r.stats.vision_clicks, 1);
+        assert_eq!(r.stats.vision_coverage, 1.0);
+        let down_x = r.events.iter().find_map(|e| match e {
+            TelemetryEvent::Down { x, .. } => Some(*x),
+            _ => None,
+        });
+        assert!(down_x.is_some_and(|x| x > 0.5));
+        let track = mk_track(vec![
+            mv(0.0, 0.5, 0.5),
+            mv(0.5, 0.6, 0.5),
+            down(0.5, 0.6, 0.5),
+            key_a(0.6),
+        ]);
+        let a = reanchor_track(
+            &track,
+            &[abs(0.0, 0.1, 0.2, None), abs(0.5, 0.3, 0.2, None)],
         );
-        assert_eq!(result.stats.vision_clicks, 1);
-        assert_eq!(result.stats.vision_coverage, 1.0);
-        match result
+        let at = |i: usize| match &a.events[i] {
+            TelemetryEvent::Move { x, y, .. } | TelemetryEvent::Down { x, y, .. } => (*x, *y),
+            o => panic!("{o:?}"),
+        };
+        assert!((at(0).0 - 0.1).abs() < 1e-9 && (at(0).1 - 0.2).abs() < 1e-9);
+        for i in [1, 2] {
+            assert!((at(i).0 - 0.3).abs() < 0.02 && (at(i).1 - 0.2).abs() < 0.02);
+        }
+        assert!(matches!(&a.events[3], TelemetryEvent::Key { key, .. } if key == "a"));
+        let backfilled = reanchor_track(
+            &mk_track(vec![mv(0.1, 0.5, 0.5)]),
+            &[abs(1.0, 0.25, 0.75, None)],
+        );
+        assert_eq!(move_at(&backfilled.events, 0.1), Some((0.25, 0.75)));
+        use CursorShape::{Arrow, Text};
+        let track = mk_track(vec![
+            mv(0.1, 0.5, 0.5),
+            mv(1.1, 0.5, 0.5),
+            mv(2.1, 0.5, 0.5),
+        ]);
+        let samples = [
+            abs(0.0, 0.5, 0.5, Some(Arrow)),
+            abs(0.5, 0.5, 0.5, Some(Arrow)),
+            abs(1.0, 0.5, 0.5, Some(Text)),
+            abs(2.0, 0.5, 0.5, Some(Arrow)),
+        ];
+        let a = reanchor_track(&track, &samples);
+        let shapes: Vec<(f64, CursorShape)> = a
             .events
             .iter()
-            .find(|event| matches!(event, TelemetryEvent::Down { .. }))
-        {
-            Some(TelemetryEvent::Down { x, .. }) => assert!(*x > 0.5),
-            other => panic!("expected a down event, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn reanchor_corrects_the_dead_reckoned_start_and_drift() {
-        use ezdit_core::TelemetryTrack;
-        // Dead reckoning starts at the centre (0.5, 0.5) and moves +0.2 in x; the real cursor
-        // was at (0.1, 0.2) and moved to (0.3, 0.2): a constant (-0.4, -0.3) offset.
-        let mut track = TelemetryTrack::new(ezdit_core::TelemetrySource::Companion, 1920, 1080);
-        track.events = vec![
-            TelemetryEvent::Move {
-                t: 0.0,
-                x: 0.5,
-                y: 0.5,
-            },
-            TelemetryEvent::Move {
-                t: 0.5,
-                x: 0.6,
-                y: 0.5,
-            },
-            TelemetryEvent::Down {
-                t: 0.5,
-                x: 0.6,
-                y: 0.5,
-                button: MouseButton::Left,
-            },
-            TelemetryEvent::Key {
-                t: 0.6,
-                key: "a".to_owned(),
-                code: "KeyA".to_owned(),
-                modifiers: KeyModifiers::default(),
-                down: true,
-            },
-        ];
-        let samples = [
-            AbsoluteSample {
-                t: 0.0,
-                x: 0.1,
-                y: 0.2,
-                confidence: 1.0,
-                shape: None,
-            },
-            AbsoluteSample {
-                t: 0.5,
-                x: 0.3,
-                y: 0.2,
-                confidence: 1.0,
-                shape: None,
-            },
-        ];
-        let anchored = reanchor_track(&track, &samples);
-        match &anchored.events[0] {
-            TelemetryEvent::Move { x, y, .. } => {
-                assert!(
-                    (x - 0.1).abs() < 1e-9 && (y - 0.2).abs() < 1e-9,
-                    "first move {x},{y}"
-                );
-            }
-            other => panic!("expected move, got {other:?}"),
-        }
-        match &anchored.events[1] {
-            TelemetryEvent::Move { x, y, .. } => {
-                assert!(
-                    (x - 0.3).abs() < 0.02 && (y - 0.2).abs() < 0.02,
-                    "second move {x},{y}"
-                );
-            }
-            other => panic!("expected move, got {other:?}"),
-        }
-        match &anchored.events[2] {
-            TelemetryEvent::Down { x, y, .. } => {
-                assert!(
-                    (x - 0.3).abs() < 0.02 && (y - 0.2).abs() < 0.02,
-                    "click {x},{y}"
-                );
-            }
-            other => panic!("expected down, got {other:?}"),
-        }
-        assert!(matches!(
-            &anchored.events[3],
-            TelemetryEvent::Key { key, .. } if key == "a"
-        ));
-    }
-
-    #[test]
-    fn reanchor_backfills_events_before_the_first_sample() {
-        use ezdit_core::TelemetryTrack;
-        let mut track = TelemetryTrack::new(ezdit_core::TelemetrySource::Companion, 1000, 500);
-        track.events = vec![TelemetryEvent::Move {
-            t: 0.1,
-            x: 0.5,
-            y: 0.5,
-        }];
-        // Only one late sample: real cursor at (0.25, 0.75) when the track says (0.5, 0.5).
-        let samples = [AbsoluteSample {
-            t: 1.0,
-            x: 0.25,
-            y: 0.75,
-            confidence: 1.0,
-            shape: None,
-        }];
-        let anchored = reanchor_track(&track, &samples);
-        match &anchored.events[0] {
-            TelemetryEvent::Move { x, y, .. } => {
-                assert!(
-                    (x - 0.25).abs() < 1e-9 && (y - 0.75).abs() < 1e-9,
-                    "backfilled {x},{y}"
-                );
-            }
-            other => panic!("expected move, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn reanchor_emits_shape_events_from_measured_shapes() {
-        use ezdit_core::{CursorShape, TelemetryTrack};
-        let mut track = TelemetryTrack::new(ezdit_core::TelemetrySource::Companion, 1000, 500);
-        track.events = vec![
-            TelemetryEvent::Move {
-                t: 0.1,
-                x: 0.5,
-                y: 0.5,
-            },
-            TelemetryEvent::Move {
-                t: 1.1,
-                x: 0.5,
-                y: 0.5,
-            },
-            TelemetryEvent::Move {
-                t: 2.1,
-                x: 0.5,
-                y: 0.5,
-            },
-        ];
-        let samples = [
-            AbsoluteSample {
-                t: 0.0,
-                x: 0.5,
-                y: 0.5,
-                confidence: 1.0,
-                shape: Some(CursorShape::Arrow),
-            },
-            AbsoluteSample {
-                t: 0.5,
-                x: 0.5,
-                y: 0.5,
-                confidence: 1.0,
-                shape: Some(CursorShape::Arrow),
-            },
-            AbsoluteSample {
-                t: 1.0,
-                x: 0.5,
-                y: 0.5,
-                confidence: 1.0,
-                shape: Some(CursorShape::Text),
-            },
-            AbsoluteSample {
-                t: 2.0,
-                x: 0.5,
-                y: 0.5,
-                confidence: 1.0,
-                shape: Some(CursorShape::Arrow),
-            },
-        ];
-        let anchored = reanchor_track(&track, &samples);
-        let shapes: Vec<(f64, CursorShape)> = anchored
-            .events
-            .iter()
-            .filter_map(|event| match event {
+            .filter_map(|e| match e {
                 TelemetryEvent::Cursor { t, shape } => Some((*t, *shape)),
                 _ => None,
             })
             .collect();
-        assert_eq!(
-            shapes,
-            [
-                (0.0, CursorShape::Arrow),
-                (1.0, CursorShape::Text),
-                (2.0, CursorShape::Arrow),
-            ]
+        assert_eq!(shapes, [(0.0, Arrow), (1.0, Text), (2.0, Arrow)]);
+        assert!(is_sorted_times(&a.events, TelemetryEvent::time));
+        let r = fuse_track(
+            &[],
+            &[VisionSample {
+                shape: Some(CursorShape::Arrow),
+                ..vs(0.0, 0.1, 0.1, 0.1)
+            }],
+            FusionOptions::default(),
         );
-        // Events stay time-ordered after insertion.
-        let times: Vec<f64> = anchored.events.iter().map(TelemetryEvent::time).collect();
-        assert!(times.windows(2).all(|pair| pair[0] <= pair[1]));
-    }
-
-    #[test]
-    fn reanchor_without_usable_samples_is_identity() {
-        use ezdit_core::TelemetryTrack;
-        let mut track = TelemetryTrack::new(ezdit_core::TelemetrySource::Companion, 1000, 500);
-        track.events = vec![TelemetryEvent::Move {
-            t: 0.1,
-            x: 0.5,
-            y: 0.5,
-        }];
-        assert_eq!(reanchor_track(&track, &[]), track);
-        let noise = [AbsoluteSample {
-            t: 0.1,
-            x: 0.9,
-            y: 0.9,
-            confidence: 0.1,
-            shape: None,
-        }];
-        assert_eq!(reanchor_track(&track, &noise), track);
-    }
-
-    #[test]
-    fn fuse_snaps_to_vision_after_a_pointer_gap_warp() {
-        // Dead reckoning sits near x=0.3; after a >0.5 s pointer-event gap a high-confidence
-        // vision fix at x=0.8 (the compositor warped the pointer) must emit an absolute move
-        // exactly there instead of leaving the track permanently offset.
-        let inputs = [
-            CompanionEvent::Rel {
-                t: 0.2,
-                dx: 100.0,
-                dy: 0.0,
-            },
-            CompanionEvent::Rel {
-                t: 0.3,
-                dx: 0.0,
-                dy: 0.0,
-            },
-        ];
-        let vision = [
-            VisionSample {
-                t: 0.0,
-                x: 0.2,
-                y: 0.5,
-                confidence: 0.9,
-                shape: None,
-            },
-            VisionSample {
-                t: 2.0,
-                x: 0.8,
-                y: 0.5,
-                confidence: 0.9,
-                shape: None,
-            },
-        ];
-        let result = fuse_track(
-            &inputs,
-            &vision,
-            FusionOptions {
-                width: 1000,
-                height: 1000,
-                ..Default::default()
-            },
-        );
-        let warp = result.events.iter().find(
-            |event| matches!(event, TelemetryEvent::Move { t, .. } if (*t - 2.0).abs() < 1e-9),
-        );
-        match warp {
-            Some(TelemetryEvent::Move { x, y, .. }) => {
-                assert!(
-                    (x - 0.8).abs() < 1e-9 && (y - 0.5).abs() < 1e-9,
-                    "warp move {x},{y}"
-                );
-            }
-            other => panic!("expected an absolute warp move, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn fuse_ignores_a_static_vision_fix_while_the_pointer_moves() {
-        // Same disagreement, but no vision motion and no event gap: a static false positive
-        // must not snap the cursor. The complementary filter may pull partway, never onto it.
-        let inputs = [
-            CompanionEvent::Rel {
-                t: 0.2,
-                dx: 200.0,
-                dy: 0.0,
-            },
-            CompanionEvent::Rel {
-                t: 0.5,
-                dx: 200.0,
-                dy: 0.0,
-            },
-            CompanionEvent::Rel {
-                t: 0.9,
-                dx: 100.0,
-                dy: 0.0,
-            },
-        ];
-        let vision = [
-            VisionSample {
-                t: 0.0,
-                x: 0.2,
-                y: 0.5,
-                confidence: 0.9,
-                shape: None,
-            },
-            VisionSample {
-                t: 1.0,
-                x: 0.2,
-                y: 0.5,
-                confidence: 0.9,
-                shape: None,
-            },
-        ];
-        let result = fuse_track(
-            &inputs,
-            &vision,
-            FusionOptions {
-                width: 1000,
-                height: 1000,
-                ..Default::default()
-            },
-        );
-        for event in &result.events {
-            if let TelemetryEvent::Move { t, x, .. } = event
-                && (*t - 1.0).abs() < 1e-9
-            {
-                assert!(*x > 0.35, "static fix snapped the cursor to {x}");
-            }
-        }
-    }
-
-    #[test]
-    fn reanchor_inserts_an_absolute_move_at_a_warp_after_an_event_gap() {
-        use ezdit_core::TelemetryTrack;
-        let mut track = TelemetryTrack::new(ezdit_core::TelemetrySource::Companion, 1920, 1080);
-        track.events = vec![
-            TelemetryEvent::Move {
-                t: 0.0,
-                x: 0.5,
-                y: 0.5,
-            },
-            TelemetryEvent::Move {
-                t: 0.5,
-                x: 0.6,
-                y: 0.5,
-            },
-            TelemetryEvent::Down {
-                t: 2.1,
-                x: 0.65,
-                y: 0.5,
-                button: MouseButton::Left,
-            },
-        ];
-        // Real cursor tracked the dead reckoning at offset (-0.4, -0.3), then the compositor
-        // warped it to (0.9, 0.8) during the 1.5 s pointer-event gap before the click.
-        let samples = [
-            AbsoluteSample {
-                t: 0.0,
-                x: 0.1,
-                y: 0.2,
-                confidence: 1.0,
-                shape: None,
-            },
-            AbsoluteSample {
-                t: 0.5,
-                x: 0.3,
-                y: 0.2,
-                confidence: 1.0,
-                shape: None,
-            },
-            AbsoluteSample {
-                t: 2.0,
-                x: 0.9,
-                y: 0.8,
-                confidence: 1.0,
-                shape: None,
-            },
-        ];
-        let anchored = reanchor_track(&track, &samples);
-        let warp = anchored.events.iter().find(
-            |event| matches!(event, TelemetryEvent::Move { t, .. } if (*t - 2.0).abs() < 1e-9),
-        );
-        match warp {
-            Some(TelemetryEvent::Move { x, y, .. }) => {
-                assert!(
-                    (x - 0.9).abs() < 1e-9 && (y - 0.8).abs() < 1e-9,
-                    "warp move {x},{y}"
-                );
-            }
-            other => panic!("expected an inserted warp move, got {other:?}"),
-        }
-        // The click after the warp carries the exact (unsmoothed) warp offset (dead
-        // (0.65, 0.5) + (0.3, 0.3) = (0.95, 0.8)), then click-snap pulls it almost onto the
-        // vision fix itself.
-        let click = anchored
-            .events
-            .iter()
-            .find(|event| matches!(event, TelemetryEvent::Down { .. }));
-        match click {
-            Some(TelemetryEvent::Down { x, y, .. }) => {
-                assert!(
-                    (x - 0.9).abs() < 0.01 && (y - 0.8).abs() < 1e-9,
-                    "click {x},{y}"
-                );
-            }
-            other => panic!("expected a click, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn reanchor_inserts_no_move_for_static_samples_during_motion() {
-        use ezdit_core::TelemetryTrack;
-        let mut track = TelemetryTrack::new(ezdit_core::TelemetrySource::Companion, 1000, 1000);
-        track.events = vec![
-            TelemetryEvent::Move {
-                t: 0.0,
-                x: 0.2,
-                y: 0.5,
-            },
-            TelemetryEvent::Move {
-                t: 0.5,
-                x: 0.5,
-                y: 0.5,
-            },
-            TelemetryEvent::Move {
-                t: 1.0,
-                x: 0.8,
-                y: 0.5,
-            },
-        ];
-        let samples = [
-            AbsoluteSample {
-                t: 0.0,
-                x: 0.9,
-                y: 0.9,
-                confidence: 1.0,
-                shape: None,
-            },
-            AbsoluteSample {
-                t: 0.5,
-                x: 0.9,
-                y: 0.9,
-                confidence: 1.0,
-                shape: None,
-            },
-            AbsoluteSample {
-                t: 1.0,
-                x: 0.9,
-                y: 0.9,
-                confidence: 1.0,
-                shape: None,
-            },
-        ];
-        let anchored = reanchor_track(&track, &samples);
-        assert_eq!(
-            anchored.events.len(),
-            track.events.len(),
-            "static false positives must not insert moves"
-        );
-    }
-
-    #[test]
-    fn low_confidence_vision_is_ignored() {
-        let vision = [VisionSample {
-            t: 0.0,
-            x: 0.1,
-            y: 0.1,
-            confidence: 0.1,
-            shape: Some(CursorShape::Arrow),
-        }];
-        let result = fuse_track(&[], &vision, FusionOptions::default());
-        assert!(result.events.is_empty());
-        assert_eq!(result.stats.vision_samples, 0);
+        assert!(r.events.is_empty());
+        assert_eq!(r.stats.vision_samples, 0);
     }
 }

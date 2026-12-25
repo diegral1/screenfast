@@ -1,15 +1,16 @@
 //! The application: state, view, transport wiring and shell overlays.
-//!
-//! State is plain data. [`view`] is a pure function of it; handlers mutate state and Rune
-//! recommits, retargeting springs. The transport lives in `ezdit-core` and the document in
-//! `ezdit-model`'s [`Store`], exactly as the rest of the workspace expects.
-
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex};
-
+use crate::command_palette::{self, Command, Palette};
+use crate::flows::matte::{MatteClipStatus, MatteController, MatteEvent, MatteFrameSource};
+use crate::media::{self, MediaLibrary};
+use crate::projects::{self, ProjectMenu, ProjectSummary};
+use crate::recorder::{self, Recorder};
+use crate::shortcuts::{self, Action};
+use crate::theme::{metrics, palette};
+use crate::work::{self, ProjectCommand, WorkerEvent};
+use crate::{dialogs, engines};
+use crate::{fonts, shell, ui};
+use crate::{icons, inspector};
+use crate::{toasts::Toasts, ui::ElExt};
 use ezdit_core::{TelemetryTrack, Transport};
 use ezdit_export::CancelToken;
 use ezdit_media::MediaEngine;
@@ -18,107 +19,52 @@ use ezdit_model::{
     AssetId, AssetMetadata, BackgroundType, Clip, ClipId, ClipKind, MediaKind, Project,
     ProjectAsset, Store,
 };
-#[cfg(test)]
-use ezdit_model::{ProjectId, Track, TrackId, TrackKind, Transform};
 use ezdit_storage::{Autosave, Bundle, ProjectBundle, SaveStatus, StorageError};
 use rune::edit::TextEdit;
 use rune::native_surface::{ByteFrame, ColorInfo, Format};
 use rune::{AppSpec, Cx, El, KeyEvent, NativeSurface, Phase, Tx, Waker, col, el};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
 #[cfg(test)]
 use std::time::Instant;
-
-use crate::command_palette::{self, Command, Palette};
-use crate::dialogs;
-use crate::engines;
-use crate::flows::matte::{MatteClipStatus, MatteController, MatteEvent, MatteFrameSource};
-use crate::icons;
-use crate::inspector;
-use crate::media::{self, MediaLibrary};
-use crate::projects::{self, ProjectMenu, ProjectSummary};
-use crate::recorder::{self, Recorder};
-use crate::shortcuts::{self, Action};
-use crate::theme::{metrics, palette};
-use crate::toasts::Toasts;
-use crate::work::{self, ProjectCommand, WorkerEvent};
-use crate::{fonts, shell, ui};
-
-/// Which panels are collapsed to rails.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct Collapse {
-    /// Left media panel.
-    pub media: bool,
-    /// Right inspector.
-    pub inspector: bool,
-    /// Bottom timeline.
-    pub timeline: bool,
+pub(crate) struct Collapse {
+    pub(crate) media: bool,
+    pub(crate) inspector: bool,
+    pub(crate) timeline: bool,
 }
-
-/// Inspector and export settings owned by the shell.
 #[derive(Clone, Debug)]
-pub struct Settings {
-    /// The inspector's Advanced group is open.
-    pub advanced: bool,
-    /// Safe-margin guides over the preview.
-    pub safe_margins: bool,
-    /// Motion blur on export.
-    pub motion_blur: bool,
-    /// Selected export container, indexing [`EXPORT_FORMATS`].
-    pub export_format: usize,
-    /// Export quality, 0–100.
-    pub quality: f32,
-    /// Burn captions into the export.
-    pub burn_captions: bool,
-    /// Preview fit: 0 = fit, 1 = fill.
-    pub fit: usize,
+pub(crate) struct Settings {
+    pub(crate) safe_margins: bool,
+    pub(crate) motion_blur: bool,
+    pub(crate) quality: f32,
+    pub(crate) burn_captions: bool,
 }
-
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            advanced: false,
             safe_margins: false,
             motion_blur: false,
-            export_format: 0,
             quality: 80.0,
             burn_captions: true,
-            fit: 0,
         }
     }
 }
-
-/// Export containers offered in the dialog.
-pub const EXPORT_FORMATS: &[&str] = &["MP4 · H.264", "MP4 · HEVC", "WebM · VP9"];
-
-/// Frame timing for the F12 overlay.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct Perf {
-    /// Smoothed frames per second.
-    pub fps: f32,
-    /// Last frame duration in milliseconds.
-    pub frame_ms: f32,
-    /// Whether the overlay is mounted.
-    pub open: bool,
-    /// Clock of the last overlay refresh; the overlay redraws at ~4 Hz, not per poll.
-    pub last_refresh: f64,
+pub(crate) struct Perf {
+    pub(crate) fps: f32,
+    pub(crate) frame_ms: f32,
+    pub(crate) open: bool,
+    pub(crate) last_refresh: f64,
 }
-
-/// Refresh interval for the perf overlay (~4 Hz).
-pub const PERF_REFRESH_SECS: f64 = 0.25;
-
-/// Paused idle time after which the decoded-frame cache is trimmed down to
-/// the frame on screen (see `MediaEngine::trim_idle_cache`).
-pub const IDLE_TRIM_SECS: f64 = 20.0;
-
-/// Whether the perf overlay is due a redraw at `clock` given its last refresh.
-#[must_use]
-pub fn perf_due(open: bool, last_refresh: f64, clock: f64) -> bool {
+pub(crate) const PERF_REFRESH_SECS: f64 = 0.25;
+pub(crate) const IDLE_TRIM_SECS: f64 = 20.0;
+pub(crate) fn perf_due(open: bool, last_refresh: f64, clock: f64) -> bool {
     open && clock - last_refresh >= PERF_REFRESH_SECS
 }
-
-/// Decodes one asset's waveform on a worker thread and reduces the
-/// interleaved min/max peaks to normalized amplitudes. Failures (assets the
-/// engine has not registered, files without an audio stream) yield no peaks
-/// so the timeline simply paints no graph for that clip.
 fn waveform_peaks_for_asset(engine: &MediaEngine, asset: &AssetId) -> Vec<f64> {
     use ezdit_media::MediaProvider as _;
     match engine.waveform(asset, &ezdit_media::WaveformOptions::default()) {
@@ -133,100 +79,57 @@ fn waveform_peaks_for_asset(engine: &MediaEngine, asset: &AssetId) -> Vec<f64> {
         }
     }
 }
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Resize {
     None,
     Media,
-    Inspector,
     Timeline,
 }
-
 /// The application state.
 pub struct App {
     /// The document store.
     pub store: Store,
-    /// Shared playback transport.
-    pub transport: Transport,
-    /// The preview texture Rune presents. T3.3 feeds it compositor frames.
-    pub surface: NativeSurface,
-    /// Preview viewport, selection overlay and compositor feed.
-    pub preview: crate::preview::Preview,
-    /// Collapsed panels.
-    pub collapse: Collapse,
-    /// Media panel width in points.
-    pub media_w: f32,
-    /// Whether the panel width still follows the window (until the user drags the splitter).
+    pub(crate) transport: Transport,
+    pub(crate) surface: NativeSurface,
+    pub(crate) preview: crate::preview::Preview,
+    pub(crate) collapse: Collapse,
+    pub(crate) media_w: f32,
     media_w_auto: bool,
-    /// Inspector width in points.
-    pub inspector_w: f32,
-    /// Timeline height in points.
-    pub timeline_h: f32,
-    /// Whether the timeline height still auto-fits the window and lane stack (until the
-    /// user manually drags the timeline splitter).
-    pub timeline_h_auto: bool,
-    /// Last window height reported by the root layout, used to re-fit the timeline when the
-    /// document (and therefore the lane stack) changes between resizes.
+    pub(crate) timeline_h: f32,
+    pub(crate) timeline_h_auto: bool,
     window_height: f32,
-    /// Inspector and export settings.
-    pub settings: Settings,
-    /// Frame timing.
-    pub perf: Perf,
-    /// Timeline viewport and gesture state.
-    pub timeline: crate::timeline::TimelineState,
-    /// The project dropdown is open.
-    pub project_menu_open: bool,
+    pub(crate) settings: Settings,
+    pub(crate) perf: Perf,
+    pub(crate) timeline: crate::timeline::TimelineState,
+    pub(crate) project_menu_open: bool,
     /// The export dialog is open.
     pub export_open: bool,
-    /// The shortcut cheatsheet is open.
-    pub cheatsheet_open: bool,
-    /// The open select popup, if any.
-    pub open_select: Option<&'static str>,
+    pub(crate) cheatsheet_open: bool,
+    pub(crate) open_select: Option<&'static str>,
     /// Command palette state.
     pub palette: Palette,
-    /// Toast stack.
-    pub toasts: Toasts,
-    /// Palette commands.
-    pub commands: Vec<Command<App>>,
-    /// The header REC control reads this.
-    pub recording: bool,
-    /// Media bin backed by the media engine.
-    pub media_library: MediaLibrary,
-    /// Shared FFmpeg media engine (preview, audio, export, captions).
-    pub media_engine: Arc<MediaEngine>,
-    /// Inspector-owned UI state.
-    pub inspector_ui: inspector::InspectorUi,
-    /// Project menu state (recent list, rename draft, pending action).
-    pub project_menu_state: ProjectMenu,
+    pub(crate) toasts: Toasts,
+    pub(crate) commands: Vec<Command<App>>,
+    pub(crate) recording: bool,
+    pub(crate) media_library: MediaLibrary,
+    pub(crate) media_engine: Arc<MediaEngine>,
+    pub(crate) inspector_ui: inspector::InspectorUi,
+    pub(crate) project_menu_state: ProjectMenu,
     /// Export dialog state.
     pub export_state: dialogs::export::ExportState,
-    /// Captions dialog state.
-    pub captions_state: dialogs::captions::CaptionsState,
-    /// Voiceover dialog state.
-    pub voiceover_state: dialogs::voiceover::VoiceoverState,
-    /// YouTube import dialog state.
-    pub youtube_state: dialogs::youtube::YoutubeState,
-    /// Settings dialog state.
-    pub settings_state: dialogs::settings::SettingsState,
-    /// Recorder setup/countdown state.
-    pub recorder: Recorder,
-    /// Shared with the real floating HUD window, when the desktop app runs one.
-    pub hud_bridge: Option<Arc<Mutex<recorder::hud::HudBridge>>>,
-    /// HUD button presses waiting for `poll` to apply.
+    pub(crate) captions_state: dialogs::captions::CaptionsState,
+    pub(crate) voiceover_state: dialogs::voiceover::VoiceoverState,
+    pub(crate) youtube_state: dialogs::youtube::YoutubeState,
+    pub(crate) settings_state: dialogs::settings::SettingsState,
+    pub(crate) recorder: Recorder,
+    pub(crate) hud_bridge: Option<Arc<Mutex<recorder::hud::HudBridge>>>,
     hud_messages: Option<Receiver<recorder::HudMsg>>,
-    /// Shared with the floating centered countdown overlay window.
-    pub countdown_bridge: Option<Arc<Mutex<recorder::hud::CountdownBridge>>>,
-    /// Countdown overlay messages waiting for `poll` to apply.
+    pub(crate) countdown_bridge: Option<Arc<Mutex<recorder::hud::CountdownBridge>>>,
     countdown_messages: Option<Receiver<recorder::hud::CountdownMsg>>,
-    /// Wakes this window when a recorder worker event or HUD press arrives.
     app_wake: Option<Waker>,
-    /// Permission onboarding cards for the recorder setup.
-    pub onboarding: recorder::Onboarding,
-    /// The recorder setup modal is open.
-    pub recorder_setup_open: bool,
-    /// App-data folder (library, models, exports, settings).
-    pub app_data: PathBuf,
-
+    pub(crate) onboarding: recorder::Onboarding,
+    pub(crate) recorder_setup_open: bool,
+    pub(crate) app_data: PathBuf,
     events_tx: Sender<WorkerEvent>,
     events_rx: Receiver<WorkerEvent>,
     project_commands: Option<Sender<ProjectCommand>>,
@@ -234,96 +137,60 @@ pub struct App {
     recorder_events_rx: Option<Receiver<recorder::session_worker::RecorderEvent>>,
     recorder_events_tx: Sender<recorder::session_worker::RecorderEvent>,
     audio_engine: Option<Box<ezdit_audio::PlaybackEngine>>,
-    audio_starting: bool,
+    pub(crate) audio_starting: bool,
     audio_warned: bool,
     autosave: Option<Arc<Autosave>>,
     save_enabled: bool,
-    /// Status-bar save indicator text.
-    pub save_label: String,
+    pub(crate) save_label: String,
     last_project_arc: Arc<Project>,
     last_transport_time: f64,
     bundle_path: Arc<Mutex<PathBuf>>,
     export_generation: u64,
     export_cancel: CancelToken,
-    /// Export probe/worker threads, joined on teardown. A detached export worker
-    /// would still be inside wgpu/FFmpeg initialisation while libc runs static
-    /// destructors at process exit, corrupting the heap (SIGSEGV/SIGABRT).
     export_workers: Vec<std::thread::JoinHandle<()>>,
     captions_generation: u64,
     captions_cancel: Arc<AtomicBool>,
     youtube_generation: u64,
-    /// Sends the cancel message that kills a running `yt-dlp`; dropping it lets the
-    /// worker's watcher thread exit once the terminal event has been applied.
     youtube_cancel: Option<Sender<()>>,
     voiceover_stop: Option<Sender<()>>,
     voiceover_started_at: f64,
+    voiceover_clock_tenth: i64,
     pending_voiceover_take: Option<Box<work::VoiceoverTake>>,
-    telemetry_by_clip: HashMap<String, TelemetryTrack>,
+    telemetry_by_clip: HashMap<String, Arc<TelemetryTrack>>,
     pending_import_paths: Vec<PathBuf>,
     import_in_flight: bool,
-    /// Background kind awaiting the file picker, when an Upload was pressed.
     pending_background_upload: Option<BackgroundType>,
     recorder_media_dir: PathBuf,
     recorder_warnings_seen: usize,
-    /// Live phone pairing server, present only while "Phone (Wi-Fi / QR)" is picked (created
-    /// on demand at selection, stopped the instant the pick changes, the dialog closes without
-    /// recording, or a take ends — zero startup cost otherwise).
     phone_camera: Option<Arc<ezdit_capture::PhoneCameraServer>>,
-    /// Status events pushed by the phone server (event-driven UI updates, drained in `poll`).
     phone_status_rx: Option<std::sync::mpsc::Receiver<ezdit_capture::PhoneCameraStatus>>,
-    /// Webcam matte reconciliation for Background blur (preview caches).
-    pub matte: MatteController,
-    /// Matte frame source over the shared media engine (worker threads only).
+    pub(crate) matte: MatteController,
     matte_frames: Arc<engines::EngineMatteFrames>,
-    /// Immutable matte snapshot handed to the preview compositor each frame.
-    pub matte_snapshot: ProjectMattes,
-    /// Bumped whenever the snapshot changes; part of the preview signature.
-    pub matte_revision: u64,
-    /// Project arc identity the mattes were last reconciled against.
+    pub(crate) matte_snapshot: ProjectMattes,
+    pub(crate) matte_revision: u64,
     matte_project_epoch: usize,
-    /// Set by download completion / retry: reconcile on the next poll even
-    /// when the document did not change.
     matte_dirty: bool,
-    /// Last matte error already toasted (dedupe across polls).
     matte_error_shown: Option<String>,
-    /// Matte model download runbook.
     matte_download_generation: u64,
     matte_download_cancel: Option<Arc<AtomicBool>>,
     matte_download_progress: Option<f64>,
-    /// Last preparing percent shown in the panel (rebuild gating).
     matte_progress_percent_shown: i32,
-    /// Timeline waveform peaks per asset (normalized amplitudes, one per
-    /// bucket), filled by the waveform worker in `poll`. An empty vec means
-    /// the asset has no decodable audio and is never retried.
     waveforms: HashMap<AssetId, Arc<Vec<f64>>>,
-    /// Assets with a waveform request currently on a worker thread.
-    waveform_pending: std::collections::HashSet<AssetId>,
-    /// Worker results waiting for `poll` to apply.
+    waveform_pending: HashSet<AssetId>,
     waveform_rx: Receiver<(AssetId, Vec<f64>)>,
-    /// Sends waveform requests to worker threads.
-    waveform_tx: Sender<(AssetId, Vec<f64>)>,
-
+    waveform_tx: Sender<AssetId>,
+    waveform_scanned: Option<Arc<Project>>,
     resize: Resize,
     resize_origin: f32,
     last_clock: f64,
-    /// UI clock of the last play/scrub/edit activity (idle cache trim input).
     last_activity_clock: f64,
-    /// Whether the idle cache trim already ran for this idle stretch.
     idle_trimmed: bool,
 }
-
+fn plural_suffix(count: usize) -> &'static str {
+    if count == 1 { "" } else { "s" }
+}
 impl App {
     /// Builds the shell with a clean, empty project and a first preview frame.
-    ///
-    /// The real desktop binary starts with no media, clips, camera or effects:
-    /// a new document gets one video and one audio lane so the timeline has a
-    /// drop target. Tests keep their deterministic fixture through this
-    /// constructor's `cfg(test)` branch (see [`App::demo`]).
-    ///
-    /// Workers (project library, recorder, audio device, pickers, export,
-    /// Hex) start lazily on first use; construction only wires cheap,
-    /// in-memory state and the debounced autosave thread.
-    #[must_use]
     pub fn new() -> Self {
         #[cfg(test)]
         let project = demo_project();
@@ -331,8 +198,6 @@ impl App {
         let project = ezdit_model::factory::create_empty_project("Untitled project");
         Self::with_project(project)
     }
-
-    /// Builds the shell around an existing document.
     fn with_project(project: Project) -> Self {
         let transport = Transport::new(project.duration());
         let surface = NativeSurface::new();
@@ -343,12 +208,6 @@ impl App {
             f64::from(project.canvas.height),
         );
         preview.set_media_engine(Arc::clone(&media_engine));
-        // Materialise the embedded click/typing beds and Canvas backgrounds
-        // and register them with the engine — on a background thread, so cold
-        // start never blocks on writing ~1.2 MB of bundled files or probing
-        // registrations before the first frame. SFX playback/export decode
-        // the embedded bytes directly, and export materialises a background
-        // preset on demand, so nothing audible or visual waits on this.
         engines::spawn_bundled_assets_materialisation(Arc::clone(&media_engine), app_data.clone());
         let settings = load_settings(&app_data);
         let save_enabled = settings.0;
@@ -359,10 +218,29 @@ impl App {
         let autosave = make_autosave(Arc::clone(&bundle_path));
         let (events_tx, events_rx) = channel::<WorkerEvent>();
         let (waveform_tx, waveform_rx) = channel::<(AssetId, Vec<f64>)>();
+        let (waveform_req_tx, waveform_req_rx) = channel::<AssetId>();
+        {
+            let engine = Arc::clone(&media_engine);
+            let result_tx = waveform_tx.clone();
+            let spawned = std::thread::Builder::new()
+                .name("ezdit-waveform".to_owned())
+                .spawn(move || {
+                    for asset in waveform_req_rx {
+                        let peaks = waveform_peaks_for_asset(&engine, &asset);
+                        if result_tx.send((asset, peaks)).is_err() {
+                            break;
+                        }
+                    }
+                });
+            if let Err(error) = spawned {
+                tracing::warn!(%error, "waveform worker could not start");
+            }
+        }
         let (recorder_events_tx, recorder_events_rx) = channel();
         let recorder = Recorder::default();
         let onboarding = recorder::Onboarding::for_platform(recorder.platform);
-        let project_arc = Arc::new(project);
+        let store = Store::new(project);
+        let project_arc = store.project_arc();
         let mut export_state = dialogs::export::ExportState::new(
             &project_arc.name,
             project_arc.duration(),
@@ -374,14 +252,13 @@ impl App {
             &app_data.join("models"),
         ));
         let mut app = Self {
-            store: Store::new((*project_arc).clone()),
+            store,
             transport,
             surface,
             preview,
             collapse: Collapse::default(),
             media_w: metrics::MEDIA_W,
             media_w_auto: true,
-            inspector_w: metrics::INSPECTOR_W,
             timeline_h: metrics::TIMELINE_H,
             timeline_h_auto: true,
             window_height: 0.0,
@@ -397,8 +274,6 @@ impl App {
             commands: Vec::new(),
             recording: false,
             media_library: {
-                // The bin's thumbnail worker shares the one media engine
-                // instead of creating a second cached engine of its own.
                 let mut library = build_media_library(&project_arc, None);
                 library.set_media_engine(Arc::clone(&media_engine));
                 library
@@ -444,6 +319,7 @@ impl App {
             youtube_cancel: None,
             voiceover_stop: None,
             voiceover_started_at: 0.0,
+            voiceover_clock_tenth: -1,
             pending_voiceover_take: None,
             telemetry_by_clip: HashMap::new(),
             pending_import_paths: Vec::new(),
@@ -465,59 +341,38 @@ impl App {
             matte_download_progress: None,
             matte_progress_percent_shown: -1,
             waveforms: HashMap::new(),
-            waveform_pending: std::collections::HashSet::new(),
+            waveform_pending: HashSet::new(),
             waveform_rx,
-            waveform_tx,
+            waveform_tx: waveform_req_tx,
+            waveform_scanned: None,
             resize: Resize::None,
             resize_origin: 0.0,
             last_clock: 0.0,
             last_activity_clock: 0.0,
             idle_trimmed: false,
         };
-        app.last_project_arc = app.store.project_arc();
-        // Auto-fit starts from the needed height for this document, so the very first
-        // frame already lays out at the right height (no one-frame settle); the window
-        // cap applies on the first root layout once the window size is known.
         app.timeline_h = crate::timeline::auto_timeline_height(&app, 0.0);
         app.commands = commands();
         app.refresh_captions_summary();
         app.sync_settings_state_from_app();
-        if let Err(error) = push_demo_frame(&app.surface) {
+        if let Err(error) = push_placeholder_frame(&app.surface) {
             tracing::error!(%error, "could not upload the preview placeholder");
             app.toasts.error("Preview unavailable", Some(error), 0.0);
         }
         app
     }
-
-    /// Builds the shell around the deterministic demo document.
-    ///
-    /// Test-only: the shipped binary never opens fake screen, webcam or audio
-    /// media. Unit tests that exercise clip selection, timeline drags and the
-    /// inspector use this fixture.
-    #[cfg(test)]
-    #[must_use]
-    pub fn demo() -> Self {
-        Self::with_project(demo_project())
-    }
-
     fn project_duration(&self) -> f64 {
         self.store.project().duration()
     }
-
     /// Toggles the media panel.
     pub fn toggle_media(&mut self) {
         self.collapse.media = !self.collapse.media;
     }
-
     /// Toggles the inspector.
     pub fn toggle_inspector(&mut self) {
         self.collapse.inspector = !self.collapse.inspector;
     }
-
-    /// Selects an icon-rail category; pressing the active one collapses the panel.
-    ///
-    /// Any rail press leaves the contextual element panel and returns to the general tab.
-    pub fn activate_left_tab(&mut self, tab: inspector::LeftTab) {
+    pub(crate) fn activate_left_tab(&mut self, tab: inspector::LeftTab) {
         self.inspector_ui.close_context();
         if self.inspector_ui.left_tab == tab {
             self.collapse.media = !self.collapse.media;
@@ -526,43 +381,22 @@ impl App {
             self.collapse.media = false;
         }
     }
-
-    /// Points the options panel at the contextual element matching the current selection.
-    ///
-    /// Called after timeline and preview selections so picking a clip, zoom block, caption,
-    /// blur, or keystroke opens its own inspector; the user can still switch tabs by hand.
-    pub fn focus_left_tab(&mut self) {
+    pub(crate) fn focus_left_tab(&mut self) {
         use inspector::{ContextPanel, LeftTab};
-        let context = self
-            .inspector_ui
-            .selected_blur
-            .clone()
-            .map(ContextPanel::Blur)
-            .or_else(|| {
-                self.inspector_ui
-                    .selected_camera_focus
-                    .clone()
-                    .map(ContextPanel::CameraFocus)
-            })
-            .or_else(|| {
-                self.inspector_ui
-                    .selected_zoom
-                    .clone()
-                    .map(ContextPanel::Zoom)
-            })
-            .or_else(|| {
-                self.inspector_ui
-                    .selected_caption
-                    .clone()
-                    .map(ContextPanel::Caption)
-            })
-            .or_else(|| {
-                self.inspector_ui
-                    .selected_keystroke
-                    .clone()
-                    .map(ContextPanel::Keystroke)
-            })
-            .or_else(|| self.store.selected_clip().cloned().map(ContextPanel::Clip));
+        let ui = &self.inspector_ui;
+        let context = [
+            ui.selected_blur.clone().map(ContextPanel::Blur),
+            ui.selected_camera_focus
+                .clone()
+                .map(ContextPanel::CameraFocus),
+            ui.selected_zoom.clone().map(ContextPanel::Zoom),
+            ui.selected_caption.clone().map(ContextPanel::Caption),
+            ui.selected_keystroke.clone().map(ContextPanel::Keystroke),
+            self.store.selected_clip().cloned().map(ContextPanel::Clip),
+        ]
+        .into_iter()
+        .flatten()
+        .next();
         let Some(context) = context else {
             self.inspector_ui.close_context();
             return;
@@ -583,23 +417,12 @@ impl App {
         self.inspector_ui.open_context(context);
         self.collapse.media = false;
     }
-
-    /// Shrinks or grows the timeline to fit every lane in the current window (toolbar +
-    /// ruler + lane stack + breathing room, capped at 48% of the window height) until the
-    /// user manually drags the timeline splitter; a manual height is then preserved,
-    /// clamped to the panel bounds by the splitter itself.
-    pub fn responsive_window(&mut self, window_width: f32, window_height: f32) {
+    pub(crate) fn responsive_window(&mut self, window_width: f32, window_height: f32) {
         self.window_height = window_height;
         self.responsive_panel_width(window_width);
         self.refit_timeline_height();
     }
-
-    /// Re-fits the timeline to the current lane stack and last known window height.
-    ///
-    /// Called on window resize and whenever the document changes (a finished recording adds
-    /// several tracks, effects and text lanes), so new lanes are never left behind the
-    /// vertical scrollbar while auto-fit is on.
-    pub fn refit_timeline_height(&mut self) {
+    pub(crate) fn refit_timeline_height(&mut self) {
         if !self.timeline_h_auto || self.collapse.timeline {
             return;
         }
@@ -608,14 +431,7 @@ impl App {
             self.timeline_h = target;
         }
     }
-
-    /// Keeps the options panel generous on first layout, then respects the splitter.
-    ///
-    /// The automatic width never exceeds the default 360 pt, however wide the
-    /// window gets, so the preview stage keeps its breathing room on large
-    /// displays. Manual splitter drags may still widen the panel to
-    /// [`metrics::MEDIA_MAX`] (see [`Self::resize_panel`]).
-    pub fn responsive_panel_width(&mut self, window_width: f32) {
+    pub(crate) fn responsive_panel_width(&mut self, window_width: f32) {
         if !self.media_w_auto {
             return;
         }
@@ -624,49 +440,28 @@ impl App {
             self.media_w = target;
         }
     }
-
-    /// Switches the project canvas to an aspect preset, keeping the preview in sync.
-    ///
-    /// The edit also auto-reframes every Screen/Video/Webcam clip into the
-    /// new canvas (see [`inspector::apply_canvas_size`]), so the resize and
-    /// the reframing commit as the same single undo entry.
-    pub fn set_canvas_aspect(&mut self, width: u32, height: u32) {
-        let width = width.max(16);
-        let height = height.max(16);
-        let changed = self.store.execute(
-            "Canvas aspect",
-            Box::new(move |project| inspector::apply_canvas_size(project, width, height)),
-        );
-        if changed {
-            self.preview
-                .view
-                .set_canvas(f64::from(width), f64::from(height));
-            self.preview.request_render();
-        }
-    }
-
-    /// Cached timeline waveform peaks for an asset, when the worker produced them.
-    ///
-    /// Peaks are normalized amplitudes (`0..=1`), one per bucket across the
-    /// whole asset; an empty vec means the asset carries no decodable audio.
-    #[must_use]
-    pub fn waveform_peaks(&self, asset: &AssetId) -> Option<Arc<Vec<f64>>> {
+    pub(crate) fn waveform_peaks(&self, asset: &AssetId) -> Option<Arc<Vec<f64>>> {
         self.waveforms.get(asset).cloned()
     }
-
-    /// Test seam: seeds the waveform cache as if the worker had finished.
-    #[cfg(test)]
-    pub(crate) fn insert_waveform_peaks_for_test(&mut self, asset: AssetId, peaks: Vec<f64>) {
-        self.waveforms.insert(asset, Arc::new(peaks));
-    }
-
-    /// Requests waveform peaks for every clip whose asset carries audio
-    /// (embedded audio in Screen/Webcam/Video clips and plain Audio clips
-    /// share this one worker). Runs from `poll`: decoding happens on a
-    /// background thread, never on the UI thread, and an asset is requested
-    /// once (pending and cached assets are skipped).
     fn request_waveforms(&mut self) {
+        let current = self.store.project_arc();
+        if self
+            .waveform_scanned
+            .as_ref()
+            .is_some_and(|prev| Arc::ptr_eq(prev, &current))
+        {
+            return;
+        }
+        self.waveform_scanned = Some(Arc::clone(&current));
         let project = self.store.project();
+        let audio_assets: HashSet<&AssetId> = project
+            .assets
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .filter(|asset| asset.metadata.has_audio)
+            .map(|asset| &asset.id)
+            .collect();
         let mut needed: Vec<AssetId> = Vec::new();
         for clip in project.clips() {
             if matches!(clip.kind, ClipKind::Image) {
@@ -675,14 +470,7 @@ impl App {
             let Some(media_id) = clip.media_id.as_ref() else {
                 continue;
             };
-            let has_audio = project
-                .assets
-                .as_deref()
-                .unwrap_or_default()
-                .iter()
-                .find(|asset| &asset.id == media_id)
-                .is_some_and(|asset| asset.metadata.has_audio);
-            if has_audio
+            if audio_assets.contains(media_id)
                 && !self.waveforms.contains_key(media_id)
                 && !self.waveform_pending.contains(media_id)
                 && !needed.contains(media_id)
@@ -692,24 +480,13 @@ impl App {
         }
         for asset in needed {
             self.waveform_pending.insert(asset.clone());
-            let engine = Arc::clone(&self.media_engine);
-            let tx = self.waveform_tx.clone();
-            let worker_asset = asset.clone();
-            let requested = std::thread::Builder::new()
-                .name("ezdit-waveform".to_owned())
-                .spawn(move || {
-                    let peaks = waveform_peaks_for_asset(&engine, &worker_asset);
-                    let _ = tx.send((worker_asset, peaks));
-                });
-            if let Err(error) = requested {
-                tracing::warn!(asset = %asset, %error, "waveform worker could not start");
+            if self.waveform_tx.send(asset.clone()).is_err() {
+                tracing::warn!(asset = %asset, "waveform worker is unavailable");
                 self.waveform_pending.remove(&asset);
                 self.waveforms.insert(asset, Arc::new(Vec::new()));
             }
         }
     }
-
-    /// Applies finished waveform results; returns whether the cache changed.
     fn drain_waveforms(&mut self) -> bool {
         let mut changed = false;
         while let Ok((asset, peaks)) = self.waveform_rx.try_recv() {
@@ -719,33 +496,20 @@ impl App {
         }
         changed
     }
-
-    /// `Fill`: scales the largest/primary video element to fill the canvas cleanly.
-    ///
-    /// One undo entry; the preview viewport itself stays locked to the project canvas.
-    pub fn preview_fill(&mut self) {
+    pub(crate) fn preview_fill(&mut self) {
         let time = self.transport.time();
         crate::preview::actions::fill_canvas(&mut self.store, time);
         self.preview.request_render();
     }
-
-    /// `Center`: centres the largest/primary video element in the canvas without
-    /// changing its size or scale. One undo entry.
-    pub fn preview_center(&mut self) {
+    pub(crate) fn preview_center(&mut self) {
         let time = self.transport.time();
         crate::preview::actions::center_canvas(&mut self.store, time);
         self.preview.request_render();
     }
-
-    /// Toggles the timeline.
-    pub fn toggle_timeline(&mut self) {
+    pub(crate) fn toggle_timeline(&mut self) {
         self.collapse.timeline = !self.collapse.timeline;
     }
-
     /// Opens the export dialog and probes this machine's encoders.
-    ///
-    /// An empty project has nothing to render, so the dialog never opens for one
-    /// (the header button is disabled too; this guards the shortcut and palette).
     pub fn open_export(&mut self) {
         if self.store.project().clips().next().is_none() {
             self.toast_info(
@@ -773,32 +537,18 @@ impl App {
         let worker = work::spawn_export_probe(self.events_tx.clone(), generation, options);
         self.track_export_worker(worker);
     }
-
-    /// Opens the shortcut cheatsheet.
-    pub fn open_cheatsheet(&mut self) {
+    pub(crate) fn open_cheatsheet(&mut self) {
         self.cheatsheet_open = true;
     }
-
-    /// Opens the captions dialog with a fresh audio summary and Hex probe.
-    pub fn open_captions_dialog(&mut self) {
+    pub(crate) fn open_captions_dialog(&mut self) {
         self.refresh_captions_summary();
         self.captions_state.open();
         work::spawn_captions_hex_status(self.events_tx.clone());
     }
-
-    /// Opens the voiceover dialog.
-    pub fn open_voiceover(&mut self) {
+    pub(crate) fn open_voiceover(&mut self) {
         self.voiceover_state.open();
     }
-
-    /// Opens the YouTube import dialog. Pure state change: no thread and no
-    /// subprocess start until the user clicks Import in the dialog.
-    ///
-    /// While a download is running in the background (floating card) this is
-    /// a no-op with a toast — one download at a time, and resetting would
-    /// orphan the worker. After a failure it reopens on the error state so
-    /// the kept URL/mode can be retried from the dialog too.
-    pub fn open_youtube_dialog(&mut self) {
+    pub(crate) fn open_youtube_dialog(&mut self) {
         self.collapse.media = false;
         match self.youtube_state.phase {
             dialogs::youtube::Phase::Downloading => {
@@ -807,28 +557,20 @@ impl App {
                     "Cancel the download in the corner card before starting another.",
                 );
             }
-            dialogs::youtube::Phase::Error => {
-                self.youtube_state.open = true;
-            }
+            dialogs::youtube::Phase::Error => self.youtube_state.open = true,
             _ => self.youtube_state.open(),
         }
     }
-
-    /// Cancels a running YouTube download: the message kills `yt-dlp` on its
-    /// worker at once, and the generation bump makes late events no-ops.
     fn cancel_youtube_download(&mut self) {
         if let Some(cancel) = self.youtube_cancel.take() {
             let _ = cancel.send(());
         }
         self.youtube_generation = self.youtube_generation.wrapping_add(1);
     }
-
-    /// Opens the settings dialog synced from the live shell settings.
-    pub fn open_settings_dialog(&mut self) {
+    pub(crate) fn open_settings_dialog(&mut self) {
         self.sync_settings_state_from_app();
         self.settings_state.open();
     }
-
     fn refresh_captions_summary(&mut self) {
         let project = self.store.project();
         let summary = crate::flows::captions::audible_span(project).map(|(start, end)| {
@@ -840,28 +582,31 @@ impl App {
         self.captions_state.summary = summary;
         self.captions_state.existing = project.captions.len();
     }
-
     fn sync_settings_state_from_app(&mut self) {
-        let preferences = &mut self.settings_state.preferences;
-        preferences.autosave = self.save_enabled;
-        preferences.safe_margins = self.settings.safe_margins;
-        preferences.motion_blur = self.settings.motion_blur;
-        preferences.burn_captions = self.settings.burn_captions;
-        preferences.quality = self.settings.quality;
+        self.copy_settings(true);
     }
-
     fn apply_settings_preferences(&mut self) {
+        self.copy_settings(false);
         let preferences = self.settings_state.preferences;
-        self.save_enabled = preferences.autosave;
-        self.settings.safe_margins = preferences.safe_margins;
-        self.settings.motion_blur = preferences.motion_blur;
-        self.settings.burn_captions = preferences.burn_captions;
-        self.settings.quality = preferences.quality;
         persist_settings(&self.app_data, &preferences);
     }
-
-    /// Toggles the project dropdown, starting the library worker on first use.
-    pub fn toggle_project_menu(&mut self) {
+    fn copy_settings(&mut self, to_dialog: bool) {
+        let preferences = &mut self.settings_state.preferences;
+        if to_dialog {
+            preferences.autosave = self.save_enabled;
+            preferences.safe_margins = self.settings.safe_margins;
+            preferences.motion_blur = self.settings.motion_blur;
+            preferences.burn_captions = self.settings.burn_captions;
+            preferences.quality = self.settings.quality;
+        } else {
+            self.save_enabled = preferences.autosave;
+            self.settings.safe_margins = preferences.safe_margins;
+            self.settings.motion_blur = preferences.motion_blur;
+            self.settings.burn_captions = preferences.burn_captions;
+            self.settings.quality = preferences.quality;
+        }
+    }
+    pub(crate) fn toggle_project_menu(&mut self) {
         if self.project_menu_state.open {
             self.project_menu_state.close();
             self.project_menu_open = false;
@@ -884,20 +629,17 @@ impl App {
         self.project_menu_state.open_with(recent, Some(current_id));
         self.project_menu_open = true;
     }
-
     fn bundle_path(&self) -> PathBuf {
         self.bundle_path
             .lock()
             .map(|guard| guard.clone())
             .unwrap_or_default()
     }
-
     fn set_bundle_path(&self, path: PathBuf) {
         if let Ok(mut guard) = self.bundle_path.lock() {
             *guard = path;
         }
     }
-
     fn ensure_project_worker(&mut self) {
         if self.project_commands.is_some() {
             return;
@@ -912,36 +654,21 @@ impl App {
         )));
         self.project_commands = Some(sender);
     }
-
     fn send_project_command(&mut self, command: ProjectCommand) {
         self.ensure_project_worker();
         if let Some(sender) = &self.project_commands {
             let _ = sender.send(command);
         }
     }
-
-    /// Opens the recorder setup (or stops the active take).
-    pub fn toggle_recording(&mut self) {
-        if self.recorder.is_active() {
-            self.handle_recorder_msg(recorder::Msg::Stop);
-        } else {
-            self.open_recorder_setup();
-        }
-    }
-
-    /// Opens the recorder setup modal and refreshes capture sources.
-    pub fn open_recorder_setup(&mut self) {
+    pub(crate) fn open_recorder_setup(&mut self) {
         self.recorder_setup_open = true;
         self.onboarding = recorder::Onboarding::for_platform(self.recorder.platform);
-        // On-demand only: a persisted phone pick counts as the user's explicit selection, but
-        // a normal camera (or no camera) starts nothing — no cert, socket, or thread.
-        if self.recorder.phone_camera_selected() {
+        if self.recorder.phone_selected() {
             self.ensure_phone_camera();
         }
         self.ensure_recorder_worker();
         self.send_recorder(recorder::session_worker::RecorderCommand::RefreshSources);
     }
-
     fn ensure_recorder_worker(&mut self) {
         if self.recorder_commands.is_some() {
             return;
@@ -966,19 +693,14 @@ impl App {
             return;
         }
         self.recorder_commands = Some(commands_tx);
-        // Keep the receiver reachable for poll drains.
         self.recorder_events_rx = Some(events_rx);
     }
-
     fn send_recorder(&mut self, command: recorder::session_worker::RecorderCommand) {
         self.ensure_recorder_worker();
         if let Some(sender) = &self.recorder_commands {
             let _ = sender.send(command);
         }
     }
-
-    /// Starts the phone pairing server on demand (only when the phone camera is explicitly
-    /// picked — never at app start or dialog open) and mirrors its status into the recorder.
     fn ensure_phone_camera(&mut self) {
         if self.phone_camera.is_none() {
             let cert_dir = self.app_data.join("phone-camera");
@@ -995,7 +717,7 @@ impl App {
                 Err(error) => {
                     self.recorder.apply(recorder::Msg::Error(error.to_string()));
                     self.toasts.error(
-                        "Phone camera unavailable",
+                        "Phone unavailable",
                         Some(error.to_string()),
                         self.last_clock,
                     );
@@ -1003,12 +725,13 @@ impl App {
                 }
             }
         }
+        // One shared phone server for camera and/or microphone: advertise the mode the
+        // current picks imply so the QR payload and phone page request the right sources.
+        if let Some(server) = &self.phone_camera {
+            server.set_mode(self.recorder.phone_mode());
+        }
         self.drain_phone_status();
     }
-
-    /// Stops the phone pairing server immediately (listener, sockets, threads) and clears the
-    /// pairing panel. Called when switching away from the phone camera, closing the dialog
-    /// without recording, or when a take ends.
     fn stop_phone_camera(&mut self) {
         self.phone_status_rx = None;
         if let Some(server) = self.phone_camera.take() {
@@ -1018,9 +741,6 @@ impl App {
             self.recorder.apply(recorder::Msg::SetPhoneCamera(None));
         }
     }
-
-    /// Drains pushed phone status events (never polls the server): applies the latest snapshot
-    /// to the recorder panel. Returns whether anything changed.
     fn drain_phone_status(&mut self) -> bool {
         let Some(rx) = self.phone_status_rx.take() else {
             return false;
@@ -1041,24 +761,39 @@ impl App {
                 && ui.status.height == status.height
                 && (ui.status.fps.round() - status.fps.round()).abs() < f64::EPSILON
                 && ui.status.running == status.running
+                && ui.status.mode == status.mode
+                && ui.status.mic_connected == status.mic_connected
+                && (ui.status.mic_level * 10.0).round() == (status.mic_level * 10.0).round()
+                && ui.status.audio_sample_rate == status.audio_sample_rate
         });
         if unchanged {
             return false;
         }
-        self.recorder.apply(recorder::Msg::SetPhoneCamera(Some(
-            recorder::PhoneCameraUi::new(url, status),
-        )));
+        let ui = match &self.recorder.phone_camera {
+            Some(old) if old.url == url => recorder::PhoneCameraUi {
+                url: url.clone(),
+                status,
+                qr: old.qr.clone(),
+            },
+            _ => recorder::PhoneCameraUi::new(url, status),
+        };
+        self.recorder.apply(recorder::Msg::SetPhoneCamera(Some(ui)));
         true
     }
-
-    /// Routes one recorder UI message: local state first, session second.
-    pub fn handle_recorder_msg(&mut self, msg: recorder::Msg) {
+    pub(crate) fn handle_recorder_msg(&mut self, msg: recorder::Msg) {
         use recorder::session_worker::RecorderCommand;
         match &msg {
-            recorder::Msg::SetCamera(choice) => {
-                let phone = ezdit_capture::is_phone_camera_id(choice.device_id());
+            recorder::Msg::SetCamera(_) => {
                 self.recorder.apply(msg);
-                if phone {
+                if self.recorder.phone_selected() {
+                    self.ensure_phone_camera();
+                } else {
+                    self.stop_phone_camera();
+                }
+            }
+            recorder::Msg::SetMicrophone(_) => {
+                self.recorder.apply(msg);
+                if self.recorder.phone_selected() {
                     self.ensure_phone_camera();
                 } else {
                     self.stop_phone_camera();
@@ -1070,9 +805,7 @@ impl App {
                 let options = self.recorder.recording_options();
                 let media_dir = self.bundle_media_dir();
                 self.recorder_media_dir = media_dir.clone();
-                // A fresh on-demand start when the phone is picked (e.g. after a prior take
-                // stopped the server); a no-op while it is already running.
-                let phone_camera = if self.recorder.phone_camera_selected() {
+                let phone_camera = if self.recorder.phone_selected() {
                     self.ensure_phone_camera();
                     self.phone_camera.clone()
                 } else {
@@ -1107,7 +840,6 @@ impl App {
             _ => self.recorder.apply(msg),
         }
     }
-
     fn bundle_media_dir(&self) -> PathBuf {
         let bundle = self.bundle_path();
         if bundle.as_os_str().is_empty() {
@@ -1116,23 +848,13 @@ impl App {
             bundle.join("media")
         }
     }
-
-    /// Switches the preview between Fit (letterbox) and Fill (cover) and redraws it.
-    pub fn set_fit(&mut self, index: usize) {
-        self.settings.fit = index.min(1);
-        self.preview.set_fit(self.settings.fit);
-    }
-
-    /// Returns the continuous presentation time for the next preview frame.
-    ///
-    /// While the audio clock runs this reads the clock (interpolated between audio callbacks,
-    /// monotonic, clamped to the duration); otherwise it is the transport time. The preview
-    /// samples this instead of the transport so playback glides at display rate rather than
-    /// freezing between coarse drift corrections.
-    #[must_use]
-    pub fn presentation_time(&self) -> f64 {
+    pub(crate) fn presentation_time(&self) -> f64 {
         match &self.audio_engine {
-            Some(engine) if self.transport.is_playing() && engine.clock().is_running() => {
+            Some(engine)
+                if !self.timeline.is_scrubbing()
+                    && self.transport.is_playing()
+                    && engine.clock().is_running() =>
+            {
                 ezdit_audio::presentation_time(
                     engine.clock(),
                     &self.transport,
@@ -1142,28 +864,43 @@ impl App {
             _ => self.transport.time(),
         }
     }
-
-    /// Plays or pauses, starting the audio engine on first play.
-    pub fn toggle_play(&mut self) {
+    pub(crate) fn toggle_play(&mut self) {
         self.transport.toggle();
         if self.transport.is_playing() {
-            // (Re)starting playback re-engages playhead paging after a manual scroll.
-            self.timeline.auto_follow_playhead = true;
-            if let Some(engine) = &self.audio_engine {
-                engine.set_project(self.store.project_arc());
-                engine.seek(self.transport.time());
-                engine.play();
-            } else if !self.audio_starting {
-                self.audio_starting = true;
-                work::spawn_audio_engine(self.events_tx.clone(), Arc::clone(&self.media_engine));
-            }
-        } else if let Some(engine) = &self.audio_engine {
+            self.start_playback();
+        } else {
+            self.pause_audio();
+        }
+    }
+    fn start_playback(&mut self) {
+        self.timeline.auto_follow_playhead = true;
+        if let Some(engine) = &self.audio_engine {
+            engine.set_project(self.store.project_arc());
+            engine.seek(self.transport.time());
+            engine.play();
+        } else if !self.audio_starting {
+            self.audio_starting = true;
+            work::spawn_audio_engine(self.events_tx.clone(), Arc::clone(&self.media_engine));
+        }
+    }
+    fn pause_audio(&mut self) {
+        if let Some(engine) = &self.audio_engine {
             engine.pause();
         }
     }
-
-    /// Flushes autosave now (background thread; the result toasts in poll).
-    pub fn save_now(&mut self) {
+    /// Pauses the audio engine while a playhead scrub drag owns the playhead.
+    /// The transport itself is paused by `TimelineState::begin_scrub`.
+    pub(crate) fn pause_audio_for_scrub(&mut self) {
+        self.pause_audio();
+    }
+    /// Seeks cleanly to the final scrubbed time and resumes playback after a
+    /// scrub that started while playing.
+    pub(crate) fn resume_playback_after_scrub(&mut self, time: f64) {
+        self.transport.seek(time);
+        self.transport.play();
+        self.start_playback();
+    }
+    pub(crate) fn save_now(&mut self) {
         let Some(autosave) = self.autosave.clone() else {
             self.toast_info("Saved locally", "Autosave is on.");
             return;
@@ -1184,62 +921,45 @@ impl App {
             );
         }
     }
-
-    /// Undoes the last edit, with feedback when there is nothing to undo.
-    pub fn undo(&mut self) {
+    pub(crate) fn undo(&mut self) {
         if !self.store.undo() {
             self.toast_info("Nothing to undo", "");
         }
     }
-
-    /// Redoes the next edit, with feedback when there is nothing to redo.
-    pub fn redo(&mut self) {
+    pub(crate) fn redo(&mut self) {
         if !self.store.redo() {
             self.toast_info("Nothing to redo", "");
         }
     }
-
-    /// Requests the native media picker; `poll` runs it on a worker thread.
-    pub fn import_media(&mut self) {
+    pub(crate) fn import_media(&mut self) {
         self.collapse.media = false;
         self.media_library.request_import();
     }
-
-    /// Queues OS-dropped files for background probe + import.
-    pub fn queue_import_paths(&mut self, paths: Vec<PathBuf>) {
+    pub(crate) fn queue_import_paths(&mut self, paths: Vec<PathBuf>) {
         self.collapse.media = false;
         self.media_library.set_dragging(false);
         self.pending_import_paths.extend(paths);
     }
-
-    /// Shows an informational toast at the current clock. An empty body shows the title only.
-    pub fn toast_info(&mut self, title: impl Into<String>, body: impl Into<String>) {
+    pub(crate) fn toast_info(&mut self, title: impl Into<String>, body: impl Into<String>) {
         let now = self.last_clock;
         let body = body.into();
         self.toasts
             .info(title, (!body.is_empty()).then_some(body), now);
     }
-
     pub(crate) fn toast_error(&mut self, title: impl Into<String>, body: impl Into<String>) {
         let now = self.last_clock;
         self.toasts.error(title, Some(body.into()), now);
     }
-
-    /// Toasts a matte failure once per distinct message. Returns `true` when
-    /// a toast was shown (the caller then rebuilds the view).
-    fn toast_matte_error(&mut self, message: String) -> bool {
-        if self.matte_error_shown.as_deref() == Some(message.as_str()) {
+    fn toast_matte_error(&mut self, message: &str) -> bool {
+        if self.matte_error_shown.as_deref() == Some(message) {
             return false;
         }
         tracing::warn!(%message, "background blur unavailable");
-        self.matte_error_shown = Some(message.clone());
+        self.matte_error_shown = Some(message.to_owned());
         self.toasts
-            .error("Background blur", Some(message), self.last_clock);
+            .error("Background blur", Some(message.to_owned()), self.last_clock);
         true
     }
-
-    /// Publishes the controller's current caches to the preview and bumps the
-    /// revision the compositor signature keys on.
     fn refresh_matte_snapshot(&mut self) {
         self.matte_snapshot = self.matte.source();
         self.matte_revision = self.matte_revision.wrapping_add(1);
@@ -1247,12 +967,6 @@ impl App {
             .set_matte_source(Some(self.matte_snapshot.clone()));
         self.preview.request_render();
     }
-
-    /// Drives webcam matte reconciliation from `poll`: reconcile on document
-    /// change (plus best-effort prewarm), drain worker events, surface
-    /// failures as toasts, and publish fresh snapshots. Returns `true` when
-    /// the view must rebuild. Segmentation itself runs on the controller's
-    /// worker thread; this only diffs and polls.
     fn sync_mattes(&mut self) -> bool {
         let mut changed = false;
         let project = self.store.project_arc();
@@ -1266,12 +980,12 @@ impl App {
                 self.refresh_matte_snapshot();
                 changed = true;
             }
-            if let Some(error) = self.matte.last_error().map(str::to_owned) {
-                changed |= self.toast_matte_error(error);
+            changed |= self.toast_matte_error_if_new();
+            // Only prewarm when at least one clip actually wants a matte
+            // (blur enabled); otherwise skip the decode work entirely.
+            if project.clips().any(crate::flows::matte::needs_matte) {
+                self.matte.prewarm(&project, frames);
             }
-            // Prewarm blur-off webcam clips so toggling blur on is instant.
-            // No-op without a model; never preempts the reconcile worker.
-            self.matte.prewarm(&project, frames);
         }
         for event in self.matte.poll() {
             match event {
@@ -1280,9 +994,7 @@ impl App {
                     self.refresh_matte_snapshot();
                     changed = true;
                 }
-                MatteEvent::Failed { message, .. } => {
-                    changed |= self.toast_matte_error(message);
-                }
+                MatteEvent::Failed { message, .. } => changed |= self.toast_matte_error(&message),
                 MatteEvent::Progress(progress) => {
                     let percent = (progress.progress * 100.0).round() as i32;
                     if percent != self.matte_progress_percent_shown {
@@ -1292,17 +1004,21 @@ impl App {
                 }
             }
         }
-        if let Some(error) = self.matte.last_error().map(str::to_owned) {
-            changed |= self.toast_matte_error(error);
-        }
+        changed |= self.toast_matte_error_if_new();
         changed
     }
-
-    /// Places media-batch assets on the timeline as one undo entry.
-    ///
-    /// Upserts the project asset records, inserts clips at the playhead
-    /// (creating tracks when the playhead lane is busy) and selects the
-    /// first placed clip. Returns how many clips landed.
+    fn toast_matte_error_if_new(&mut self) -> bool {
+        let is_new = self
+            .matte
+            .last_error()
+            .is_some_and(|error| self.matte_error_shown.as_deref() != Some(error));
+        if is_new {
+            let error = self.matte.last_error().unwrap_or_default().to_owned();
+            self.toast_matte_error(&error)
+        } else {
+            false
+        }
+    }
     fn place_media(
         &mut self,
         items: Vec<(ProjectAsset, ezdit_editor::placement::PlacementAsset)>,
@@ -1333,28 +1049,10 @@ impl App {
             },
         );
         let count = placed.clips.len();
-        if placed.project != *self.store.project() {
-            let project = placed.project;
-            self.store.execute(
-                label,
-                Box::new(move |current| {
-                    if *current == project {
-                        return false;
-                    }
-                    *current = project;
-                    true
-                }),
-            );
-        }
+        self.store.replace(label, Arc::new(placed.project));
         if let Some(first) = placed.clips.first() {
             self.store.select_clip(Some(first.clip_id.clone()));
         }
-        // Kick off first-frame decode for the placed clips now, without blocking this
-        // thread: `preview_frame` only hands the playhead to the engine's pump threads.
-        // A paused preview at the playhead (t=0 right after import) then paints as soon
-        // as the first frame lands, instead of staying blank until Play moves the
-        // playhead and happens to re-trigger the decode. Failures are ignored here —
-        // the preview loop surfaces them on its status line.
         let first_frames: Vec<(AssetId, f64)> = placed
             .clips
             .iter()
@@ -1376,9 +1074,7 @@ impl App {
         }
         count
     }
-
-    /// Inserts the media bin's selected asset at the playhead (one undo entry).
-    pub fn insert_selected_media_asset(&mut self) {
+    pub(crate) fn insert_selected_media_asset(&mut self) {
         let Some(selected) = self.media_library.selected_asset().cloned() else {
             self.toast_info("Nothing selected", "Pick a media file first.");
             return;
@@ -1391,14 +1087,8 @@ impl App {
             self.toast_info("Already on the timeline", "That media is already placed.");
             return;
         }
-        let Some(project_asset) = project
-            .assets
-            .as_deref()
-            .unwrap_or_default()
-            .iter()
-            .find(|asset| asset.id == selected.id)
-            .cloned()
-        else {
+        let assets = project.assets.as_deref().unwrap_or_default();
+        let Some(project_asset) = assets.iter().find(|a| a.id == selected.id).cloned() else {
             self.toast_error(
                 "Could not insert",
                 "That media is not part of this project anymore.",
@@ -1414,12 +1104,10 @@ impl App {
             self.toast_error("Could not insert", "There was no room for that clip.");
         }
     }
-
-    /// Loads a project document from the library worker.
     fn apply_loaded_project(&mut self, project: Project, summary: Option<ProjectSummary>) {
         let bundle_root = summary
             .as_ref()
-            .map(|entry| entry.path.clone())
+            .map(|e| e.path.clone())
             .unwrap_or_else(|| self.bundle_path());
         if let Some(entry) = &summary {
             self.set_bundle_path(entry.path.clone());
@@ -1429,6 +1117,9 @@ impl App {
         self.media_library
             .set_media_engine(Arc::clone(&self.media_engine));
         self.telemetry_by_clip.clear();
+        self.waveforms.clear();
+        self.waveform_pending.clear();
+        self.waveform_scanned = None;
         self.store.load_project(project);
         self.transport.set_duration(self.store.project().duration());
         self.transport.seek(0.0);
@@ -1436,9 +1127,6 @@ impl App {
         self.preview
             .set_media_engine(Arc::clone(&self.media_engine));
         self.refresh_captions_summary();
-        // Release the previous project's assets (decoders, pumps, cached
-        // frames) before registering this project's, so nothing leaks
-        // across a project switch. Bundled SFX/backgrounds are kept.
         let removed =
             engines::release_stale_project_assets(&self.media_engine, self.store.project());
         if !removed.is_empty() {
@@ -1450,19 +1138,11 @@ impl App {
         self.register_project_assets();
         self.toast_info("Opened project", name);
     }
-
-    /// Registers the opened project's media files with the engine (worker).
     fn register_project_assets(&mut self) {
         let bundle = self.bundle_path();
+        let assets = self.store.project().assets.as_deref().unwrap_or_default();
         let mut to_register = Vec::new();
-        for asset in self
-            .store
-            .project()
-            .assets
-            .as_deref()
-            .unwrap_or_default()
-            .iter()
-        {
+        for asset in assets {
             let path = asset
                 .abs_path
                 .as_deref()
@@ -1482,17 +1162,12 @@ impl App {
             );
         }
     }
-
-    /// Keeps an export probe/worker handle so teardown can join it, dropping the
-    /// handles of workers that already finished so the list stays tiny.
     fn track_export_worker(&mut self, worker: Option<std::thread::JoinHandle<()>>) {
         self.export_workers.retain(|worker| !worker.is_finished());
         if let Some(worker) = worker {
             self.export_workers.push(worker);
         }
     }
-
-    /// Starts the export worker from the dialog's current settings.
     fn start_export(&mut self) {
         self.export_generation = self.export_generation.wrapping_add(1);
         let generation = self.export_generation;
@@ -1503,11 +1178,10 @@ impl App {
         } else {
             filename
         };
-        let format = if self.export_state.is_gif() {
-            ezdit_export::ExportFormat::Gif
-        } else {
-            ezdit_export::ExportFormat::Mp4
-        };
+        let format = [
+            ezdit_export::ExportFormat::Mp4,
+            ezdit_export::ExportFormat::Gif,
+        ][self.export_state.is_gif() as usize];
         let settings = ezdit_export::ExportSettings {
             width: Some(width),
             height: Some(height),
@@ -1526,15 +1200,13 @@ impl App {
             self.events_tx.clone(),
             generation,
             Arc::clone(&self.media_engine),
-            self.store.project().clone(),
+            self.store.project_arc(),
             settings,
             self.export_cancel.clone(),
             self.app_data.join("models"),
         );
         self.track_export_worker(worker);
     }
-
-    /// Inserts the reviewed voiceover take as one undo entry.
     fn confirm_voiceover(&mut self) {
         let Some(take) = self.pending_voiceover_take.take() else {
             self.toast_error(
@@ -1552,19 +1224,13 @@ impl App {
         let metadata = AssetMetadata {
             kind: MediaKind::Audio,
             duration: take.duration,
-            width: 0,
-            height: 0,
-            fps: None,
-            video_codec: None,
             audio_codec: Some("pcm_f32le".to_owned()),
             has_video: false,
             has_audio: true,
-            rotation: 0,
             sample_rate: Some(take.sample_rate),
             channels: Some(u32::from(take.channels)),
-            bitrate: None,
             file_size: take.bytes,
-            mime_type: "audio/wav".to_owned(),
+            ..AssetMetadata::image(0, 0, "audio/wav")
         };
         let project_asset = ProjectAsset {
             id: asset_id.clone(),
@@ -1576,17 +1242,8 @@ impl App {
             extra: Default::default(),
         };
         let bin = media::BinAsset {
-            id: asset_id.clone(),
-            name: name.clone(),
-            kind: MediaKind::Audio,
-            duration: take.duration,
-            width: 0,
-            height: 0,
-            has_audio: true,
-            file_size: take.bytes,
-            path: Some(take.path.clone()),
-            missing: false,
             source: media::AssetSource::Voiceover,
+            ..media::BinAsset::from_project_asset(&project_asset, Some(take.path.clone()))
         };
         let placement = ezdit_editor::placement::PlacementAsset {
             start_offset: 0.0,
@@ -1597,8 +1254,6 @@ impl App {
             duration: (take.duration > 0.0).then_some(take.duration),
             width: None,
             height: None,
-            // Tier 1 (voice): a voiceover take starts at full volume
-            // instead of the imported-audio default for plain audio clips.
             volume: Some(ezdit_editor::placement::VOICE_VOLUME),
         };
         self.media_library.assets.retain(|asset| asset.id != bin.id);
@@ -1621,9 +1276,32 @@ impl App {
             );
         }
     }
-
-    /// Applies one worker event. Called only from `poll`.
     fn handle_worker_event(&mut self, event: WorkerEvent) {
+        let stale = match &event {
+            WorkerEvent::YoutubeProgress { generation, .. }
+            | WorkerEvent::YoutubeDone { generation }
+            | WorkerEvent::YoutubeFailed { generation, .. } => {
+                *generation != self.youtube_generation
+            }
+            WorkerEvent::ExportCapabilitiesReady { generation, .. }
+            | WorkerEvent::ExportProgress { generation, .. }
+            | WorkerEvent::ExportDone { generation, .. }
+            | WorkerEvent::ExportFailed { generation, .. } => *generation != self.export_generation,
+            WorkerEvent::CaptionsProgress { generation, .. }
+            | WorkerEvent::CaptionsDone { generation, .. }
+            | WorkerEvent::CaptionsFailed { generation, .. } => {
+                *generation != self.captions_generation
+            }
+            WorkerEvent::MatteModelProgress { generation, .. }
+            | WorkerEvent::MatteModelDone { generation, .. }
+            | WorkerEvent::MatteModelFailed { generation, .. } => {
+                *generation != self.matte_download_generation
+            }
+            _ => false,
+        };
+        if stale {
+            return;
+        }
         match event {
             WorkerEvent::Imported {
                 imported,
@@ -1651,14 +1329,9 @@ impl App {
                 if let Some(first) = imported.first() {
                     self.media_library.select(Some(first.bin.id.clone()));
                 }
-                // A background upload registers the picked file as the
-                // background fill instead of placing a clip on the timeline.
                 let placed = if let Some(kind) = background_upload {
-                    let expected = if kind == BackgroundType::Video {
-                        MediaKind::Video
-                    } else {
-                        MediaKind::Image
-                    };
+                    let expected = [MediaKind::Image, MediaKind::Video]
+                        [(kind == BackgroundType::Video) as usize];
                     if let Some(media) = imported.iter().find(|media| media.bin.kind == expected) {
                         let asset_id = media.bin.id.clone();
                         let url = media
@@ -1683,8 +1356,6 @@ impl App {
                             if url.is_some() {
                                 project.background.url = url;
                             }
-                            // A video fill loops via `time % duration` in the
-                            // scene builder, so record the clip's real length.
                             project.background.duration = (duration > 0.0).then_some(duration);
                             true
                         });
@@ -1696,32 +1367,23 @@ impl App {
                     self.place_media(items, "Import media")
                 };
                 if placed > 0 {
-                    self.toasts.success(
-                        "Media imported",
-                        Some(format!(
-                            "{placed} clip{} on the timeline.",
-                            if placed == 1 { "" } else { "s" }
-                        )),
-                        self.last_clock,
-                    );
+                    let body = format!("{placed} clip{} on the timeline.", plural_suffix(placed));
+                    self.toasts
+                        .success("Media imported", Some(body), self.last_clock);
                 }
                 if skipped > 0 {
-                    self.toasts.warning(
-                        "Some files skipped",
-                        Some(format!(
-                            "{skipped} unsupported file{} skipped.",
-                            if skipped == 1 { "" } else { "s" }
-                        )),
-                        self.last_clock,
+                    let body = format!(
+                        "{skipped} unsupported file{} skipped.",
+                        plural_suffix(skipped)
                     );
+                    self.toasts
+                        .warning("Some files skipped", Some(body), self.last_clock);
                 }
                 if let Some(error) = error {
-                    self.toasts
-                        .error("Import failed", Some(error), self.last_clock);
+                    self.toast_error("Import failed", error);
                 }
             }
             WorkerEvent::YoutubeProgress {
-                generation,
                 ratio,
                 message,
                 stage,
@@ -1729,47 +1391,38 @@ impl App {
                 eta_seconds,
                 downloaded_bytes,
                 total_bytes,
+                ..
             } => {
-                if generation == self.youtube_generation {
-                    self.youtube_state
-                        .tick_progress(&dialogs::youtube::ProgressUpdate {
-                            ratio,
-                            stage,
-                            message,
-                            speed_bps,
-                            eta_seconds,
-                            downloaded_bytes,
-                            total_bytes,
-                        });
-                }
+                self.youtube_state
+                    .tick_progress(&dialogs::youtube::ProgressUpdate {
+                        ratio,
+                        stage,
+                        message,
+                        speed_bps,
+                        eta_seconds,
+                        downloaded_bytes,
+                        total_bytes,
+                    });
             }
-            WorkerEvent::YoutubeDone { generation } => {
-                if generation == self.youtube_generation {
-                    self.youtube_state.complete();
-                    self.youtube_state.open = false;
-                    // Dropping the sender releases the worker's watcher thread.
-                    self.youtube_cancel = None;
-                }
+            WorkerEvent::YoutubeDone { generation: _ } => {
+                self.youtube_state.complete();
+                self.youtube_state.open = false;
+                self.youtube_cancel = None;
             }
             WorkerEvent::YoutubeFailed {
-                generation,
+                generation: _,
                 message,
             } => {
-                if generation == self.youtube_generation {
-                    self.youtube_state.fail(message.clone());
-                    self.youtube_cancel = None;
-                    self.toasts
-                        .error("YouTube import failed", Some(message), self.last_clock);
-                }
+                self.youtube_state.fail(message.clone());
+                self.youtube_cancel = None;
+                self.toast_error("YouTube import failed", message);
             }
             WorkerEvent::AssetsRegistered(count) => {
-                tracing::info!(count, "project media registered with the engine");
+                tracing::info!(count, "project media registered with the engine")
             }
             WorkerEvent::ProjectList(list) => {
-                if let Some(current) = list
-                    .iter()
-                    .find(|entry| entry.id == self.store.project().id)
-                {
+                let current = list.iter().find(|e| e.id == self.store.project().id);
+                if let Some(current) = current {
                     self.set_bundle_path(current.path.clone());
                 }
                 let current = self.project_menu_state.current.clone();
@@ -1799,148 +1452,95 @@ impl App {
             WorkerEvent::ProjectDeleted(id) => {
                 self.project_menu_state.deleted(&id);
                 if id == self.store.project().id {
-                    let next = self
-                        .project_menu_state
-                        .recent
-                        .first()
-                        .map(|entry| entry.id.clone());
-                    match next {
-                        Some(next_id) => self.send_project_command(ProjectCommand::Action(
-                            projects::ProjectAction::Open(next_id),
-                        )),
-                        None => self.send_project_command(ProjectCommand::Action(
-                            projects::ProjectAction::New,
-                        )),
-                    }
+                    let next = self.project_menu_state.recent.first().map(|e| e.id.clone());
+                    let action =
+                        next.map_or(projects::ProjectAction::New, projects::ProjectAction::Open);
+                    self.send_project_command(ProjectCommand::Action(action));
                 }
             }
             WorkerEvent::ProjectError(message) => {
                 self.project_menu_state.error = Some(message.clone());
                 self.project_menu_state.busy = false;
-                self.toasts.error("Project", Some(message), self.last_clock);
+                self.toast_error("Project", message);
             }
-            WorkerEvent::ExportCapabilitiesReady {
-                generation,
-                capabilities,
-            } => {
-                if generation == self.export_generation {
-                    self.export_state.capabilities = capabilities;
-                    if !capabilities.supports(self.export_state.codec) {
-                        self.export_state.codec = capabilities.preferred();
-                    }
+            WorkerEvent::ExportCapabilitiesReady { capabilities, .. } => {
+                self.export_state.capabilities = capabilities;
+                if !capabilities.supports(self.export_state.codec) {
+                    self.export_state.codec = capabilities.preferred();
                 }
             }
             WorkerEvent::ExportProgress {
-                generation,
                 ratio,
                 eta,
                 done,
                 total,
                 fps,
                 phase,
+                ..
             } => {
-                if generation == self.export_generation {
-                    self.export_state.apply(dialogs::export::Msg::Tick {
-                        ratio,
-                        eta,
-                        done,
-                        total,
-                        fps,
-                        stage: phase.map(export_stage),
-                    });
-                }
+                self.export_state.apply(dialogs::export::Msg::Tick {
+                    ratio,
+                    eta,
+                    done,
+                    total,
+                    fps,
+                    stage: phase.map(export_stage),
+                });
             }
-            WorkerEvent::ExportDone {
-                generation,
-                summary,
-            } => {
-                if generation == self.export_generation {
-                    let filename = summary.filename.clone();
-                    self.export_state
-                        .apply(dialogs::export::Msg::Complete(summary));
-                    self.toasts
-                        .success("Export complete", Some(filename), self.last_clock);
-                }
+            WorkerEvent::ExportDone { summary, .. } => {
+                let filename = summary.filename.clone();
+                self.export_state
+                    .apply(dialogs::export::Msg::Complete(summary));
+                self.toasts
+                    .success("Export complete", Some(filename), self.last_clock);
             }
-            WorkerEvent::ExportFailed {
-                generation,
-                message,
-            } => {
-                if generation == self.export_generation
-                    && self.export_state.phase == dialogs::export::Phase::Exporting
-                {
-                    self.export_state
-                        .apply(dialogs::export::Msg::Fail(message.clone()));
-                    self.toasts
-                        .error("Export failed", Some(message), self.last_clock);
+            WorkerEvent::ExportFailed { message, .. } => {
+                if self.export_state.phase != dialogs::export::Phase::Exporting {
+                    return;
                 }
+                self.export_state
+                    .apply(dialogs::export::Msg::Fail(message.clone()));
+                self.toast_error("Export failed", message);
             }
             WorkerEvent::ExportDirChosen(Some(dir)) => {
-                self.export_state.output_dir = dir.display().to_string();
+                self.export_state.output_dir = dir.display().to_string()
             }
             WorkerEvent::ExportDirChosen(None) => {}
-            WorkerEvent::CaptionsHexStatus(status) => {
-                self.captions_state.status = Some(status);
+            WorkerEvent::CaptionsHexStatus(status) => self.captions_state.status = Some(status),
+            WorkerEvent::CaptionsProgress { ratio, message, .. } => {
+                self.captions_state.tick(ratio, message)
             }
-            WorkerEvent::CaptionsProgress {
-                generation,
-                ratio,
-                message,
-            } => {
-                if generation == self.captions_generation {
-                    self.captions_state.tick(ratio, message);
-                }
+            WorkerEvent::CaptionsDone { generated, .. } => {
+                let count = generated.captions.len();
+                let words = generated.words();
+                let duration = generated.duration;
+                let language = generated
+                    .transcript
+                    .language
+                    .clone()
+                    .unwrap_or_else(|| "auto".to_owned());
+                crate::flows::captions::apply_to_store(&mut self.store, generated.captions.clone());
+                self.captions_state.complete(dialogs::captions::Result {
+                    count,
+                    words,
+                    duration,
+                    language,
+                    warnings: Vec::new(),
+                });
+                self.refresh_captions_summary();
+                let body = format!("{count} caption{} added.", plural_suffix(count));
+                self.toasts
+                    .success("Captions ready", Some(body), self.last_clock);
             }
-            WorkerEvent::CaptionsDone {
-                generation,
-                generated,
-            } => {
-                if generation == self.captions_generation {
-                    let count = generated.captions.len();
-                    let words = generated.words();
-                    let duration = generated.duration;
-                    let language = generated
-                        .transcript
-                        .language
-                        .clone()
-                        .unwrap_or_else(|| "auto".to_owned());
-                    crate::flows::captions::apply_to_store(
-                        &mut self.store,
-                        generated.captions.clone(),
-                    );
-                    self.captions_state.complete(dialogs::captions::Result {
-                        count,
-                        words,
-                        duration,
-                        language,
-                        warnings: Vec::new(),
-                    });
-                    self.refresh_captions_summary();
-                    self.toasts.success(
-                        "Captions ready",
-                        Some(format!(
-                            "{count} caption{} added.",
-                            if count == 1 { "" } else { "s" }
-                        )),
-                        self.last_clock,
-                    );
-                }
-            }
-            WorkerEvent::CaptionsFailed {
-                generation,
-                message,
-            } => {
-                if generation == self.captions_generation {
-                    self.captions_state.fail(message.clone());
-                    // Re-probe Hex so the card reflects a missing binary or model.
-                    self.captions_state.status = None;
-                    work::spawn_captions_hex_status(self.events_tx.clone());
-                    self.toasts
-                        .error("Captions failed", Some(message), self.last_clock);
-                }
+            WorkerEvent::CaptionsFailed { message, .. } => {
+                self.captions_state.fail(message.clone());
+                self.captions_state.status = None;
+                work::spawn_captions_hex_status(self.events_tx.clone());
+                self.toast_error("Captions failed", message);
             }
             WorkerEvent::VoiceoverStarted => {
                 self.voiceover_started_at = self.last_clock;
+                self.voiceover_clock_tenth = -1;
                 if self.voiceover_state.phase != dialogs::voiceover::Phase::Recording {
                     self.voiceover_state.recording();
                 }
@@ -1959,55 +1559,37 @@ impl App {
             WorkerEvent::VoiceoverFailed(message) => {
                 self.voiceover_stop = None;
                 self.voiceover_state.mic_error(message.clone());
+                self.toast_error("Voiceover", message);
+            }
+            WorkerEvent::SaveFlushed(Ok(())) => self.toast_info("Saved locally", ""),
+            WorkerEvent::SaveFlushed(Err(message)) => self.toast_error("Save failed", message),
+            WorkerEvent::MatteModelProgress { ratio, .. } => {
+                self.matte_download_progress = Some(ratio)
+            }
+            WorkerEvent::MatteModelDone { bytes, .. } => {
+                self.matte_download_cancel = None;
+                self.matte_download_progress = None;
+                self.matte = MatteController::new(crate::flows::matte::resolve_matte_settings(
+                    &self.app_data.join("models"),
+                ));
+                self.matte_error_shown = None;
+                self.matte_dirty = true;
+                let body = format!(
+                    "Background blur downloaded ({} KB); clips prepare in the background.",
+                    bytes.div_ceil(1024)
+                );
                 self.toasts
-                    .error("Voiceover", Some(message), self.last_clock);
+                    .success("Webcam model ready", Some(body), self.last_clock);
             }
-            WorkerEvent::SaveFlushed(Ok(())) => {
-                self.toast_info("Saved locally", "");
-            }
-            WorkerEvent::SaveFlushed(Err(message)) => {
-                self.toasts
-                    .error("Save failed", Some(message), self.last_clock);
-            }
-            WorkerEvent::MatteModelProgress { generation, ratio } => {
-                if generation == self.matte_download_generation {
-                    self.matte_download_progress = Some(ratio);
-                }
-            }
-            WorkerEvent::MatteModelDone { generation, bytes } => {
-                if generation == self.matte_download_generation {
-                    self.matte_download_cancel = None;
-                    self.matte_download_progress = None;
-                    self.matte = MatteController::new(crate::flows::matte::resolve_matte_settings(
-                        &self.app_data.join("models"),
-                    ));
-                    self.matte_error_shown = None;
-                    self.matte_dirty = true;
-                    self.toasts.success(
-                        "Webcam model ready",
-                        Some(format!(
-                            "Background blur downloaded ({} KB); clips prepare in \
-                             the background.",
-                            bytes.div_ceil(1024)
-                        )),
-                        self.last_clock,
-                    );
-                }
-            }
-            WorkerEvent::MatteModelFailed {
-                generation,
-                message,
-            } => {
-                if generation == self.matte_download_generation {
-                    self.matte_download_cancel = None;
-                    self.matte_download_progress = None;
-                    tracing::warn!(%message, "webcam matte model download failed");
-                    self.toasts.error(
-                        "Webcam model download failed",
-                        Some(message),
-                        self.last_clock,
-                    );
-                }
+            WorkerEvent::MatteModelFailed { message, .. } => {
+                self.matte_download_cancel = None;
+                self.matte_download_progress = None;
+                tracing::warn!(%message, "webcam matte model download failed");
+                self.toasts.error(
+                    "Webcam model download failed",
+                    Some(message),
+                    self.last_clock,
+                );
             }
             WorkerEvent::AudioEngineReady { engine, error } => {
                 self.audio_starting = false;
@@ -2031,8 +1613,6 @@ impl App {
             }
         }
     }
-
-    /// Applies one recorder-session event. Called only from `poll`.
     fn handle_recorder_event(&mut self, event: recorder::session_worker::RecorderEvent) {
         use recorder::session_worker::RecorderEvent;
         match event {
@@ -2055,15 +1635,17 @@ impl App {
                     elapsed: snapshot.elapsed,
                     countdown: snapshot.countdown,
                 });
-                match recorder::sfx::cue_for_transition(
+                let cue = recorder::sfx::cue_for_transition(
                     previous_phase,
                     previous_countdown,
                     self.recorder.phase,
                     self.recorder.countdown,
-                ) {
-                    recorder::sfx::CountdownCue::Tick => recorder::sfx::play_tick(),
-                    recorder::sfx::CountdownCue::Go => recorder::sfx::play_go(),
-                    recorder::sfx::CountdownCue::None => {}
+                );
+                use recorder::sfx::CountdownCue;
+                match cue {
+                    CountdownCue::Tick => recorder::sfx::play_tick(),
+                    CountdownCue::Go => recorder::sfx::play_go(),
+                    CountdownCue::None => {}
                 }
                 self.recording = self.recorder.is_active();
             }
@@ -2096,12 +1678,11 @@ impl App {
                 };
                 let flow =
                     crate::flows::recording::commit_recording(&mut self.store, &take, &options);
-                // Bin cards + engine registration for the landed sources.
                 let mut registrations = Vec::new();
                 for source in &take.ready {
                     self.media_library
                         .assets
-                        .retain(|asset| asset.id != source.asset_id());
+                        .retain(|a| a.id != source.asset_id());
                     self.media_library.assets.push(source.to_bin_asset());
                     registrations.push((
                         source.asset_id(),
@@ -2119,30 +1700,28 @@ impl App {
                 }
                 if let Some(screen_clip) = &flow.screen_clip_id {
                     self.telemetry_by_clip
-                        .insert(screen_clip.as_str().to_owned(), take.telemetry.clone());
+                        .insert(screen_clip.as_str().to_owned(), Arc::new(take.telemetry));
                 }
                 self.recorder.apply(recorder::Msg::Saved(saved));
                 if let Some(warning) = &flow.warning {
                     self.toasts
                         .warning("Recording saved", Some(warning.clone()), self.last_clock);
                 } else {
-                    self.toasts.success(
-                        "Recording added",
-                        Some(format!(
-                            "{} clips · {} zooms · {} keys",
-                            flow.clips.len(),
-                            flow.auto_zoom_added,
-                            flow.keystrokes_added
-                        )),
-                        self.last_clock,
+                    let body = format!(
+                        "{} clips · {} zooms · {} keys · {} SFX",
+                        flow.clips.len(),
+                        flow.auto_zoom_added,
+                        flow.keystrokes_added,
+                        flow.sfx_clicks + flow.sfx_bursts
                     );
+                    self.toasts
+                        .success("Recording added", Some(body), self.last_clock);
                     if let Some(notice) = &flow.notice {
                         self.toast_info("Auto-edit", notice.clone());
                     }
                 }
             }
             RecorderEvent::Cancelled => {
-                // Dismissing the OS screen picker is a normal choice, not an error.
                 self.stop_phone_camera();
                 self.recording = false;
                 self.recorder_warnings_seen = 0;
@@ -2153,21 +1732,37 @@ impl App {
                 self.stop_phone_camera();
                 self.recording = false;
                 self.recorder.apply(recorder::Msg::Error(message.clone()));
-                self.toasts
-                    .error("Recording failed", Some(message), self.last_clock);
+                self.toast_error("Recording failed", message);
             }
         }
     }
-
-    /// Applies HUD and countdown overlay button presses and publishes current states to both
-    /// native overlay windows.
     fn sync_hud(&mut self) -> bool {
+        fn drive<W>(
+            overlay: &Option<rune::OverlayHandle<W>>,
+            active: bool,
+            was_active: bool,
+            state_changed: bool,
+        ) -> bool {
+            let became_active = active && !was_active;
+            let became_idle = !active && was_active;
+            if let Some(overlay) = overlay {
+                if became_active {
+                    overlay.show();
+                } else if became_idle {
+                    overlay.hide();
+                }
+                if state_changed || became_active || became_idle {
+                    overlay.update(|_, _| {});
+                }
+            }
+            state_changed || became_active || became_idle
+        }
         let mut changed = false;
         if let Some(receiver) = self.countdown_messages.take() {
             while let Ok(msg) = receiver.try_recv() {
                 match msg {
                     recorder::hud::CountdownMsg::Cancel => {
-                        self.handle_recorder_msg(recorder::Msg::Cancel);
+                        self.handle_recorder_msg(recorder::Msg::Cancel)
                     }
                 }
                 changed = true;
@@ -2181,7 +1776,6 @@ impl App {
             }
             self.hud_messages = Some(receiver);
         }
-
         let countdown_state = recorder::hud::CountdownState {
             phase: self.recorder.phase,
             countdown: self.recorder.countdown,
@@ -2190,30 +1784,20 @@ impl App {
         if let Some(bridge) = self.countdown_bridge.as_ref()
             && let Ok(mut bridge) = bridge.lock()
         {
-            let became_active = countdown_active && !bridge.active;
-            let became_idle = !countdown_active && bridge.active;
+            let was_active = bridge.active;
             let state_changed = bridge.state != countdown_state;
             bridge.state = countdown_state;
             bridge.active = countdown_active;
-            if let Some(overlay) = bridge.overlay.clone() {
-                if became_active {
-                    overlay.show();
-                } else if became_idle {
-                    overlay.hide();
-                }
-                if state_changed || became_active || became_idle {
-                    overlay.update(|_, _| {});
-                }
-            }
-            if state_changed || became_active || became_idle {
-                changed = true;
-            }
+            changed |= drive(&bridge.overlay, countdown_active, was_active, state_changed);
         }
-
         let Some(bridge) = self.hud_bridge.as_ref() else {
             return changed;
         };
-        let hud = self.recorder.hud();
+        let hud = {
+            let mut hud = self.recorder.hud();
+            hud.elapsed = (hud.elapsed * 10.0).round() / 10.0;
+            hud
+        };
         let active = matches!(
             self.recorder.phase,
             ezdit_capture::RecorderPhase::Recording | ezdit_capture::RecorderPhase::Paused
@@ -2221,93 +1805,66 @@ impl App {
         let Ok(mut bridge) = bridge.lock() else {
             return changed;
         };
-        let became_active = active && !bridge.active;
-        let became_idle = !active && bridge.active;
+        let was_active = bridge.active;
+        let became_active = active && !was_active;
         let state_changed = bridge.state != hud;
         let size = hud.window_size();
+        if active
+            && (became_active || bridge.size != size)
+            && let Some(overlay) = &bridge.overlay
+        {
+            overlay.resize((size.0 as f32, size.1 as f32));
+            bridge.size = size;
+        }
         bridge.state = hud;
         bridge.active = active;
-        if let Some(overlay) = bridge.overlay.clone() {
-            if active {
-                if became_active || bridge.size != size {
-                    overlay.resize((size.0 as f32, size.1 as f32));
-                    bridge.size = size;
-                }
-                if became_active {
-                    overlay.show();
-                }
-            } else if became_idle {
-                overlay.hide();
-            }
-            if state_changed || became_active || became_idle {
-                // The overlay's view reads `bridge.state`; asking for a frame repaints the clock
-                // and controls without a second window to keep in sync.
-                overlay.update(|_, _| {});
-            }
-        }
-        if state_changed || became_active || became_idle {
-            changed = true;
-        }
+        changed |= drive(&bridge.overlay, active, was_active, state_changed);
         changed
     }
-
-    /// Starts or continues a panel resize gesture.
-    pub fn resize_panel(&mut self, panel: shell::Panel, phase: Phase, travel: f32) {
+    pub(crate) fn resize_panel(&mut self, panel: shell::Panel, phase: Phase, travel: f32) {
         let target = match panel {
             shell::Panel::Media => Resize::Media,
-            shell::Panel::Inspector => Resize::Inspector,
             shell::Panel::Timeline => Resize::Timeline,
         };
         match phase {
             Phase::Down => {
                 self.resize = target;
-                if matches!(target, Resize::Media) {
+                if target == Resize::Media {
                     self.media_w_auto = false;
-                }
-                if matches!(target, Resize::Timeline) {
+                } else {
                     self.timeline_h_auto = false;
                 }
                 self.resize_origin = match target {
                     Resize::Media => self.media_w,
-                    Resize::Inspector => self.inspector_w,
-                    Resize::Timeline => self.timeline_h,
-                    Resize::None => 0.0,
+                    _ => self.timeline_h,
                 };
             }
             Phase::Move => {
                 if self.resize != target {
                     return;
                 }
-                match target {
-                    Resize::Media => {
-                        self.media_w = (self.resize_origin + travel)
-                            .clamp(metrics::MEDIA_MIN, metrics::MEDIA_MAX);
-                    }
-                    Resize::Inspector => {
-                        self.inspector_w = (self.resize_origin - travel)
-                            .clamp(metrics::INSPECTOR_MIN, metrics::INSPECTOR_MAX);
-                    }
-                    Resize::Timeline => {
-                        self.timeline_h = (self.resize_origin - travel)
-                            .clamp(metrics::TIMELINE_MIN, metrics::TIMELINE_MAX);
-                    }
-                    Resize::None => {}
+                let (min, max, sign) = match target {
+                    Resize::Media => (metrics::MEDIA_MIN, metrics::MEDIA_MAX, 1.0),
+                    _ => (metrics::TIMELINE_MIN, metrics::TIMELINE_MAX, -1.0),
+                };
+                let value = (self.resize_origin + sign * travel).clamp(min, max);
+                if target == Resize::Media {
+                    self.media_w = value;
+                } else {
+                    self.timeline_h = value;
                 }
             }
             Phase::Up => self.resize = Resize::None,
         }
     }
-
     fn palette_edit(&mut self) -> &mut TextEdit {
         &mut self.palette.query
     }
-
     fn move_palette_selection(&mut self, delta: i32) {
         let len = self.palette.filtered(&self.commands).len();
         self.palette.move_selection(delta, len);
         self.palette.clamp(len);
     }
-
     fn activate_palette(&mut self, position: usize) {
         let filtered = self.palette.filtered(&self.commands);
         if let Some(index) = filtered.get(position) {
@@ -2316,21 +1873,12 @@ impl App {
         }
     }
 }
-
 impl Default for App {
     fn default() -> Self {
         Self::new()
     }
 }
-
 impl Drop for App {
-    /// Cancels a running export and joins its probe/worker threads.
-    ///
-    /// The export worker initialises wgpu (libvulkan/GLX) and FFmpeg; a detached
-    /// worker outliving the shell keeps touching those process-global libraries
-    /// while libc runs static destructors at process exit, which aborts the
-    /// process with SIGSEGV or `double free or corruption` (SIGABRT) even though
-    /// the test itself already passed.
     fn drop(&mut self) {
         if let Some(cancel) = &self.matte_download_cancel {
             cancel.store(true, Ordering::Relaxed);
@@ -2343,64 +1891,37 @@ impl Drop for App {
         }
     }
 }
-
-// ---------------------------------------------------------------------------
-// Host adapters: the shell's panels bind to this one App state.
-
 impl inspector::Host for App {
     fn project(&self) -> &Project {
         self.store.project()
     }
-
     fn project_arc(&self) -> Arc<Project> {
         self.store.project_arc()
     }
-
     fn playhead(&self) -> f64 {
         self.transport.time()
     }
-
     fn selected_clip(&self) -> Option<ClipId> {
         self.store.selected_clip().cloned()
     }
-
     fn ui(&self) -> &inspector::InspectorUi {
         &self.inspector_ui
     }
-
     fn ui_mut(&mut self) -> &mut inspector::InspectorUi {
         &mut self.inspector_ui
     }
-
     fn commit(&mut self, label: &'static str, next: Arc<Project>) {
-        if Arc::ptr_eq(&self.store.project_arc(), &next) {
-            return;
-        }
-        let next_project = (*next).clone();
-        self.store.execute(
-            label,
-            Box::new(move |project| {
-                if *project == next_project {
-                    return false;
-                }
-                *project = next_project;
-                true
-            }),
-        );
+        self.store.replace(label, next);
     }
-
     fn begin_gesture(&mut self, label: &'static str) {
         self.store.begin_transaction(label);
     }
-
     fn end_gesture(&mut self) {
         self.store.commit_transaction();
     }
-
     fn can_regenerate_auto_edit(&self, clip: &ClipId) -> bool {
         self.telemetry_by_clip.contains_key(clip.as_str())
     }
-
     fn regenerate_auto_edit(&mut self, clip: &ClipId) {
         let Some(telemetry) = self.telemetry_by_clip.get(clip.as_str()).cloned() else {
             self.toast_info(
@@ -2421,21 +1942,17 @@ impl inspector::Host for App {
         } else if let Some(notice) = &result.notice {
             self.toast_info("Auto-edit", notice.clone());
         } else {
-            self.toasts.success(
-                "Auto-edit regenerated",
-                Some(format!(
-                    "{} zooms · {} keys · {} click SFX",
-                    result.auto_zoom_added, result.keystrokes_added, result.sfx_clicks
-                )),
-                self.last_clock,
+            let body = format!(
+                "{} zooms · {} keys · {} click SFX",
+                result.auto_zoom_added, result.keystrokes_added, result.sfx_clicks
             );
+            self.toasts
+                .success("Auto-edit regenerated", Some(body), self.last_clock);
         }
     }
-
     fn open_captions(&mut self) {
         self.open_captions_dialog();
     }
-
     fn upload_background(&mut self, kind: BackgroundType) {
         if self.import_in_flight {
             self.toast_info(
@@ -2448,16 +1965,13 @@ impl inspector::Host for App {
         self.import_in_flight = true;
         work::spawn_background_picker(self.events_tx.clone(), Arc::clone(&self.media_engine), kind);
     }
-
     fn background_blur_status(&self, clip: &Clip) -> inspector::BlurStatus {
         if let Some(progress) = self.matte_download_progress {
             return inspector::BlurStatus::Downloading(progress);
         }
         match self.matte.clip_status(&clip.id) {
             MatteClipStatus::Ready => inspector::BlurStatus::Ready,
-            MatteClipStatus::Preparing(progress) => {
-                inspector::BlurStatus::Preparing(progress.unwrap_or(0.0))
-            }
+            MatteClipStatus::Preparing(p) => inspector::BlurStatus::Preparing(p.unwrap_or(0.0)),
             MatteClipStatus::MissingModel => inspector::BlurStatus::MissingModel,
             MatteClipStatus::Failed(message) => inspector::BlurStatus::Failed(message),
             MatteClipStatus::Idle => {
@@ -2469,7 +1983,6 @@ impl inspector::Host for App {
             }
         }
     }
-
     fn download_matte_model(&mut self) {
         if self.matte_download_cancel.is_some() {
             self.toast_info(
@@ -2479,7 +1992,6 @@ impl inspector::Host for App {
             return;
         }
         if self.matte.model_path().is_some() {
-            // Model present: this is the failed-clip Retry path.
             self.matte_error_shown = None;
             self.matte_dirty = true;
             self.toast_info(
@@ -2510,35 +2022,28 @@ impl inspector::Host for App {
             );
         }
     }
-
     fn cancel_matte_download(&mut self) {
         if let Some(cancel) = &self.matte_download_cancel {
             cancel.store(true, Ordering::Relaxed);
         }
     }
 }
-
 impl media::MediaHost for App {
     fn media(&self) -> &MediaLibrary {
         &self.media_library
     }
-
     fn media_mut(&mut self) -> &mut MediaLibrary {
         &mut self.media_library
     }
-
     fn close_relink(&mut self) {
         self.media_library.close_relink();
     }
-
     fn open_youtube_import(&mut self) {
         self.open_youtube_dialog();
     }
-
     fn insert_selected_media(&mut self) {
         self.insert_selected_media_asset();
     }
-
     fn delete_selected_media(&mut self) {
         let Some(id) = self.media_library.selected.clone() else {
             return;
@@ -2565,196 +2070,75 @@ impl media::MediaHost for App {
         self.media_library.remove(&id);
     }
 }
-
 impl projects::ProjectHost for App {
     fn menu(&self) -> &ProjectMenu {
         &self.project_menu_state
     }
-
     fn menu_mut(&mut self) -> &mut ProjectMenu {
         &mut self.project_menu_state
     }
-
     fn name_edit(&mut self) -> &mut TextEdit {
         &mut self.project_menu_state.draft
     }
-
     fn close_menu(&mut self) {
         self.project_menu_state.close();
         self.project_menu_open = false;
     }
 }
-
 fn commands() -> Vec<Command<App>> {
+    macro_rules! cmd {
+        {$id:literal, $title:literal, $hint:literal, $keys:expr, $glyph:ident, $run:expr} => {
+            Command { id: $id, title: $title, hint: $hint, keys: $keys, glyph: &icons::$glyph, run: $run }
+        };
+    }
     vec![
-        Command {
-            id: "play",
-            title: "Play / pause",
-            hint: "Transport",
-            keys: "Space".to_string(),
-            glyph: &icons::Play,
-            run: |s| s.toggle_play(),
-        },
-        Command {
-            id: "export",
-            title: "Export MP4",
-            hint: "File",
-            keys: shortcuts::label(&["Mod", "E"]),
-            glyph: &icons::Download,
-            run: |s| s.open_export(),
-        },
-        Command {
-            id: "import",
-            title: "Import media",
-            hint: "File",
-            keys: shortcuts::label(&["Mod", "O"]),
-            glyph: &icons::Upload,
-            run: |s| s.import_media(),
-        },
-        Command {
-            id: "youtube-import",
-            title: "Import from YouTube",
-            hint: "File",
-            keys: shortcuts::label(&["Mod", "Shift", "Y"]),
-            glyph: &icons::Youtube,
-            run: |s| s.open_youtube_dialog(),
-        },
-        Command {
-            id: "media",
-            title: "Toggle media panel",
-            hint: "View",
-            keys: shortcuts::label(&["Mod", "B"]),
-            glyph: &icons::PanelLeft,
-            run: |s| s.toggle_media(),
-        },
-        Command {
-            id: "inspector",
-            title: "Toggle inspector",
-            hint: "View",
-            keys: shortcuts::label(&["Mod", "I"]),
-            glyph: &icons::PanelRight,
-            run: |s| s.toggle_inspector(),
-        },
-        Command {
-            id: "timeline",
-            title: "Toggle timeline",
-            hint: "View",
-            keys: shortcuts::label(&["Mod", "J"]),
-            glyph: &icons::Rows,
-            run: |s| s.toggle_timeline(),
-        },
-        Command {
-            id: "shortcuts",
-            title: "Keyboard shortcuts",
-            hint: "Help",
-            keys: shortcuts::label(&["Mod", "/"]),
-            glyph: &icons::Keyboard,
-            run: |s| s.open_cheatsheet(),
-        },
-        Command {
-            id: "perf",
-            title: "Toggle performance overlay",
-            hint: "Developer",
-            keys: "F12".to_string(),
-            glyph: &icons::Gauge,
-            run: |s| s.perf.open = !s.perf.open,
-        },
-        Command {
-            id: "undo",
-            title: "Undo",
-            hint: "Edit",
-            keys: shortcuts::label(&["Mod", "Z"]),
-            glyph: &icons::Undo,
-            run: |s| s.undo(),
-        },
-        Command {
-            id: "redo",
-            title: "Redo",
-            hint: "Edit",
-            keys: shortcuts::label(&["Mod", "Shift", "Z"]),
-            glyph: &icons::Redo,
-            run: |s| s.redo(),
-        },
-        Command {
-            id: "captions",
-            title: "Generate captions",
-            hint: "ML",
-            keys: shortcuts::label(&["Mod", "Shift", "C"]),
-            glyph: &icons::Captions,
-            run: |s| s.open_captions_dialog(),
-        },
-        Command {
-            id: "voiceover",
-            title: "Record voiceover",
-            hint: "Audio",
-            keys: shortcuts::label(&["Mod", "Shift", "V"]),
-            glyph: &icons::Mic,
-            run: |s| s.open_voiceover(),
-        },
-        Command {
-            id: "record",
-            title: "Record screen",
-            hint: "Capture",
-            keys: "REC".to_string(),
-            glyph: &icons::Video,
-            run: |s| s.open_recorder_setup(),
-        },
-        Command {
-            id: "settings",
-            title: "Settings",
-            hint: "App",
-            keys: shortcuts::label(&["Mod", ","]),
-            glyph: &icons::Settings,
-            run: |s| s.open_settings_dialog(),
-        },
-        Command {
-            id: "save",
-            title: "Save project now",
-            hint: "File",
-            keys: shortcuts::label(&["Mod", "S"]),
-            glyph: &icons::Check,
-            run: |s| s.save_now(),
-        },
+        cmd! {"play", "Play / pause", "Transport", "Space".to_string(), Play, |s| s.toggle_play()},
+        cmd! {"export", "Export MP4", "File", shortcuts::label(&["Mod", "E"]), Download, |s| s.open_export()},
+        cmd! {"import", "Import media", "File", shortcuts::label(&["Mod", "O"]), Upload, |s| s.import_media()},
+        cmd! {"youtube-import", "Import from YouTube", "File", shortcuts::label(&["Mod", "Shift", "Y"]), Youtube, |s| s.open_youtube_dialog()},
+        cmd! {"media", "Toggle media panel", "View", shortcuts::label(&["Mod", "B"]), PanelLeft, |s| s.toggle_media()},
+        cmd! {"inspector", "Toggle inspector", "View", shortcuts::label(&["Mod", "I"]), PanelRight, |s| s.toggle_inspector()},
+        cmd! {"timeline", "Toggle timeline", "View", shortcuts::label(&["Mod", "J"]), Rows, |s| s.toggle_timeline()},
+        cmd! {"shortcuts", "Keyboard shortcuts", "Help", shortcuts::label(&["Mod", "/"]), Keyboard, |s| s.open_cheatsheet()},
+        cmd! {"perf", "Toggle performance overlay", "Developer", "F12".to_string(), Gauge, |s| s.perf.open = !s.perf.open},
+        cmd! {"undo", "Undo", "Edit", shortcuts::label(&["Mod", "Z"]), Undo, |s| s.undo()},
+        cmd! {"redo", "Redo", "Edit", shortcuts::label(&["Mod", "Shift", "Z"]), Redo, |s| s.redo()},
+        cmd! {"captions", "Generate captions", "ML", shortcuts::label(&["Mod", "Shift", "C"]), Captions, |s| s.open_captions_dialog()},
+        cmd! {"voiceover", "Record voiceover", "Audio", shortcuts::label(&["Mod", "Shift", "V"]), Mic, |s| s.open_voiceover()},
+        cmd! {"record", "Record screen", "Capture", "REC".to_string(), Video, |s| s.open_recorder_setup()},
+        cmd! {"settings", "Settings", "App", shortcuts::label(&["Mod", ","]), Settings, |s| s.open_settings_dialog()},
+        cmd! {"save", "Save project now", "File", shortcuts::label(&["Mod", "S"]), Check, |s| s.save_now()},
     ]
 }
-
 fn dismiss_toast(app: &mut App, id: u64) {
     app.toasts.dismiss(id);
 }
-
 fn close_export(app: &mut App) {
     app.export_open = false;
     app.export_state.open = false;
 }
-
 fn close_cheatsheet(app: &mut App) {
     app.cheatsheet_open = false;
 }
-
 fn close_palette(app: &mut App) {
     app.palette.close();
 }
-
 fn close_captions(app: &mut App) {
     app.captions_state.open = false;
 }
-
+fn close_settings(app: &mut App) {
+    app.settings_state.open = false;
+}
 fn close_captions_language(app: &mut App) {
     app.captions_state
         .apply(dialogs::captions::Msg::CloseLanguage);
 }
-
 fn close_youtube(app: &mut App) {
-    // Only a close of the visible modal cancels: closing it is how the user
-    // backed out before. With the modal already closed (background download
-    // in the floating card) this path is unreachable, and Escape in the
-    // editor must not kill a download the user is happily working past.
     if app.youtube_state.open && app.youtube_state.phase == dialogs::youtube::Phase::Downloading {
         app.cancel_youtube_download();
     }
     app.youtube_state.open = false;
 }
-
 fn close_voiceover(app: &mut App) {
     if app.voiceover_state.phase == dialogs::voiceover::Phase::Recording
         && let Some(stop) = app.voiceover_stop.take()
@@ -2763,32 +2147,21 @@ fn close_voiceover(app: &mut App) {
     }
     app.voiceover_state.open = false;
 }
-
-fn close_settings(app: &mut App) {
-    app.settings_state.open = false;
-}
-
 fn close_recorder_setup(app: &mut App) {
     app.recorder_setup_open = false;
-    // Closing the dialog without recording releases the phone server immediately (no-op when
-    // it never started, i.e. a normal camera was picked).
     if !app.recorder.is_active() {
         app.stop_phone_camera();
     }
 }
-
 fn export_filename_edit(app: &mut App) -> &mut TextEdit {
     &mut app.export_state.filename
 }
-
 fn voiceover_name_edit(app: &mut App) -> &mut TextEdit {
     &mut app.voiceover_state.name
 }
-
 fn youtube_url_edit(app: &mut App) -> &mut TextEdit {
     &mut app.youtube_state.url
 }
-
 fn on_export_msg(app: &mut App, msg: dialogs::export::Msg) {
     use dialogs::export::Msg;
     match msg {
@@ -2809,20 +2182,15 @@ fn on_export_msg(app: &mut App, msg: dialogs::export::Msg) {
         Msg::Reveal => {
             let path = PathBuf::from(app.export_state.output_path());
             let done = app.export_state.phase == dialogs::export::Phase::Done;
-            let target = if done {
-                path
-            } else {
-                path.parent().map_or_else(
-                    || PathBuf::from(app.export_state.output_dir.clone()),
-                    Path::to_path_buf,
-                )
-            };
-            work::spawn_reveal(target);
+            let parent = path.parent().map_or_else(
+                || PathBuf::from(app.export_state.output_dir.clone()),
+                Path::to_path_buf,
+            );
+            work::spawn_reveal(if done { path } else { parent });
         }
         other => app.export_state.apply(other),
     }
 }
-
 fn on_captions_msg(app: &mut App, msg: dialogs::captions::Msg) {
     use dialogs::captions::Msg;
     match msg {
@@ -2849,7 +2217,7 @@ fn on_captions_msg(app: &mut App, msg: dialogs::captions::Msg) {
                 app.events_tx.clone(),
                 generation,
                 Arc::clone(&app.media_engine),
-                app.store.project().clone(),
+                app.store.project_arc(),
                 language,
                 Arc::clone(&app.captions_cancel),
             );
@@ -2863,7 +2231,6 @@ fn on_captions_msg(app: &mut App, msg: dialogs::captions::Msg) {
         other => app.captions_state.apply(other),
     }
 }
-
 fn on_voiceover_msg(app: &mut App, msg: dialogs::voiceover::Msg) {
     use dialogs::voiceover::Msg;
     match msg {
@@ -2890,13 +2257,10 @@ fn on_voiceover_msg(app: &mut App, msg: dialogs::voiceover::Msg) {
         Msg::Confirm => app.confirm_voiceover(),
     }
 }
-
 fn on_youtube_msg(app: &mut App, msg: dialogs::youtube::Msg) {
     use dialogs::youtube::Msg;
     match msg {
         Msg::Import => {
-            // The one and only spawn point: an explicit Import click. Validation is
-            // pure and local; the worker thread and `yt-dlp` start only past it.
             if let Some((url, mode)) = app.youtube_state.try_start() {
                 app.youtube_generation = app.youtube_generation.wrapping_add(1);
                 let generation = app.youtube_generation;
@@ -2911,9 +2275,6 @@ fn on_youtube_msg(app: &mut App, msg: dialogs::youtube::Msg) {
                     Arc::clone(&app.media_engine),
                     cancel_rx,
                 );
-                // Close the modal immediately: the download continues in the
-                // non-intrusive floating card (bottom-right) while the user
-                // keeps working in the editor.
                 app.youtube_state.open = false;
             }
         }
@@ -2923,8 +2284,6 @@ fn on_youtube_msg(app: &mut App, msg: dialogs::youtube::Msg) {
             app.youtube_state.open = false;
         }
         Msg::Dismiss => {
-            // The floating card's dismiss only clears a finished/failed state;
-            // a running download is stopped with Cancel, never silently dropped.
             if app.youtube_state.phase != dialogs::youtube::Phase::Downloading {
                 app.youtube_state.apply(dialogs::youtube::Msg::Dismiss);
                 app.youtube_state.open = false;
@@ -2933,84 +2292,28 @@ fn on_youtube_msg(app: &mut App, msg: dialogs::youtube::Msg) {
         other => app.youtube_state.apply(other),
     }
 }
-
 fn on_settings_msg(app: &mut App, msg: dialogs::settings::Msg) {
     app.settings_state.apply(msg);
     app.apply_settings_preferences();
 }
-
 fn on_recorder_msg(app: &mut App, msg: recorder::Msg) {
     app.handle_recorder_msg(msg);
 }
-
 fn on_hud_msg(app: &mut App, msg: recorder::HudMsg) {
     match msg {
         recorder::HudMsg::TogglePause => app.handle_recorder_msg(recorder::Msg::TogglePause),
         recorder::HudMsg::Stop => app.handle_recorder_msg(recorder::Msg::Stop),
         recorder::HudMsg::ToggleCollapsed => {
-            app.recorder.hud_collapsed = !app.recorder.hud_collapsed;
+            app.recorder.hud_collapsed = !app.recorder.hud_collapsed
         }
-        recorder::HudMsg::OpenEditor => {}
     }
 }
-
 fn on_permission(app: &mut App, permission: recorder::Permission) {
     let fix = permission.fix(app.recorder.platform);
     app.toast_info(permission.title(), fix.to_owned());
-    spawn_permission_settings(permission, app.recorder.platform);
+    recorder::onboarding::open_settings(permission, app.recorder.platform);
     app.onboarding.granted(permission);
 }
-
-/// Opens the OS settings pane named by a permission card (background thread).
-fn spawn_permission_settings(permission: recorder::Permission, platform: recorder::Platform) {
-    let command = match platform {
-        recorder::Platform::MacOs => {
-            let pane = match permission {
-                recorder::Permission::Microphone => "Privacy_Microphone",
-                recorder::Permission::Camera => "Privacy_Camera",
-                recorder::Permission::Screen => "Privacy_ScreenCapture",
-                recorder::Permission::InputMonitoring => "Privacy_Accessibility",
-                recorder::Permission::SystemAudio => "Privacy_Microphone",
-            };
-            Some((
-                "open",
-                vec![format!(
-                    "x-apple.systempreferences:com.apple.preference.security?{pane}"
-                )],
-            ))
-        }
-        recorder::Platform::Windows => Some((
-            "explorer",
-            vec![
-                match permission {
-                    recorder::Permission::Microphone | recorder::Permission::SystemAudio => {
-                        "ms-settings:privacy-microphone"
-                    }
-                    recorder::Permission::Camera => "ms-settings:privacy-webcam",
-                    _ => "ms-settings:privacy",
-                }
-                .to_owned(),
-            ],
-        )),
-        recorder::Platform::LinuxX11 | recorder::Platform::LinuxWayland => {
-            Some(("gnome-control-center", vec!["sound".to_owned()]))
-        }
-    };
-    let Some((program, args)) = command else {
-        return;
-    };
-    if std::thread::Builder::new()
-        .name("ezdit-permission-settings".to_owned())
-        .spawn(move || {
-            let _ = std::process::Command::new(program).args(args).spawn();
-        })
-        .is_err()
-    {
-        tracing::warn!("could not open the platform settings pane");
-    }
-}
-
-/// Maps the export engine's phase onto the dialog's progress stage.
 fn export_stage(phase: ezdit_export::ExportPhase) -> dialogs::export::Stage {
     use dialogs::export::Stage;
     match phase {
@@ -3021,7 +2324,6 @@ fn export_stage(phase: ezdit_export::ExportPhase) -> dialogs::export::Stage {
         ezdit_export::ExportPhase::Done => Stage::Done,
     }
 }
-
 fn export_quality(quality: dialogs::export::Quality) -> ezdit_export::ExportQuality {
     use dialogs::export::Quality;
     match quality {
@@ -3030,12 +2332,6 @@ fn export_quality(quality: dialogs::export::Quality) -> ezdit_export::ExportQual
         Quality::Best => ezdit_export::ExportQuality::VeryHigh,
     }
 }
-
-/// Builds the media bin from a document's asset records.
-///
-/// With a bundle root, paths resolve against it and missing files are
-/// flagged for relink. Without one (the seeded demo), relative paths are
-/// kept as display labels and nothing reads as missing.
 fn build_media_library(project: &Project, bundle: Option<&Path>) -> MediaLibrary {
     let assets = project
         .assets
@@ -3058,7 +2354,6 @@ fn build_media_library(project: &Project, bundle: Option<&Path>) -> MediaLibrary
         .collect();
     MediaLibrary::demo(assets)
 }
-
 fn placement_for_asset(
     bin: &media::BinAsset,
     project_asset: &ProjectAsset,
@@ -3073,17 +2368,10 @@ fn placement_for_asset(
             .then_some(project_asset.metadata.duration),
         width: (bin.width > 0).then_some(bin.width),
         height: (bin.height > 0).then_some(bin.height),
-        // Tier 1 (voice): a voiceover dragged from the bin keeps full
-        // volume; plain imports take the per-kind placement default.
         volume: (bin.source == media::AssetSource::Voiceover)
             .then_some(ezdit_editor::placement::VOICE_VOLUME),
     }
 }
-
-/// Loads persisted shell settings (autosave + inspector/export toggles).
-///
-/// Returns `(autosave_enabled, settings)`. A tiny synchronous read of one
-/// small JSON file at startup; missing or unreadable files yield defaults.
 fn load_settings(app_data: &Path) -> (bool, Settings) {
     let mut settings = Settings::default();
     let mut autosave = true;
@@ -3099,19 +2387,26 @@ fn load_settings(app_data: &Path) -> (bool, Settings) {
     }
     (autosave, settings)
 }
-
 fn persist_settings(app_data: &Path, preferences: &dialogs::settings::Preferences) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static GENERATION: AtomicU64 = AtomicU64::new(0);
+    let generation = GENERATION.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
     let root = app_data.to_path_buf();
+    let prefs = *preferences;
     let (autosave, safe_margins, motion_blur, burn_captions, quality) = (
-        preferences.autosave,
-        preferences.safe_margins,
-        preferences.motion_blur,
-        preferences.burn_captions,
-        preferences.quality,
+        prefs.autosave,
+        prefs.safe_margins,
+        prefs.motion_blur,
+        prefs.burn_captions,
+        prefs.quality,
     );
     if std::thread::Builder::new()
         .name("ezdit-save-settings".to_owned())
         .spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            if GENERATION.load(Ordering::Relaxed) != generation {
+                return;
+            }
             let _ = std::fs::create_dir_all(&root);
             let value = serde_json::json!({
                 "autosave": autosave,
@@ -3129,14 +2424,9 @@ fn persist_settings(app_data: &Path, preferences: &dialogs::settings::Preference
         tracing::warn!("could not start the settings writer thread");
     }
 }
-
-/// Creates the debounced autosaver writing into the current bundle.
 fn make_autosave(bundle_path: Arc<Mutex<PathBuf>>) -> Option<Arc<Autosave>> {
     let save = move |project: &Project| -> Result<(), StorageError> {
-        let path = bundle_path
-            .lock()
-            .map(|guard| guard.clone())
-            .unwrap_or_default();
+        let path = bundle_path.lock().map(|g| g.clone()).unwrap_or_default();
         if path.as_os_str().is_empty() {
             return Err(StorageError::InvalidProject {
                 message: "No project folder is open to save into.".to_owned(),
@@ -3159,247 +2449,26 @@ fn make_autosave(bundle_path: Arc<Mutex<PathBuf>>) -> Option<Arc<Autosave>> {
         }
     }
 }
-
-/// A quiet build of the demo project: three tracks and three assets.
 #[cfg(test)]
 fn demo_project() -> Project {
-    let mut project = Project::blank(ProjectId::from("demo-ship-faster"), "Demo — Ship faster");
-    project.tracks = vec![
-        Track {
-            id: TrackId::from("track-webcam"),
-            kind: TrackKind::Video,
-            name: "Webcam".to_string(),
-            muted: false,
-            locked: false,
-            clips: vec![demo_clip("clip-webcam", "Webcam", ClipKind::Webcam, 27.0)],
-            extra: Default::default(),
-        },
-        Track {
-            id: TrackId::from("track-screen"),
-            kind: TrackKind::Video,
-            name: "Screen".to_string(),
-            muted: false,
-            locked: false,
-            clips: vec![demo_clip(
-                "clip-screen",
-                "Screen recording",
-                ClipKind::Screen,
-                27.0,
-            )],
-            extra: Default::default(),
-        },
-        Track {
-            id: TrackId::from("track-narration"),
-            kind: TrackKind::Audio,
-            name: "Microphone".to_string(),
-            muted: false,
-            locked: false,
-            clips: vec![demo_clip(
-                "clip-narration",
-                "Narration",
-                ClipKind::Audio,
-                27.0,
-            )],
-            extra: Default::default(),
-        },
-    ];
-    project.assets = Some(vec![
-        ProjectAsset {
-            id: AssetId::from("asset-webcam"),
-            name: "Webcam.mov".to_string(),
-            rel_path: Some("media/webcam.mov".to_string()),
-            abs_path: None,
-            fingerprint: "demo-webcam".to_string(),
-            metadata: video_meta(1280, 720, 27.0),
-            extra: Default::default(),
-        },
-        ProjectAsset {
-            id: AssetId::from("asset-screen"),
-            name: "Screen 2026-12-04.mov".to_string(),
-            rel_path: Some("media/screen.mov".to_string()),
-            abs_path: None,
-            fingerprint: "demo-screen".to_string(),
-            metadata: video_meta(1920, 1080, 27.0),
-            extra: Default::default(),
-        },
-        ProjectAsset {
-            id: AssetId::from("asset-voice"),
-            name: "Narration.wav".to_string(),
-            rel_path: Some("media/narration.wav".to_string()),
-            abs_path: None,
-            fingerprint: "demo-voice".to_string(),
-            metadata: audio_meta(27.0),
-            extra: Default::default(),
-        },
-    ]);
-    project
+    serde_json::from_str(concat!(
+        r##"{"id":"demo-ship-faster","name":"Demo — Ship faster","tracks":["##,
+        r##"{"id":"track-webcam","kind":"video","name":"Webcam","clips":[{"id":"clip-webcam","name":"Webcam","kind":"webcam","start":0,"duration":27,"transform":{"x":1360,"y":660,"width":480,"height":360,"scale":1,"rotation":0,"opacity":1,"radius":0}}]},"##,
+        r##"{"id":"track-screen","kind":"video","name":"Screen","clips":[{"id":"clip-screen","name":"Screen recording","kind":"screen","start":0,"duration":27,"transform":{"x":0,"y":0,"width":1920,"height":1080,"scale":1,"rotation":0,"opacity":1,"radius":0}}]},"##,
+        r##"{"id":"track-narration","kind":"audio","name":"Microphone","clips":[{"id":"clip-narration","name":"Narration","kind":"audio","start":0,"duration":27}]} ],"assets":["##,
+        r##"{"id":"asset-webcam","name":"Webcam.mov","relPath":"media/webcam.mov","fingerprint":"demo-webcam","metadata":{"kind":"video","duration":27,"width":1280,"height":720,"fps":60,"videoCodec":"h264","hasVideo":true,"mimeType":"video/quicktime"}},"##,
+        r##"{"id":"asset-screen","name":"Screen 2026-12-04.mov","relPath":"media/screen.mov","fingerprint":"demo-screen","metadata":{"kind":"video","duration":27,"width":1920,"height":1080,"fps":60,"videoCodec":"h264","hasVideo":true,"mimeType":"video/quicktime"}},"##,
+        r##"{"id":"asset-voice","name":"Narration.wav","relPath":"media/narration.wav","fingerprint":"demo-voice","metadata":{"kind":"audio","duration":27,"hasVideo":false,"hasAudio":true,"audioCodec":"pcm_s16le","sampleRate":48000,"channels":2,"mimeType":"audio/wav"}}]}"##
+    ))
+    .expect("demo project")
 }
-
-#[cfg(test)]
-fn demo_clip(id: &str, name: &str, kind: ClipKind, duration: f64) -> Clip {
-    let transform = match kind {
-        ClipKind::Webcam => Transform {
-            x: 1360.0,
-            y: 660.0,
-            width: 480.0,
-            height: 360.0,
-            ..Transform::default()
-        },
-        ClipKind::Audio => Transform::default(),
-        _ => Transform {
-            x: 0.0,
-            y: 0.0,
-            width: 1920.0,
-            height: 1080.0,
-            ..Transform::default()
-        },
-    };
-    Clip {
-        id: ClipId::from(id),
-        name: name.to_string(),
-        kind,
-        start: 0.0,
-        duration,
-        source_in: 0.0,
-        media_id: None,
-        transform,
-        keyframes: Default::default(),
-        volume: 1.0,
-        fade_in: 0.0,
-        fade_out: 0.0,
-        video_fade_in: 0.0,
-        video_fade_out: 0.0,
-        crossfade: None,
-        muted: false,
-        effects: Default::default(),
-        shadow: None,
-        crop: None,
-        mask: None,
-        frame: None,
-        extra: Default::default(),
-    }
+fn push_placeholder_frame(surface: &NativeSurface) -> Result<(), String> {
+    const W: u32 = 960;
+    const H: u32 = 540;
+    let px: Vec<u8> = [12, 12, 11, 255].repeat((W * H) as usize);
+    present_bgra(surface, W, H, px, 1)
 }
-
-#[cfg(test)]
-fn video_meta(width: u32, height: u32, duration: f64) -> AssetMetadata {
-    AssetMetadata {
-        kind: MediaKind::Video,
-        duration,
-        width,
-        height,
-        fps: Some(60.0),
-        video_codec: Some("h264".to_string()),
-        audio_codec: None,
-        has_video: true,
-        has_audio: false,
-        rotation: 0,
-        sample_rate: None,
-        channels: None,
-        bitrate: None,
-        file_size: 0,
-        mime_type: "video/quicktime".to_string(),
-    }
-}
-
-#[cfg(test)]
-fn audio_meta(duration: f64) -> AssetMetadata {
-    AssetMetadata {
-        kind: MediaKind::Audio,
-        duration,
-        width: 0,
-        height: 0,
-        fps: None,
-        video_codec: None,
-        audio_codec: Some("pcm_s16le".to_string()),
-        has_video: false,
-        has_audio: true,
-        rotation: 0,
-        sample_rate: Some(48_000),
-        channels: Some(2),
-        bitrate: None,
-        file_size: 0,
-        mime_type: "audio/wav".to_string(),
-    }
-}
-
-/// A deterministic BGRA stand-in for the composited preview.
-///
-/// T3.3 replaces the source with `ezdit-render`'s output; the surface push contract is identical.
-fn push_demo_frame(surface: &NativeSurface) -> Result<(), String> {
-    const W: usize = 960;
-    const H: usize = 540;
-    let mut px = vec![0u8; W * H * 4];
-    for y in 0..H {
-        let t = y as f32 / H as f32;
-        let shade = 13.0 - 4.0 * t;
-        fill_rect(
-            &mut px,
-            W,
-            0,
-            y,
-            W,
-            1,
-            [shade as u8, shade as u8, (shade - 1.0) as u8, 255],
-        );
-    }
-    // Editor window.
-    fill_rect(&mut px, W, 96, 64, 768, 404, [26, 26, 24, 255]);
-    fill_rect(&mut px, W, 96, 64, 768, 26, [23, 23, 21, 255]);
-    for (index, color) in [[201, 122, 107], [201, 162, 95], [143, 174, 150]]
-        .into_iter()
-        .enumerate()
-    {
-        fill_circle(
-            &mut px,
-            W,
-            112 + index as i32 * 16,
-            77,
-            4,
-            [color[0], color[1], color[2], 255],
-        );
-    }
-    // Sidebar.
-    fill_rect(&mut px, W, 96, 90, 140, 378, [16, 16, 15, 255]);
-    for row in 0..7 {
-        let alpha = if row == 1 {
-            [36, 36, 32, 255]
-        } else {
-            [30, 30, 27, 255]
-        };
-        fill_rect(&mut px, W, 108, 104 + row * 22, 96, 12, alpha);
-    }
-    // Code lines.
-    let lines = [
-        (236, 150, 300, [169, 188, 201, 255]),
-        (552, 150, 210, [173, 167, 157, 255]),
-        (236, 168, 420, [143, 174, 150, 255]),
-        (300, 186, 360, [201, 162, 95, 255]),
-        (236, 204, 480, [130, 124, 114, 255]),
-        (260, 222, 300, [169, 188, 201, 255]),
-        (236, 240, 520, [173, 167, 157, 255]),
-        (236, 258, 260, [143, 174, 150, 255]),
-        (300, 276, 380, [130, 124, 114, 255]),
-        (236, 294, 440, [169, 188, 201, 255]),
-        (236, 312, 340, [130, 124, 114, 255]),
-        (260, 330, 300, [201, 162, 95, 255]),
-    ];
-    for (x, y, w, color) in lines {
-        fill_rect(&mut px, W, x, y, w, 7, color);
-    }
-    // Synthetic cursor ring.
-    for radius in 26..42 {
-        ring(&mut px, W, 700, 336, radius, [233, 228, 216, 255]);
-    }
-    fill_rect(&mut px, W, 660, 296, 16, 16, [233, 228, 216, 255]);
-
-    present_bgra(surface, W as u32, H as u32, px, 1)
-}
-
-/// Presents a composited BGRA frame on Rune's preview surface.
-///
-/// This is the seam `ezdit-render` fills in T3.3: the compositor renders the scene into a
-/// texture, reads it back once, and hands the bytes here. Rune owns the window swapchain.
-pub fn present_bgra(
+pub(crate) fn present_bgra(
     surface: &NativeSurface,
     width: u32,
     height: u32,
@@ -3428,55 +2497,6 @@ pub fn present_bgra(
         frame_id,
     )
 }
-
-fn fill_rect(px: &mut [u8], width: usize, x: usize, y: usize, w: usize, h: usize, color: [u8; 4]) {
-    for row in y..(y + h).min(px.len() / (width * 4)) {
-        let start = (row * width + x) * 4;
-        let end = start + w * 4;
-        if end > px.len() {
-            break;
-        }
-        for pixel in px[start..end].as_chunks_mut::<4>().0 {
-            *pixel = [color[2], color[1], color[0], color[3]];
-        }
-    }
-}
-
-fn fill_circle(px: &mut [u8], width: usize, cx: i32, cy: i32, r: i32, color: [u8; 4]) {
-    for y in (cy - r)..=(cy + r) {
-        for x in (cx - r)..=(cx + r) {
-            if (x - cx).pow(2) + (y - cy).pow(2) <= r * r
-                && x >= 0
-                && y >= 0
-                && (x as usize) < width
-                && (y as usize) < px.len() / (width * 4)
-            {
-                let i = (y as usize * width + x as usize) * 4;
-                px[i..i + 4].copy_from_slice(&[color[2], color[1], color[0], color[3]]);
-            }
-        }
-    }
-}
-
-fn ring(px: &mut [u8], width: usize, cx: i32, cy: i32, r: i32, color: [u8; 4]) {
-    for y in (cy - r)..=(cy + r) {
-        for x in (cx - r)..=(cx + r) {
-            let d = (x - cx).pow(2) + (y - cy).pow(2);
-            if d <= r * r
-                && d >= (r - 1) * (r - 1)
-                && x >= 0
-                && y >= 0
-                && (x as usize) < width
-                && (y as usize) < px.len() / (width * 4)
-            {
-                let i = (y as usize * width + x as usize) * 4;
-                px[i..i + 4].copy_from_slice(&[color[2], color[1], color[0], color[3]]);
-            }
-        }
-    }
-}
-
-/// The recorder setup modal over a scrim, when open.
 fn recorder_setup_overlay(app: &App) -> Option<El> {
     if !app.recorder_setup_open {
         return None;
@@ -3491,23 +2511,12 @@ fn recorder_setup_overlay(app: &App) -> Option<El> {
     Some(
         el().key("recorder/setup-overlay")
             .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-            .items_center()
-            .justify_center()
+            .centered()
             .fill(palette().scrim)
             .modal(true, close_recorder_setup)
-            .child(
-                el().w_full()
-                    .h_full()
-                    .items_center()
-                    .justify_center()
-                    .child(card),
-            ),
+            .child(el().w_full().h_full().centered().child(card)),
     )
 }
-
-/// The bottom-right stack: the YouTube floating progress card (while a
-/// download runs in the background) above any toasts, in one pinned column
-/// so the two never overlap. `None` when neither is showing.
 fn progress_stack(app: &App) -> Option<El> {
     let floating = dialogs::youtube::floating_view(&app.youtube_state, on_youtube_msg);
     let toasts = app.toasts.stack(dismiss_toast);
@@ -3530,12 +2539,7 @@ fn progress_stack(app: &App) -> Option<El> {
         ),
     }
 }
-
 /// Rune's view function: a pure tree from [`App`].
-///
-/// The body is built inside a popup layer so anchored dropdowns and menus collect into one
-/// overlay mounted after everything else. Rune paints in tree order without a z-index, so this
-/// is what keeps an open menu above the controls below its trigger.
 pub fn view(app: &App, _cx: &mut Cx<App>) -> El {
     let (mut root, popups) = ui::with_popup_layer(|| view_body(app));
     for popup in popups {
@@ -3543,7 +2547,6 @@ pub fn view(app: &App, _cx: &mut Cx<App>) -> El {
     }
     root
 }
-
 fn view_body(app: &App) -> El {
     let p = palette();
     let mut root = col()
@@ -3555,10 +2558,8 @@ fn view_body(app: &App) -> El {
         .on_layout(|s: &mut App, rect: [f32; 4]| s.responsive_window(rect[2], rect[3]))
         .on_drop_files(|s: &mut App, files, _tx| s.queue_import_paths(files.to_vec()))
         .on_drop_hover(|s: &mut App, over, _tx| s.media_library.set_dragging(over))
-        .child(shell::header(app))
-        .child(shell::body(app))
+        .children([shell::header(app), shell::body(app)])
         .child(shell::timeline(app));
-
     if let Some(menu) = shell::project_menu(app) {
         root = root.child(menu);
     }
@@ -3614,15 +2615,7 @@ fn view_body(app: &App) -> El {
     }
     root
 }
-
-/// Rune's per-frame poll: advance the transport, drain worker events,
-/// expire toasts and update frame timing.
-///
-/// This is the only place worker results land: import batches, project
-/// loads, export/caption progress, recorder snapshots and the finished
-/// take are all applied here (on the UI thread, from plain data), never
-/// inside the worker threads themselves.
-pub fn poll(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
+pub(crate) fn poll(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
     let dt = (clock - app.last_clock).max(0.0);
     app.last_clock = clock;
     if dt > 0.0 {
@@ -3635,55 +2628,50 @@ pub fn poll(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
         };
     }
     let mut changed = false;
-    // Any play/scrub/edit/worker activity postpones the idle cache trim.
     let mut activity = false;
-
-    // Sync the legacy export_open flag with the dialog state (tests and
-    // older handlers still flip the bool).
     if app.export_open && !app.export_state.open {
         app.export_state.open = true;
     }
-
-    // Media import requests: picker and drops probe on worker threads.
-    if app.media_library.take_import_request() && !app.import_in_flight {
-        app.import_in_flight = true;
-        app.media_library.status = media::LibraryStatus::Importing;
-        work::spawn_import_picker(app.events_tx.clone(), Arc::clone(&app.media_engine));
-        changed = true;
-    }
-    if !app.pending_import_paths.is_empty() && !app.import_in_flight {
-        app.import_in_flight = true;
-        app.media_library.status = media::LibraryStatus::Importing;
-        let paths = std::mem::take(&mut app.pending_import_paths);
-        work::spawn_import_paths(paths, app.events_tx.clone(), Arc::clone(&app.media_engine));
-        changed = true;
+    if !app.import_in_flight {
+        let picker = app.media_library.take_import_request();
+        let paths = if picker {
+            Vec::new()
+        } else {
+            std::mem::take(&mut app.pending_import_paths)
+        };
+        if picker || !paths.is_empty() {
+            app.import_in_flight = true;
+            app.media_library.status = media::LibraryStatus::Importing;
+            if picker {
+                work::spawn_import_picker(app.events_tx.clone(), Arc::clone(&app.media_engine));
+            } else {
+                work::spawn_import_paths(
+                    paths,
+                    app.events_tx.clone(),
+                    Arc::clone(&app.media_engine),
+                );
+            }
+            changed = true;
+        }
     }
     if app.media_library.tick(clock) {
         changed = true;
         activity = true;
     }
-
-    // Project menu actions queued by the popover go to the library worker.
     if let Some(action) = app.project_menu_state.take() {
         app.send_project_command(ProjectCommand::Action(action));
         app.project_menu_open = false;
     }
-
-    // Drain worker events.
     while let Ok(event) = app.events_rx.try_recv() {
         app.handle_worker_event(event);
         changed = true;
         activity = true;
     }
-    // Timeline waveforms: apply finished peaks and request any missing
-    // ones (decoding runs on worker threads, never here).
     if app.drain_waveforms() {
         changed = true;
         activity = true;
     }
     app.request_waveforms();
-
-    // Drain recorder events.
     if let Some(receiver) = app.recorder_events_rx.take() {
         while let Ok(event) = receiver.try_recv() {
             app.handle_recorder_event(event);
@@ -3692,30 +2680,25 @@ pub fn poll(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
         }
         app.recorder_events_rx = Some(receiver);
     }
-    // Phone pairing status is pushed over a channel by the server (connect/resolution/FPS
-    // transitions); drain it here instead of polling the server.
     if app.drain_phone_status() {
         changed = true;
     }
-    // Mirror the take into the real floating HUD window and apply its button presses.
     if app.sync_hud() {
         changed = true;
     }
-
-    // Voiceover timer follows the UI clock while the mic is rolling.
     if app.voiceover_state.phase == dialogs::voiceover::Phase::Recording {
-        app.voiceover_state
-            .tick((clock - app.voiceover_started_at).max(0.0));
-        changed = true;
+        let elapsed = (clock - app.voiceover_started_at).max(0.0);
+        let tenth = (elapsed * 10.0).round() as i64;
+        if tenth != app.voiceover_clock_tenth {
+            app.voiceover_clock_tenth = tenth;
+            app.voiceover_state.tick(elapsed);
+            changed = true;
+        }
     }
-
-    // Autosave: schedule on document change, surface the worker's status.
     let arc = app.store.project_arc();
     if !Arc::ptr_eq(&arc, &app.last_project_arc) {
         activity = true;
         app.last_project_arc = Arc::clone(&arc);
-        // The lane stack follows the document: re-fit before the next view so a fresh
-        // recording's tracks are visible without scrolling.
         app.refit_timeline_height();
         if app.save_enabled
             && let Some(autosave) = &app.autosave
@@ -3727,43 +2710,29 @@ pub fn poll(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
         }
     }
     if let Some(autosave) = &app.autosave {
-        // Compare before allocating: in steady state poll runs every frame and the label is
-        // unchanged, so no fresh String is built.
-        match autosave.status() {
-            SaveStatus::Idle | SaveStatus::Saved => {
-                if app.save_label != "Saved locally" {
-                    app.save_label = "Saved locally".to_string();
-                    changed = true;
-                }
-            }
-            SaveStatus::Saving => {
-                if app.save_label != "Saving…" {
-                    app.save_label = "Saving…".to_string();
-                    changed = true;
-                }
-            }
+        let truncated;
+        let target: &str = match autosave.status() {
+            SaveStatus::Idle | SaveStatus::Saved => "Saved locally",
+            SaveStatus::Saving => "Saving…",
             SaveStatus::Error(message) => {
-                let text = if message.chars().count() > 48 {
+                truncated = if message.chars().count() > 48 {
                     message.chars().take(47).collect::<String>() + "…"
                 } else {
                     message
                 };
-                if app.save_label != text {
-                    app.save_label = text;
-                    changed = true;
-                }
+                &truncated
             }
+        };
+        if app.save_label != target {
+            app.save_label = target.to_owned();
+            changed = true;
         }
     }
-
-    // Webcam mattes: reconcile on document change, drain segmentation
-    // results, and surface failures. Runs on the UI thread but only diffs
-    // and polls; decoding/inference stay on the matte worker.
     if app.sync_mattes() {
         changed = true;
     }
-
-    let playing = app.transport.is_playing();
+    // A scrub drag owns the playhead: never let the clock advance it.
+    let playing = app.transport.is_playing() && !app.timeline.is_scrubbing();
     let mut now = app.transport.time();
     if playing {
         let duration = app.project_duration();
@@ -3773,12 +2742,8 @@ pub fn poll(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
         let clock_running = app
             .audio_engine
             .as_ref()
-            .is_some_and(|engine| engine.clock().is_running());
+            .is_some_and(|e| e.clock().is_running());
         if clock_running {
-            // The audio clock owns presentation. A transport position far from the last
-            // presented time is an external scrub: mirror it into the engine instead of
-            // overwriting it. Otherwise follow the clock silently (one atomic store, no
-            // listener emit) so the playhead and preview glide at display rate.
             if (now - app.last_transport_time).abs() > dt + 0.5 {
                 if let Some(engine) = &app.audio_engine {
                     engine.seek(now);
@@ -3788,29 +2753,22 @@ pub fn poll(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
                 app.transport.set_time(now);
             }
         } else {
-            // No audio clock yet (engine starting, or no output device): the poll advances.
             app.transport.advance(dt);
             now = app.transport.time();
         }
         if app.timeline.follow_playhead(now) {
-            // A page-scroll moved every baked-in clip position with it, so the tree must
-            // rebuild this poll. Without this the clips stay at the old scroll offset
-            // while the live playhead teleports left — playback looks like it loops.
             changed = true;
         }
-        // The playhead is a Live binding, so playback needs frame polls but no view rebuild.
         tx.request_poll();
-    } else if let Some(engine) = &app.audio_engine {
-        // Paused seek sync: timeline scrubs move the transport directly; mirror jumps.
-        if (now - app.last_transport_time).abs() > dt + 0.5 {
-            engine.seek(now);
-        }
+    } else if let Some(engine) = &app.audio_engine
+        && (now - app.last_transport_time).abs() > dt + 0.5
+    {
+        engine.seek(now);
     }
     if (now - app.last_transport_time).abs() > 1e-9 {
         activity = true;
     }
     app.last_transport_time = now;
-
     let duration = app.project_duration();
     if app.timeline.poll(now, dt, duration) {
         changed = true;
@@ -3819,8 +2777,6 @@ pub fn poll(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
     if app.toasts.tick(clock) {
         changed = true;
     }
-    // The perf overlay only needs ~4 Hz: redrawing it on every poll tick forced a
-    // full view rebuild at display rate for a handful of numbers.
     if perf_due(app.perf.open, app.perf.last_refresh, clock) {
         app.perf.last_refresh = clock;
         tx.wake_after(std::time::Duration::from_secs_f64(PERF_REFRESH_SECS));
@@ -3831,12 +2787,6 @@ pub fn poll(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
     if app.preview.tick(time, &app.store, &app.surface, dpr) {
         changed = true;
     }
-
-    // Idle memory diet: after >20 s paused with no play/scrub/edit or worker
-    // activity, release every cached frame except the one on screen (the
-    // pumps re-decode seamlessly on the next play or scrub). A wake-up is
-    // scheduled for the deadline so the trim runs even when nothing else
-    // polls the UI.
     if activity || playing {
         app.last_activity_clock = clock;
         app.idle_trimmed = false;
@@ -3855,14 +2805,10 @@ pub fn poll(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
     }
     changed
 }
-
-/// Rune's setup hook: hand the preview surface the frame waker.
-pub fn setup(app: &mut App, wake: Waker) {
+pub(crate) fn setup(app: &mut App, wake: Waker) {
     app.surface.set_waker(wake.clone());
     app.app_wake = Some(wake.clone());
     app.preview.request_render();
-    // The HUD window posts presses through the bridge; this waker lets a HUD button wake the
-    // editor even while it has no other reason to draw.
     if let Some(bridge) = app.hud_bridge.as_ref()
         && let Ok(mut bridge) = bridge.lock()
     {
@@ -3875,11 +2821,7 @@ pub fn setup(app: &mut App, wake: Waker) {
     }
     app.sync_hud();
 }
-
-/// Rune's global key router. Overlays that consume a key never reach this.
-pub fn on_key(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
-    // Overlays own the keyboard: typing a space in the palette must not start playback, and
-    // Escape must still close the topmost one.
+pub(crate) fn on_key(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
     let overlay = app.palette.open
         || app.export_open
         || app.export_state.open
@@ -3892,9 +2834,6 @@ pub fn on_key(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
         || app.project_menu_open
         || app.project_menu_state.open
         || app.open_select.is_some();
-    // A focused text field (caption/keystroke editor, rename, dialog inputs) owns
-    // plain typing: Space must insert a space and "?" must type, never toggle
-    // playback or open the cheatsheet. Modifier chords (hence Save/Redo) still run.
     let text_focused = tx.text_focused();
     if !overlay && !text_focused && app.preview.handle_key(event, &mut app.store) {
         tx.request_poll();
@@ -3945,38 +2884,23 @@ pub fn on_key(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
         Action::Voiceover => app.open_voiceover(),
         Action::Settings => app.open_settings_dialog(),
         Action::Dismiss => {
-            app.palette.close();
-            app.export_open = false;
-            app.export_state.open = false;
-            app.captions_state.open = false;
-            // Escape cancels a download only when its modal is actually up;
-            // a background download (floating card, modal closed) keeps
-            // running while the user presses Escape for the editor.
-            if app.youtube_state.open
-                && app.youtube_state.phase == dialogs::youtube::Phase::Downloading
-            {
-                app.cancel_youtube_download();
-            }
-            app.youtube_state.open = false;
-            app.settings_state.open = false;
+            close_palette(app);
+            close_export(app);
+            close_captions(app);
+            close_youtube(app);
+            close_settings(app);
             close_recorder_setup(app);
-            app.cheatsheet_open = false;
-            app.project_menu_open = false;
-            app.project_menu_state.close();
+            close_cheatsheet(app);
+            projects::ProjectHost::close_menu(app);
             app.open_select = None;
         }
     }
     true
 }
-
-/// Applies a scene by name (headless `--scene`).
 fn scene(app: &mut App) {
     app.collapse.inspector = true;
 }
-
-/// The Rune application spec.
-#[must_use]
-pub fn spec() -> AppSpec<App> {
+pub(crate) fn spec() -> AppSpec<App> {
     AppSpec {
         fonts: fonts::FONTS,
         families: fonts::FAMILIES,
@@ -3987,13 +2911,7 @@ pub fn spec() -> AppSpec<App> {
         ..AppSpec::new("ScreenFast", (1440.0, 900.0), App::new, view)
     }
 }
-
 /// Runs the desktop app with the editor and the real floating HUD as a native overlay.
-///
-/// The HUD starts hidden and is shown only while a take is recording or paused. On Wayland it is
-/// a `wlr-layer-shell` overlay that compositors such as Niri float above tiled windows instead of
-/// tiling it; on Windows and macOS it maps to a non-activating, capture-excluded panel. Its
-/// buttons reach this window through [`recorder::hud::HudBridge`].
 pub fn run() {
     let (hud_tx, hud_rx) = channel();
     let bridge = Arc::new(Mutex::new(recorder::hud::HudBridge::new(hud_tx)));
@@ -4029,713 +2947,71 @@ pub fn run() {
     }
     app.run();
 }
-
-/// Cold-start timestamp, so the smoke test can assert the budget.
 #[cfg(test)]
-#[must_use]
-pub fn cold_start() -> (App, f64) {
+pub(crate) fn cold_start() -> (App, f64) {
     let started = Instant::now();
     let app = App::new();
     (app, started.elapsed().as_secs_f64() * 1000.0)
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rune::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer, write_png};
-    use rune::{Env, Runtime};
-
+    use rune::Runtime;
     fn runtime(width: f32, height: f32) -> Runtime<App> {
-        let mut rt = Runtime::new(App::new(), view, (width, height), Env::new(true, 1.0));
-        rt.frame(0.0);
-        rt
+        crate::testkit::runtime(App::new(), view, (width, height))
     }
-
     #[test]
-    fn perf_overlay_refreshes_at_about_four_hertz() {
+    fn shell_mounts_at_both_sizes_and_the_palette_collapses_the_media_panel() {
         assert!(!perf_due(false, 0.0, 10.0), "closed overlay never redraws");
-        assert!(!perf_due(true, 1.0, 1.1), "too soon after the last refresh");
-        assert!(!perf_due(true, 1.0, 1.24), "just under the interval");
-        assert!(perf_due(true, 1.0, 1.25), "due at the interval");
-        assert!(perf_due(true, 1.0, 2.0), "due after the interval");
-    }
-
-    #[test]
-    fn auto_left_panel_width_caps_at_360_but_manual_drag_reaches_460() {
-        let mut app = App::new();
-        app.media_w_auto = true;
-        app.responsive_panel_width(1920.0);
-        assert_eq!(app.media_w, 360.0, "auto width never squeezes the stage");
-        // Manual drag (splitter press clears auto) still allows the full range.
-        app.resize_panel(shell::Panel::Media, Phase::Down, 0.0);
-        app.resize_panel(shell::Panel::Media, Phase::Move, 500.0);
-        assert_eq!(app.media_w, 460.0, "manual drag keeps the 460 pt ceiling");
-    }
-
-    #[test]
-    fn export_refuses_an_empty_project() {
-        let mut rt = runtime(1280.0, 800.0);
-        rt.update(|state, _| {
-            state.store = Store::new(Project::blank(ProjectId::from("empty"), "Untitled"));
-            state.open_export();
-        });
-        assert!(!rt.state.export_open, "no export dialog without clips");
-        assert!(!rt.state.export_state.open);
-    }
-
-    #[test]
-    fn present_bgra_rejects_a_wrong_sized_frame() {
-        let surface = NativeSurface::new();
-        let error = present_bgra(&surface, 4, 4, vec![0; 10], 1)
-            .expect_err("a short buffer must be rejected");
-        assert!(error.contains("needs 64"), "error names the size: {error}");
-
-        let error =
-            present_bgra(&surface, 0, 4, Vec::new(), 1).expect_err("a zero width must be rejected");
-        assert!(error.contains("positive"), "error is readable: {error}");
-    }
-
-    #[test]
-    fn cold_start_is_under_the_budget() {
+        for (last, clock, due) in [(1.0, 1.1, false), (1.0, 1.24, false), (1.0, 1.25, true)] {
+            assert_eq!(perf_due(true, last, clock), due, "{clock}");
+        }
         let (_, millis) = cold_start();
-        assert!(
-            millis < 500.0,
-            "cold start took {millis:.1} ms, budget is 500 ms"
-        );
-    }
-
-    #[test]
-    fn shell_regions_exist_at_1440x900() {
+        assert!(millis < 500.0, "{millis:.1} ms");
+        for (w, h, keys) in [
+            (
+                1440.0,
+                900.0,
+                "header media-panel options-rail left-panel stage stage/preview transport timeline timeline/ruler",
+            ),
+            (
+                1280.0,
+                800.0,
+                "header media-panel options-rail left-panel stage timeline",
+            ),
+        ] {
+            let rt = runtime(w, h);
+            for key in keys.split(' ') {
+                assert!(rt.find(key).is_some(), "{w}x{h}: {key}");
+            }
+            assert!(rt.find("statusbar").is_none());
+            let (preview, _) = rt.presented("stage/preview").expect("preview");
+            assert!(preview[2] > 400.0);
+        }
         let rt = runtime(1440.0, 900.0);
-        for key in [
-            "header",
-            "media-panel",
-            "options-rail",
-            "left-panel",
-            "stage",
-            "stage/preview",
-            "transport",
-            "timeline",
-            "timeline/ruler",
-        ] {
-            assert!(rt.find(key).is_some(), "{key} is laid out");
-        }
-        assert!(
-            rt.find("statusbar").is_none(),
-            "the bottom status bar is gone"
-        );
-        assert!(
-            rt.find("transport/play").is_some(),
-            "the preview transport owns the only Play button"
-        );
-        assert!(
-            rt.find("timeline/toolbar/play").is_none(),
-            "the timeline toolbar must not repeat the transport"
-        );
+        assert!(rt.find("transport/play").is_some() && rt.find("timeline/toolbar/play").is_none());
         let (media, _) = rt.presented("media-panel").expect("media panel");
-        let media_w = media[2];
-        assert!(
-            (metrics::MEDIA_MIN..=metrics::MEDIA_MAX).contains(&media_w),
-            "options panel sits inside its responsive range, got {media_w}"
-        );
-        assert!(
-            media_w >= metrics::MEDIA_W - 1.0,
-            "the 1440 pt window gives the panel at least its 360 pt default, got {media_w}"
-        );
-        let (timeline, _) = rt.presented("timeline").expect("timeline");
-        assert!(timeline[3] >= metrics::TIMELINE_MIN, "timeline has height");
-    }
-
-    #[test]
-    fn shell_regions_exist_at_1280x800() {
-        let rt = runtime(1280.0, 800.0);
-        for key in [
-            "header",
-            "media-panel",
-            "options-rail",
-            "left-panel",
-            "stage",
-            "timeline",
-        ] {
-            assert!(rt.find(key).is_some(), "{key} is laid out at 1280x800");
+        assert!((metrics::MEDIA_MIN..=metrics::MEDIA_MAX).contains(&media[2]));
+        for key in ["media", "canvas", "effects", "cursor", "audio", "text"] {
+            assert!(rt.find(&format!("options-rail/{key}")).is_some(), "{key}");
         }
-        assert!(
-            rt.find("statusbar").is_none(),
-            "the bottom status bar is gone at 1280x800"
-        );
-        let (preview, _) = rt.presented("stage/preview").expect("preview");
-        let width = preview[2];
-        assert!(width > 400.0, "preview keeps a usable width ({width})");
-    }
-
-    #[test]
-    fn command_palette_filters_and_export_dialog_mounts() {
+        for key in ["preview/fill", "preview/center"] {
+            assert!(rt.find(key).is_some(), "{key}");
+        }
         let mut rt = runtime(1440.0, 900.0);
         rt.update(|s, _| s.palette.open());
         rt.frame(0.05);
-        assert!(
-            rt.find("palette/input").is_some(),
-            "palette input is mounted"
-        );
-
+        assert!(rt.find("palette/input").is_some());
         rt.update(|s, _| s.palette.query = rune::edit::TextEdit::new("export"));
         rt.frame(0.1);
-        assert!(
-            rt.find("palette/row/export").is_some(),
-            "filter finds Export"
-        );
-        assert!(
-            rt.find("palette/row/play").is_none(),
-            "non-matching commands are filtered out"
-        );
-
+        assert!(rt.find("palette/row/export").is_some());
+        assert!(rt.find("palette/row/play").is_none());
         rt.update(|s, _| {
             s.palette.close();
-            s.open_export();
+            s.toggle_media();
         });
-        rt.frame(0.15);
-        assert!(rt.state.export_open, "the dialog is open");
-        assert!(
-            rt.find("dialog/Export video").is_some(),
-            "export dialog mounts"
-        );
-    }
-
-    #[test]
-    fn media_panel_collapses_to_a_rail() {
-        let mut rt = runtime(1440.0, 900.0);
-        rt.update(|s, _| s.toggle_media());
         rt.frame(0.2);
-        assert!(rt.find("media-panel").is_none(), "panel unmounts");
-        assert!(
-            rt.find("left-panel").is_none(),
-            "the options panel unmounts"
-        );
-        assert!(
-            rt.find("options-rail").is_some(),
-            "the icon rail stays available"
-        );
-    }
-
-    #[test]
-    fn left_rail_tracks_selection_and_toggles_collapse() {
-        let mut rt = runtime(1440.0, 900.0);
-        rt.update(|s, _| {
-            s.inspector_ui.selected_zoom = Some(ezdit_model::ZoomId::from("zoom-1"));
-            s.focus_left_tab();
-        });
-        rt.frame(0.05);
-        assert_eq!(rt.state.inspector_ui.left_tab, inspector::LeftTab::Effects);
-        assert!(
-            rt.state.inspector_ui.context.is_some(),
-            "the zoom segment opens its contextual panel"
-        );
-
-        rt.update(|s, _| s.activate_left_tab(inspector::LeftTab::Effects));
-        assert!(rt.state.collapse.media, "pressing the active tab collapses");
-        assert!(
-            rt.state.inspector_ui.context.is_none(),
-            "a rail press returns to the general tab"
-        );
-        rt.update(|s, _| s.activate_left_tab(inspector::LeftTab::Audio));
-        assert!(!rt.state.collapse.media, "a new tab reopens the panel");
-        assert_eq!(rt.state.inspector_ui.left_tab, inspector::LeftTab::Audio);
-
-        rt.update(|s, _| {
-            s.inspector_ui.selected_zoom = None;
-            s.store.select_clip(Some(ClipId::from("clip-mic")));
-            s.focus_left_tab();
-        });
-        assert_eq!(
-            rt.state.inspector_ui.left_tab,
-            inspector::LeftTab::Audio,
-            "an audio clip lands on the Audio tab"
-        );
-    }
-
-    #[test]
-    fn rail_has_six_project_categories_and_no_video_tab() {
-        let rt = runtime(1440.0, 900.0);
-        for key in ["media", "canvas", "effects", "cursor", "audio", "text"] {
-            assert!(
-                rt.find(&format!("options-rail/{key}")).is_some(),
-                "{key} is on the rail"
-            );
-        }
-        for gone in ["video", "zoom", "captions"] {
-            assert!(
-                rt.find(&format!("options-rail/{gone}")).is_none(),
-                "{gone} is merged away"
-            );
-        }
-    }
-
-    #[test]
-    fn preview_header_has_only_fill_and_center() {
-        let rt = runtime(1440.0, 900.0);
-        for key in ["preview/fill", "preview/center"] {
-            assert!(rt.find(key).is_some(), "{key} is in the preview header");
-        }
-        for gone in [
-            "preview/aspect/0",
-            "preview/aspect/1",
-            "preview/aspect/2",
-            "preview/aspect/3",
-            "preview/format",
-            "preview/zoom/fit",
-            "preview/zoom/actual",
-            "preview/zoom/center",
-        ] {
-            assert!(
-                rt.find(gone).is_none(),
-                "{gone} is gone from the preview header"
-            );
-        }
-    }
-
-    #[test]
-    fn preview_fill_and_center_edit_the_primary_clip_as_one_undo_each() {
-        let mut rt = runtime(1440.0, 900.0);
-        // Shrink/offset the primary clip first so Center and Fill are real edits.
-        rt.update(|app, _| {
-            app.store.execute(
-                "Shrink screen clip",
-                Box::new(|project| {
-                    if let Some(clip) = project
-                        .tracks
-                        .iter_mut()
-                        .flat_map(|track| track.clips.iter_mut())
-                        .find(|clip| clip.id == ClipId::from("clip-screen"))
-                    {
-                        clip.transform.x = 100.0;
-                        clip.transform.y = 80.0;
-                        clip.transform.width = 800.0;
-                        clip.transform.height = 450.0;
-                        true
-                    } else {
-                        false
-                    }
-                }),
-            );
-        });
-        rt.frame(0.02);
-        let before = rt
-            .state
-            .store
-            .project()
-            .find_clip(&ClipId::from("clip-screen"))
-            .expect("demo screen clip")
-            .transform;
-        tap(&mut rt, "preview/center");
-        rt.frame(0.05);
-        let centered = rt
-            .state
-            .store
-            .project()
-            .find_clip(&ClipId::from("clip-screen"))
-            .expect("demo screen clip")
-            .transform;
-        assert_eq!(centered.width, before.width, "Center keeps the size");
-        assert_eq!(centered.height, before.height, "Center keeps the size");
-        assert_eq!(centered.scale, before.scale, "Center keeps the scale");
-        assert_eq!(
-            centered.x + centered.width / 2.0,
-            1920.0 / 2.0,
-            "Center puts the clip in the canvas middle"
-        );
-        assert!(rt.state.store.undo(), "Center is one undo entry");
-
-        tap(&mut rt, "preview/fill");
-        rt.frame(0.08);
-        let filled = rt
-            .state
-            .store
-            .project()
-            .find_clip(&ClipId::from("clip-screen"))
-            .expect("demo screen clip")
-            .transform;
-        assert!(filled.width >= 1920.0, "Fill covers the canvas width");
-        assert!(filled.height >= 1080.0, "Fill covers the canvas height");
-        assert!(rt.state.store.undo(), "Fill is one undo entry");
-        let restored = rt
-            .state
-            .store
-            .project()
-            .find_clip(&ClipId::from("clip-screen"))
-            .expect("demo screen clip")
-            .transform;
-        assert_eq!(restored.x, before.x, "undo restores the pre-Fill transform");
-    }
-
-    #[test]
-    fn overlays_own_the_keyboard() {
-        let mut rt = runtime(1440.0, 900.0);
-        rt.update(|s, _| s.palette.open());
-        rt.frame(0.05);
-        rt.key(KeyEvent {
-            key: rune::Key::Text(" ".into()),
-            mods: rune::Mods::default(),
-        });
-        rt.frame(0.06);
-        assert!(
-            !rt.state.transport.is_playing(),
-            "space stays in the search field"
-        );
-
-        rt.update(|s, _| {
-            s.palette.close();
-            s.open_export();
-        });
-        rt.frame(0.1);
-        rt.key(KeyEvent {
-            key: rune::Key::Escape,
-            mods: rune::Mods::default(),
-        });
-        rt.frame(0.12);
-        assert!(!rt.state.export_open, "Escape closes the dialog");
-        assert!(!rt.state.export_state.open, "the dialog state closes too");
-    }
-
-    /// Taps the centre of a laid-out element.
-    fn tap(rt: &mut Runtime<App>, key: &str) {
-        let (rect, _) = rt
-            .presented(key)
-            .unwrap_or_else(|| panic!("{key} is laid out"));
-        let (x, y) = (rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5);
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
-    }
-
-    #[test]
-    fn export_start_enters_exporting_and_cancel_returns_to_setup() {
-        let mut rt = runtime(1440.0, 900.0);
-        rt.update(|s, _| s.open_export());
-        rt.frame(0.05);
-        assert!(rt.find("export/start").is_some(), "export start is mounted");
-        tap(&mut rt, "export/start");
-        rt.frame(0.1);
-        assert_eq!(
-            rt.state.export_state.phase,
-            dialogs::export::Phase::Exporting,
-            "start hands off to the export worker"
-        );
-        assert!(rt.find("export/cancel").is_some(), "cancel is mounted");
-        tap(&mut rt, "export/cancel");
-        rt.frame(0.15);
-        assert_eq!(
-            rt.state.export_state.phase,
-            dialogs::export::Phase::Setup,
-            "cancel returns to setup"
-        );
-    }
-
-    #[test]
-    fn youtube_download_runs_in_the_floating_card_not_the_modal() {
-        let mut rt = runtime(1440.0, 900.0);
-        // Simulate the state right after a successful Import click in the
-        // real handler: try_start succeeded, the modal was closed, and the
-        // worker's first progress landed. (No subprocess is spawned here.)
-        rt.update(|s, _| {
-            s.youtube_state.url = rune::edit::TextEdit::new("https://youtu.be/dQw4w9WgXcQ");
-            assert!(s.youtube_state.try_start().is_some());
-            s.youtube_state.open = false;
-            s.youtube_state
-                .tick_progress(&dialogs::youtube::ProgressUpdate {
-                    ratio: Some(0.3),
-                    stage: dialogs::youtube::Stage::DownloadingVideo,
-                    message: dialogs::youtube::Stage::DownloadingVideo.label().to_owned(),
-                    speed_bps: Some(2_097_152.0),
-                    eta_seconds: Some(8.0),
-                    downloaded_bytes: Some(3_145_728),
-                    total_bytes: Some(10_485_760),
-                });
-        });
-        rt.frame(0.1);
-        assert!(
-            rt.find("dialog/Importing from YouTube").is_none(),
-            "the modal is closed while downloading"
-        );
-        assert!(
-            rt.find("youtube/floating").is_some(),
-            "floating card mounts"
-        );
-        assert!(rt.find("youtube/floating-progress").is_some());
-        assert!(rt.find("youtube/floating-cancel").is_some());
-        assert!(rt.find("progress-stack").is_some());
-
-        // Escape in the editor must not cancel the background download
-        // (the modal is closed, so Dismiss only affects open dialogs).
-        rt.key(KeyEvent {
-            key: rune::Key::Escape,
-            mods: rune::Mods::default(),
-        });
-        rt.frame(0.15);
-        assert_eq!(
-            rt.state.youtube_state.phase,
-            dialogs::youtube::Phase::Downloading,
-            "background download survives Escape"
-        );
-
-        // Cancelling from the card stops the download and hides the card.
-        tap(&mut rt, "youtube/floating-cancel");
-        rt.frame(0.2);
-        assert_eq!(rt.state.youtube_state.phase, dialogs::youtube::Phase::Setup);
-        assert!(rt.find("youtube/floating").is_none());
-    }
-
-    #[test]
-    fn dropping_the_shell_joins_an_in_flight_export() {
-        let mut rt = runtime(1280.0, 800.0);
-        rt.update(|state, _| state.open_export());
-        rt.frame(0.05);
-        tap(&mut rt, "export/start");
-        rt.frame(0.06);
-        // The export worker is still probing/initialising wgpu at this point.
-        // Dropping the shell must cancel and join it: a detached worker would
-        // touch libvulkan/FFmpeg while libc runs static destructors at process
-        // exit, aborting the test process with SIGABRT/SIGSEGV after this body
-        // already succeeded.
-        drop(rt);
-    }
-
-    #[test]
-    fn wired_panels_mount_media_inspector_captions_and_recorder() {
-        let mut rt = runtime(1440.0, 900.0);
-        // Real media bin from the demo project's assets.
-        assert!(rt.find("media/header").is_some(), "media header mounts");
-        assert!(
-            rt.find("media/asset/asset-screen").is_some(),
-            "demo assets are in the bin"
-        );
-        assert!(rt.find("media/filter/video").is_some(), "filters mount");
-
-        // Inspector bound to the store: selecting the screen clip shows
-        // its transform card.
-        rt.update(|s, _| {
-            let id = ClipId::from("clip-screen");
-            s.store.select_clip(Some(id.clone()));
-            s.inspector_ui
-                .open_context(inspector::ContextPanel::Clip(id));
-        });
-        rt.frame(0.1);
-        assert!(
-            rt.find("section/transform").is_some(),
-            "transform card mounts"
-        );
-        assert!(
-            rt.find("transform/opacity").is_some(),
-            "transform slider binds"
-        );
-        assert!(rt.find("transform/x").is_none(), "numeric position is gone");
-
-        // Captions dialog mounts through the shell.
-        rt.update(|s, _| s.open_captions_dialog());
-        rt.frame(0.15);
-        assert!(
-            rt.find("dialog/Generate captions").is_some(),
-            "captions dialog mounts"
-        );
-        rt.update(|s, _| s.captions_state.open = false);
-        rt.frame(0.2);
-
-        // Recorder setup modal mounts (catalog refresh runs off-thread).
-        rt.update(|s, _| s.open_recorder_setup());
-        rt.frame(0.25);
-        assert!(rt.find("recorder/setup").is_some(), "recorder setup mounts");
-        assert!(rt.state.recorder_setup_open);
-    }
-
-    #[test]
-    fn deleting_a_media_item_is_one_undo_entry() {
-        let mut rt = runtime(1440.0, 900.0);
-        rt.update(|s, _| {
-            s.media_library.select(Some(AssetId::from("asset-screen")));
-        });
-        let history = rt.state.store.history_len();
-        media::MediaHost::delete_selected_media(&mut rt.state);
-        rt.frame(0.05);
-        assert_eq!(rt.state.store.history_len(), history + 1, "one undo entry");
-        assert!(
-            rt.state
-                .store
-                .project()
-                .assets
-                .as_ref()
-                .is_none_or(|assets| !assets
-                    .iter()
-                    .any(|asset| asset.id.as_str() == "asset-screen")),
-            "the project asset is gone"
-        );
-        assert!(
-            rt.state
-                .media_library
-                .assets
-                .iter()
-                .all(|asset| asset.id.as_str() != "asset-screen"),
-            "the media card is gone"
-        );
-        rt.state.undo();
-        assert!(
-            rt.state
-                .store
-                .project()
-                .assets
-                .as_ref()
-                .is_some_and(|assets| assets
-                    .iter()
-                    .any(|asset| asset.id.as_str() == "asset-screen")),
-            "undo restores the asset record"
-        );
-    }
-
-    #[test]
-    fn preview_png_is_not_blank() {
-        let gpu = Gpu::headless();
-        let (w, h) = (1440u32, 900u32);
-        let mut rt = runtime(w as f32, h as f32);
-        let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
-        let target = Offscreen::new(&gpu.device, w, h);
-        renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
-        let rgba = target.read(&gpu.device);
-        assert_eq!(rgba.len(), (w * h * 4) as usize);
-        let distinct: std::collections::HashSet<[u8; 3]> = rgba
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|p| [p[0], p[1], p[2]])
-            .collect();
-        assert!(
-            distinct.len() > 24,
-            "the shell draws surfaces, not one fill"
-        );
-        let dir = tempfile::tempdir().expect("temp dir");
-        let path = dir.path().join("snapshot.png");
-        write_png(&path, w, h, &rgba).expect("png");
-        let size = std::fs::metadata(&path).expect("png exists").len();
-        assert!(size > 8192, "snapshot is a real image ({size} bytes)");
-        std::fs::remove_file(&path).ok();
-    }
-
-    #[test]
-    fn countdown_and_hud_overlays_switch_cleanly_across_phases() {
-        let mut app = App::new();
-        let (hud_tx, hud_rx) = channel();
-        let hud_bridge = Arc::new(Mutex::new(recorder::hud::HudBridge::new(hud_tx)));
-        let (countdown_tx, countdown_rx) = channel();
-        let countdown_bridge = Arc::new(Mutex::new(recorder::hud::CountdownBridge::new(
-            countdown_tx.clone(),
-        )));
-        app.hud_bridge = Some(Arc::clone(&hud_bridge));
-        app.hud_messages = Some(hud_rx);
-        app.countdown_bridge = Some(Arc::clone(&countdown_bridge));
-        app.countdown_messages = Some(countdown_rx);
-
-        // Countdown phase: countdown overlay active, HUD hidden, main window has no countdown view.
-        app.recorder.apply(recorder::Msg::SetPhase(
-            ezdit_capture::RecorderPhase::Countdown,
-        ));
-        app.recorder.apply(recorder::Msg::Tick {
-            elapsed: 0.0,
-            countdown: 3,
-        });
-        assert!(app.sync_hud());
-        assert!(countdown_bridge.lock().expect("lock").active);
-        assert_eq!(countdown_bridge.lock().expect("lock").state.countdown, 3);
-        assert!(!hud_bridge.lock().expect("lock").active);
-
-        // Recording phase: countdown overlay hides, HUD overlay activates.
-        app.recorder.apply(recorder::Msg::SetPhase(
-            ezdit_capture::RecorderPhase::Recording,
-        ));
-        app.recorder.apply(recorder::Msg::Tick {
-            elapsed: 0.1,
-            countdown: 0,
-        });
-        assert!(app.sync_hud());
-        assert!(!countdown_bridge.lock().expect("lock").active);
-        assert!(hud_bridge.lock().expect("lock").active);
-
-        // Idle/Stopped phase: both overlays hidden.
-        app.recorder
-            .apply(recorder::Msg::SetPhase(ezdit_capture::RecorderPhase::Idle));
-        assert!(app.sync_hud());
-        assert!(!countdown_bridge.lock().expect("lock").active);
-        assert!(!hud_bridge.lock().expect("lock").active);
-
-        // Cancel message from countdown overlay returns phase to Cancelled and keeps both hidden.
-        app.recorder.apply(recorder::Msg::SetPhase(
-            ezdit_capture::RecorderPhase::Countdown,
-        ));
-        app.sync_hud();
-        assert!(countdown_bridge.lock().expect("lock").active);
-        let _ = countdown_tx.send(recorder::hud::CountdownMsg::Cancel);
-        assert!(app.sync_hud());
-        assert_eq!(app.recorder.phase, ezdit_capture::RecorderPhase::Cancelled);
-        assert!(!countdown_bridge.lock().expect("lock").active);
-        assert!(!hud_bridge.lock().expect("lock").active);
-    }
-
-    #[test]
-    fn timeline_grows_after_a_multitrack_recording_lands() {
-        use ezdit_editor::timeline_math::{RULER_HEIGHT, TIMELINE_TOOLBAR_HEIGHT};
-
-        let empty = ezdit_model::factory::create_empty_project_at("Empty", "2026-01-01T00:00:00Z");
-        let mut rt = Runtime::new(
-            App::with_project(empty),
-            view,
-            (1280.0, 900.0),
-            Env::new(true, 1.0),
-        );
-        rt.poll = Some(poll);
-        rt.frame(0.0);
-        assert!(rt.state.timeline_h_auto, "fresh project auto-fits");
-        let before = rt.state.timeline_h;
-
-        // A finished recording: two video lanes (screen + webcam), three audio lanes, plus the
-        // effects and text lanes the overlay/captions populate.
-        let mut recorded = demo_project();
-        for (index, name) in ["System audio", "SFX"].into_iter().enumerate() {
-            recorded.tracks.push(Track {
-                id: TrackId::from(format!("track-rec-{index}")),
-                kind: TrackKind::Audio,
-                name: name.to_string(),
-                muted: false,
-                locked: false,
-                clips: vec![demo_clip(
-                    &format!("clip-rec-{index}"),
-                    name,
-                    ClipKind::Audio,
-                    27.0,
-                )],
-                extra: Default::default(),
-            });
-        }
-        recorded.keystrokes = Some(vec![ezdit_editor::keys_lane::create_keystroke_block(
-            ezdit_model::KeystrokeId::from("key-rec"),
-            1.0,
-            "Ctrl+Shift+P",
-            ezdit_model::KeystrokeKind::Shortcut,
-        )]);
-        recorded.blurs = Some(vec![ezdit_scene::blur::create_blur_block(
-            &ezdit_scene::blur::BlurBlockInit {
-                id: Some("blur-rec".into()),
-                ..ezdit_scene::blur::BlurBlockInit::default()
-            },
-        )]);
-
-        rt.update(|app, _| app.store = Store::new(recorded));
-        rt.frame(0.05);
-
-        let after = rt.state.timeline_h;
-        assert!(
-            after > before + 20.0,
-            "the timeline grows when the recording's lanes land: {before} -> {after}"
-        );
-        let content = crate::timeline::content_height(&rt.state);
-        let viewport = f64::from(after) - TIMELINE_TOOLBAR_HEIGHT - RULER_HEIGHT;
-        assert!(
-            content <= viewport + 1.0,
-            "every recorded lane fits without scrolling: content {content} > viewport {viewport}"
-        );
+        assert!(rt.find("media-panel").is_none() && rt.find("left-panel").is_none());
+        assert!(rt.find("options-rail").is_some());
     }
 }

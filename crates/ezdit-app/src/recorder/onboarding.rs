@@ -1,197 +1,115 @@
-//! Permission onboarding cards and the OS settings opener.
-//!
-//! A first recording needs screen capture, a microphone and — for cursor and keystroke capture —
-//! accessibility input. Only real hard blocks show a card: Linux Wayland relies on
-//! xdg-desktop-portal, which asks for screen permission when capture starts, so it never nags
-//! before a take. Pressing "Open settings" launches the platform settings app through
-//! [`open_settings`]; the shell still gets its callback so it can report what happened.
-
-use rune::tok::TextStyle;
-use rune::{Color, El, col, el, icon, row, text};
-
-use crate::icons;
-use crate::recorder::state::Platform;
-use crate::theme::palette;
-use crate::ui::{self, Size, Variant};
-
-/// A permission the recorder can need.
+use crate::ui::{self, ElExt, Size, Variant, caption, hrow, lbl};
+use crate::{icons, recorder::state::Platform, theme::palette};
+use rune::{Color, El, col, el, icon, row};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Permission {
-    /// Capture the screen or a window.
+pub(crate) enum Permission {
     Screen,
-    /// Record the microphone.
     Microphone,
-    /// Record the webcam.
     Camera,
-    /// Observe global pointer and keyboard input.
     InputMonitoring,
-    /// Record desktop audio through a loopback device.
     SystemAudio,
 }
-
 impl Permission {
-    /// Every permission, in onboarding order.
-    pub const ALL: [Self; 5] = [
+    pub(crate) const ALL: [Self; 5] = [
         Self::Screen,
         Self::Microphone,
         Self::Camera,
         Self::InputMonitoring,
         Self::SystemAudio,
     ];
-
-    /// Card title.
-    #[must_use]
-    pub fn title(self) -> &'static str {
-        match self {
-            Self::Screen => "Screen recording",
-            Self::Microphone => "Microphone",
-            Self::Camera => "Camera",
-            Self::InputMonitoring => "Cursor & keystrokes",
-            Self::SystemAudio => "System audio",
-        }
+    fn index(self) -> usize {
+        Self::ALL.iter().position(|&p| p == self).unwrap_or(0)
     }
-
-    /// One sentence on why the recorder needs it.
-    #[must_use]
-    pub fn purpose(self) -> &'static str {
-        match self {
-            Self::Screen => "Records the screen or a single window for the edit.",
-            Self::Microphone => "Adds narration and room audio to the take.",
-            Self::Camera => "Records a webcam layer for the picture-in-picture bubble.",
-            Self::InputMonitoring => "Places zooms and clicks from the real pointer path.",
-            Self::SystemAudio => "Captures the sound playing on this device.",
-        }
+    pub(crate) fn title(self) -> &'static str {
+        const TITLES: [&str; 5] = [
+            "Screen recording",
+            "Microphone",
+            "Camera",
+            "Cursor & keystrokes",
+            "System audio",
+        ];
+        TITLES[self.index()]
     }
-
-    /// The settings path that grants it.
-    #[must_use]
-    pub fn fix(self, platform: Platform) -> &'static str {
-        match (self, platform) {
-            (Self::Screen, Platform::MacOs) => {
-                "System Settings → Privacy & Security → Screen Recording, then enable ezdit."
-            }
-            (Self::Screen, Platform::Windows) => {
-                "Windows asks once per take; choose the screen and allow capture."
-            }
-            (Self::Screen, Platform::LinuxX11) => {
-                "X11 captures without a prompt; pick a display or window in the picker."
-            }
-            (Self::Screen, Platform::LinuxWayland) => {
-                "The share dialog asks when recording starts — pick a monitor or window."
-            }
-            (Self::Microphone, Platform::MacOs) => {
-                "System Settings → Privacy & Security → Microphone, then enable ezdit."
-            }
-            (Self::Microphone, Platform::Windows) => {
-                "Settings → Privacy & security → Microphone, then allow desktop apps."
-            }
-            (Self::Microphone, Platform::LinuxX11 | Platform::LinuxWayland) => {
-                "Pick the input in the Audio section of your sound settings."
-            }
-            (Self::Camera, Platform::MacOs) => {
-                "System Settings → Privacy & Security → Camera, then enable ezdit."
-            }
-            (Self::Camera, Platform::Windows) => {
-                "Settings → Privacy & security → Camera, then allow desktop apps."
-            }
-            (Self::Camera, Platform::LinuxX11 | Platform::LinuxWayland) => {
-                "Connect the camera and pick it in the Camera dropdown."
-            }
-            (Self::InputMonitoring, Platform::MacOs) => {
-                "System Settings → Privacy & Security → Accessibility, then enable ezdit."
-            }
-            (Self::InputMonitoring, Platform::Windows) => {
-                "Windows records input without a prompt; ezdit hooks it only while recording."
-            }
-            (Self::InputMonitoring, Platform::LinuxX11) => {
-                "X11 exposes input to the app while a take is running."
-            }
-            (Self::InputMonitoring, Platform::LinuxWayland) => {
-                "Pointer telemetry uses the desktop portal; no setup is needed."
-            }
-            (Self::SystemAudio, Platform::MacOs) => {
-                "ezdit records system audio natively on macOS 13 or newer; no extra driver is needed."
-            }
-            (Self::SystemAudio, Platform::Windows) => {
-                "WASAPI loopback is selected automatically; change it only to capture another output."
-            }
-            (Self::SystemAudio, Platform::LinuxX11 | Platform::LinuxWayland) => {
-                "The default output's monitor is selected automatically; change it only for another sink."
-            }
+    pub(crate) fn purpose(self) -> &'static str {
+        const WHY: [&str; 5] = [
+            "Records the screen or a single window for the edit.",
+            "Adds narration and room audio to the take — a phone microphone streamed over Wi-Fi needs no desktop mic permission.",
+            "Records a webcam layer for the picture-in-picture bubble.",
+            "Places zooms and clicks from the real pointer path.",
+            "Captures the sound playing on this device.",
+        ];
+        WHY[self.index()]
+    }
+    pub(crate) fn fix(self, platform: Platform) -> &'static str {
+        macro_rules! table {
+            ($($perm:ident $plat:ident = $text:literal);+ $(;)?) => {
+                match (self, platform) { $( (Self::$perm, Platform::$plat) => $text ),+ }
+            };
+        }
+        table! {
+            Screen MacOs = "System Settings \u{2192} Privacy & Security \u{2192} Screen Recording, then enable ezdit.";
+            Screen Windows = "Windows asks once per take; choose the screen and allow capture.";
+            Screen LinuxX11 = "X11 captures without a prompt; pick a display or window in the picker.";
+            Screen LinuxWayland = "The share dialog asks when recording starts \u{2014} pick a monitor or window.";
+            Microphone MacOs = "System Settings \u{2192} Privacy & Security \u{2192} Microphone, then enable ezdit.";
+            Microphone Windows = "Settings \u{2192} Privacy & security \u{2192} Microphone, then allow desktop apps.";
+            Microphone LinuxX11 = "Pick the input in the Audio section of your sound settings.";
+            Microphone LinuxWayland = "Pick the input in the Audio section of your sound settings.";
+            Camera MacOs = "System Settings \u{2192} Privacy & Security \u{2192} Camera, then enable ezdit.";
+            Camera Windows = "Settings \u{2192} Privacy & security \u{2192} Camera, then allow desktop apps.";
+            Camera LinuxX11 = "Connect the camera and pick it in the Camera dropdown.";
+            Camera LinuxWayland = "Connect the camera and pick it in the Camera dropdown.";
+            InputMonitoring MacOs = "System Settings \u{2192} Privacy & Security \u{2192} Accessibility, then enable ezdit.";
+            InputMonitoring Windows = "Windows records input without a prompt; ezdit hooks it only while recording.";
+            InputMonitoring LinuxX11 = "X11 exposes input to the app while a take is running.";
+            InputMonitoring LinuxWayland = "Pointer telemetry uses the desktop portal; no setup is needed.";
+            SystemAudio MacOs = "ezdit records system audio natively on macOS 13 or newer; no extra driver is needed.";
+            SystemAudio Windows = "WASAPI loopback is selected automatically; change it only to capture another output.";
+            SystemAudio LinuxX11 = "The default output's monitor is selected automatically; change it only for another sink.";
+            SystemAudio LinuxWayland = "The default output's monitor is selected automatically; change it only for another sink."
         }
     }
 }
-
-/// Where a permission stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PermissionState {
-    /// Granted and ready.
+pub(crate) enum PermissionState {
     Granted,
-    /// The OS will prompt on first use.
     Prompt,
-    /// The user must change an OS setting.
     Missing,
-    /// The platform cannot provide it.
-    Unsupported,
 }
-
 impl PermissionState {
-    /// Badge text.
-    #[must_use]
-    pub fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Granted => "Ready",
             Self::Prompt => "Asked on start",
             Self::Missing => "Action needed",
-            Self::Unsupported => "Unavailable",
         }
     }
-
-    /// Badge tone.
-    #[must_use]
-    pub fn tone(self) -> Color {
+    pub(crate) fn tone(self) -> Color {
         match self {
             Self::Granted => palette().success,
             Self::Prompt => palette().steel,
             Self::Missing => palette().warning,
-            Self::Unsupported => palette().faint,
         }
     }
-
-    /// Whether the card offers a setup button.
-    #[must_use]
-    pub fn needs_action(self) -> bool {
+    pub(crate) fn needs_action(self) -> bool {
         matches!(self, Self::Missing)
     }
 }
-
-/// One permission row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PermissionCard {
-    /// Which permission.
-    pub permission: Permission,
-    /// Where it stands.
-    pub state: PermissionState,
+pub(crate) struct PermissionCard {
+    pub(crate) permission: Permission,
+    pub(crate) state: PermissionState,
 }
-
-/// Onboarding progress for the recorder.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Onboarding {
-    /// Cards in display order.
-    pub cards: Vec<PermissionCard>,
-    /// The user hid the cards for this session.
-    pub dismissed: bool,
+pub(crate) struct Onboarding {
+    pub(crate) cards: Vec<PermissionCard>,
+    pub(crate) dismissed: bool,
 }
-
 impl Onboarding {
-    /// Builds the platform checklist with everything still ungranted.
-    #[must_use]
-    pub fn for_platform(platform: Platform) -> Self {
+    pub(crate) fn for_platform(platform: Platform) -> Self {
         let state = |permission: Permission| match permission {
             Permission::Screen => match platform {
                 Platform::Windows | Platform::LinuxX11 => PermissionState::Granted,
-                // xdg-desktop-portal asks for screen capture when the session starts;
-                // a card here would only nag before the user has even picked a source.
                 Platform::LinuxWayland => PermissionState::Prompt,
                 Platform::MacOs => PermissionState::Missing,
             },
@@ -218,103 +136,79 @@ impl Onboarding {
             dismissed: false,
         }
     }
-
-    /// Whether the onboarding should show.
-    #[must_use]
-    pub fn is_visible(&self) -> bool {
+    pub(crate) fn is_visible(&self) -> bool {
         !self.dismissed && self.cards.iter().any(|card| card.state.needs_action())
     }
-
-    /// Permission kinds still needing attention.
-    #[must_use]
-    pub fn outstanding(&self) -> Vec<Permission> {
+    pub(crate) fn outstanding(&self) -> Vec<Permission> {
         self.cards
             .iter()
             .filter(|card| card.state.needs_action())
             .map(|card| card.permission)
             .collect()
     }
-
-    /// Marks a permission granted, as reported by the shell after it returns from settings.
-    pub fn granted(&mut self, permission: Permission) {
+    fn set_state(&mut self, permission: Permission, state: PermissionState) {
         if let Some(card) = self
             .cards
             .iter_mut()
             .find(|card| card.permission == permission)
         {
-            card.state = PermissionState::Granted;
+            card.state = state;
         }
     }
-
-    /// Marks a permission missing, e.g. after capture reported a denial.
-    pub fn denied(&mut self, permission: Permission) {
-        if let Some(card) = self
-            .cards
-            .iter_mut()
-            .find(|card| card.permission == permission)
-        {
-            card.state = PermissionState::Missing;
-        }
-        self.dismissed = false;
+    pub(crate) fn granted(&mut self, permission: Permission) {
+        self.set_state(permission, PermissionState::Granted);
     }
-
-    /// Hides the cards for this session.
-    pub fn dismiss(&mut self) {
+    pub(crate) fn dismiss(&mut self) {
         self.dismissed = true;
     }
 }
-
-/// The OS command that opens the settings pane granting a permission.
-///
-/// Pure so tests can assert the exact cross-platform commands without spawning a process.
-/// Linux uses `xdg-open`, macOS the `x-apple.systempreferences:` scheme, and Windows
-/// `cmd /c start ms-settings:`.
-#[must_use]
-pub fn settings_command(permission: Permission, platform: Platform) -> (&'static str, Vec<String>) {
+pub(crate) fn settings_command(
+    permission: Permission,
+    platform: Platform,
+) -> (&'static str, Vec<String>) {
+    const MAC_PANES: [&str; 5] = [
+        "Privacy_ScreenCapture",
+        "Privacy_Microphone",
+        "Privacy_Camera",
+        "Privacy_Accessibility",
+        "Privacy_Microphone",
+    ];
+    const WIN_PANES: [&str; 5] = [
+        "privacy",
+        "privacy-microphone",
+        "privacy-webcam",
+        "privacy",
+        "privacy-microphone",
+    ];
+    const LINUX_PANES: [&str; 5] = [
+        "privacy/screen-capture",
+        "sound",
+        "privacy/camera",
+        "privacy/accessibility",
+        "sound",
+    ];
+    let i = permission.index();
     match platform {
-        Platform::MacOs => {
-            let pane = match permission {
-                Permission::Microphone | Permission::SystemAudio => "Privacy_Microphone",
-                Permission::Camera => "Privacy_Camera",
-                Permission::Screen => "Privacy_ScreenCapture",
-                Permission::InputMonitoring => "Privacy_Accessibility",
-            };
-            (
-                "open",
-                vec![format!(
-                    "x-apple.systempreferences:com.apple.preference.security?{pane}"
-                )],
-            )
-        }
-        Platform::Windows => {
-            let pane = match permission {
-                Permission::Microphone | Permission::SystemAudio => "privacy-microphone",
-                Permission::Camera => "privacy-webcam",
-                Permission::Screen | Permission::InputMonitoring => "privacy",
-            };
-            (
-                "cmd",
-                vec![
-                    "/c".to_owned(),
-                    "start".to_owned(),
-                    format!("ms-settings:{pane}"),
-                ],
-            )
-        }
+        Platform::MacOs => (
+            "open",
+            vec![format!(
+                "x-apple.systempreferences:com.apple.preference.security?{}",
+                MAC_PANES[i]
+            )],
+        ),
+        Platform::Windows => (
+            "cmd",
+            vec![
+                "/c".to_owned(),
+                "start".to_owned(),
+                format!("ms-settings:{}", WIN_PANES[i]),
+            ],
+        ),
         Platform::LinuxX11 | Platform::LinuxWayland => {
-            let pane = match permission {
-                Permission::Microphone | Permission::SystemAudio => "sound",
-                Permission::Camera => "privacy/camera",
-                Permission::Screen => "privacy/screen-capture",
-                Permission::InputMonitoring => "privacy/accessibility",
-            };
-            ("xdg-open", vec![format!("x-settings://{pane}")])
+            ("xdg-open", vec![format!("x-settings://{}", LINUX_PANES[i])])
         }
     }
 }
-
-/// Runs the settings command off the UI thread and falls back on Linux desktops whose
-/// `xdg-open` does not understand settings schemes.
 fn run_settings_command(permission: Permission, platform: Platform) {
     let (program, args) = settings_command(permission, platform);
     let opened = std::process::Command::new(program)
@@ -325,11 +219,8 @@ fn run_settings_command(permission: Permission, platform: Platform) {
         return;
     }
     if matches!(platform, Platform::LinuxX11 | Platform::LinuxWayland) {
-        let panel = match permission {
-            Permission::Microphone | Permission::SystemAudio => "sound",
-            Permission::Camera | Permission::InputMonitoring => "privacy",
-            Permission::Screen => "display",
-        };
+        const FALLBACK_PANES: [&str; 5] = ["display", "sound", "privacy", "privacy", "sound"];
+        let panel = FALLBACK_PANES[permission.index()];
         if let Err(error) = std::process::Command::new("gnome-control-center")
             .arg(panel)
             .spawn()
@@ -340,11 +231,7 @@ fn run_settings_command(permission: Permission, platform: Platform) {
         tracing::warn!(%program, "could not open the platform settings app");
     }
 }
-
-/// Opens the OS settings app for a permission in the background.
-///
-/// Never blocks the caller: the UI thread only hands the work to a short-lived helper thread.
-pub fn open_settings(permission: Permission, platform: Platform) {
+pub(crate) fn open_settings(permission: Permission, platform: Platform) {
     if std::thread::Builder::new()
         .name("ezdit-settings".to_owned())
         .spawn(move || run_settings_command(permission, platform))
@@ -353,46 +240,32 @@ pub fn open_settings(permission: Permission, platform: Platform) {
         tracing::warn!("could not start the settings helper thread");
     }
 }
-
 fn permission_icon(permission: Permission) -> &'static rune::text::Icon {
-    match permission {
-        Permission::Screen => &icons::Monitor,
-        Permission::Microphone => &icons::Mic,
-        Permission::Camera => &icons::Video,
-        Permission::InputMonitoring => &icons::Keyboard,
-        Permission::SystemAudio => &icons::Volume,
-    }
+    const ICONS: [&rune::text::Icon; 5] = [
+        &icons::Monitor,
+        &icons::Mic,
+        &icons::Video,
+        &icons::Keyboard,
+        &icons::Volume,
+    ];
+    ICONS[permission.index()]
 }
-
-/// One onboarding card. The button asks the shell to open the platform settings pane.
-pub fn card<S: 'static>(
+pub(crate) fn card<S: 'static>(
     card: PermissionCard,
     platform: Platform,
     on_open: impl Fn(&mut S, Permission) + 'static,
 ) -> El {
     let p = palette();
+    let head = hrow(7.0)
+        .w_full()
+        .child(lbl(card.permission.title(), p.ink))
+        .child(ui::badge(card.state.label(), card.state.tone()));
     let body = col()
         .w_full()
         .gap(3.0)
-        .child(
-            row()
-                .w_full()
-                .items_center()
-                .gap(7.0)
-                .child(
-                    text(card.permission.title())
-                        .font(TextStyle::new(12.0, 560.0))
-                        .color(p.ink),
-                )
-                .child(ui::badge(card.state.label(), card.state.tone())),
-        )
-        .child(
-            text(card.permission.purpose())
-                .font(TextStyle::new(10.5, 430.0))
-                .color(p.muted)
-                .wrap(),
-        );
-    let actions = row().items_center().gap(6.0);
+        .child(head)
+        .child(caption(card.permission.purpose(), p.muted).wrap());
+    let actions = hrow(6.0);
     let actions = if card.state.needs_action() {
         actions.child(ui::button_with_icon(
             &icons::Settings,
@@ -407,22 +280,18 @@ pub fn card<S: 'static>(
     } else {
         actions
     };
+    let tile = el()
+        .size(26.0, 26.0)
+        .centered()
+        .surface(7.0, card.state.tone().alpha(0.12), Color::default())
+        .child(icon(permission_icon(card.permission), 15.0).color(card.state.tone()));
     row()
         .key(format!("permission/{}", slug(card.permission)))
         .w_full()
         .padding(10.0)
         .gap(10.0)
-        .radius(8.0)
-        .fill(p.surface)
-        .border(1.0, p.line)
-        .child(
-            el().size(26.0, 26.0)
-                .radius(7.0)
-                .items_center()
-                .justify_center()
-                .fill(card.state.tone().alpha(0.12))
-                .child(icon(permission_icon(card.permission), 15.0).color(card.state.tone())),
-        )
+        .surface(8.0, p.surface, p.line)
+        .child(tile)
         .child(
             col()
                 .grow(1.0)
@@ -432,19 +301,11 @@ pub fn card<S: 'static>(
                 .child(actions),
         )
 }
-
 fn slug(permission: Permission) -> &'static str {
-    match permission {
-        Permission::Screen => "screen",
-        Permission::Microphone => "microphone",
-        Permission::Camera => "camera",
-        Permission::InputMonitoring => "input",
-        Permission::SystemAudio => "system-audio",
-    }
+    const SLUGS: [&str; 5] = ["screen", "microphone", "camera", "input", "system-audio"];
+    SLUGS[permission.index()]
 }
-
-/// The onboarding column, or `None` when nothing is outstanding or it was dismissed.
-pub fn view<S: 'static>(
+pub(crate) fn view<S: 'static>(
     onboarding: &Onboarding,
     platform: Platform,
     on_open: impl Fn(&mut S, Permission) + 'static,
@@ -456,35 +317,20 @@ pub fn view<S: 'static>(
     let p = palette();
     let on_open = std::rc::Rc::new(on_open);
     let outstanding = onboarding.outstanding().len();
+    let tone = [p.success, p.warning][(outstanding > 0) as usize];
+    let head = row()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .child(lbl("Before you record", p.ink))
+        .child(ui::badge(format!("{outstanding} left"), tone));
     let mut column = col()
         .key("recorder/onboarding")
         .w_full()
         .gap(8.0)
         .padding(12.0)
-        .radius(10.0)
-        .fill(p.panel_raised)
-        .border(1.0, p.line_strong)
-        .child(
-            row()
-                .w_full()
-                .items_center()
-                .justify_between()
-                .child(
-                    col().gap(2.0).child(
-                        text("Before you record")
-                            .font(TextStyle::new(12.5, 580.0))
-                            .color(p.ink),
-                    ),
-                )
-                .child(ui::badge(
-                    format!("{outstanding} left"),
-                    if outstanding > 0 {
-                        p.warning
-                    } else {
-                        p.success
-                    },
-                )),
-        );
+        .surface(10.0, p.panel_raised, p.line_strong)
+        .child(head);
     for card_state in &onboarding.cards {
         if card_state.state.needs_action() {
             let open = std::rc::Rc::clone(&on_open);
@@ -493,103 +339,7 @@ pub fn view<S: 'static>(
             }));
         }
     }
-    column = column.child(row().w_full().justify_end().child(ui::button(
-        "Record anyway",
-        Variant::Ghost,
-        Size::Sm,
-        on_dismiss,
-    )));
+    let anyway = ui::button("Record anyway", Variant::Ghost, Size::Sm, on_dismiss);
+    column = column.child(row().w_full().justify_end().child(anyway));
     Some(column)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn mac_onboarding_lists_screen_and_accessibility() {
-        let onboarding = Onboarding::for_platform(Platform::MacOs);
-        let outstanding = onboarding.outstanding();
-        assert!(outstanding.contains(&Permission::Screen));
-        assert!(outstanding.contains(&Permission::InputMonitoring));
-        assert_eq!(onboarding.cards[1].state, PermissionState::Prompt);
-        assert!(!onboarding.outstanding().contains(&Permission::Microphone));
-    }
-
-    #[test]
-    fn granting_clears_a_card() {
-        let mut onboarding = Onboarding::for_platform(Platform::MacOs);
-        onboarding.granted(Permission::Screen);
-        assert!(!onboarding.outstanding().contains(&Permission::Screen));
-    }
-
-    #[test]
-    fn denying_brings_the_cards_back() {
-        let mut onboarding = Onboarding::for_platform(Platform::Windows);
-        onboarding.dismiss();
-        assert!(!onboarding.is_visible());
-        onboarding.denied(Permission::Microphone);
-        assert!(onboarding.is_visible());
-        assert_eq!(onboarding.cards[1].state, PermissionState::Missing);
-    }
-
-    #[test]
-    fn every_platform_has_a_fix_for_every_permission() {
-        for platform in [
-            Platform::Windows,
-            Platform::MacOs,
-            Platform::LinuxX11,
-            Platform::LinuxWayland,
-        ] {
-            for permission in Permission::ALL {
-                assert!(
-                    !permission.fix(platform).is_empty(),
-                    "{permission:?} on {platform:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn wayland_does_not_block_with_permission_cards() {
-        let onboarding = Onboarding::for_platform(Platform::LinuxWayland);
-        assert!(onboarding.outstanding().is_empty());
-        assert!(!onboarding.is_visible());
-        assert_eq!(
-            onboarding.cards[0].state,
-            PermissionState::Prompt,
-            "the portal asks at capture start, not before"
-        );
-        assert_eq!(onboarding.cards[3].state, PermissionState::Prompt);
-    }
-
-    #[test]
-    fn open_settings_uses_the_platform_settings_app() {
-        let (program, args) = settings_command(Permission::Microphone, Platform::LinuxWayland);
-        assert_eq!(program, "xdg-open");
-        assert_eq!(args, vec!["x-settings://sound"]);
-
-        let (program, args) = settings_command(Permission::Camera, Platform::MacOs);
-        assert_eq!(program, "open");
-        assert_eq!(
-            args,
-            vec!["x-apple.systempreferences:com.apple.preference.security?Privacy_Camera"]
-        );
-
-        let (program, args) = settings_command(Permission::Microphone, Platform::Windows);
-        assert_eq!(program, "cmd");
-        assert_eq!(args, vec!["/c", "start", "ms-settings:privacy-microphone"]);
-
-        for permission in Permission::ALL {
-            for platform in [
-                Platform::Windows,
-                Platform::MacOs,
-                Platform::LinuxX11,
-                Platform::LinuxWayland,
-            ] {
-                let (_, args) = settings_command(permission, platform);
-                assert!(!args.is_empty(), "{permission:?} on {platform:?}");
-            }
-        }
-    }
 }

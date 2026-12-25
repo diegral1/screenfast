@@ -1,58 +1,21 @@
 //! Real end-to-end preview-playback benchmark (BEFORE/AFTER gate for 60 fps work).
-//!
-//! Drives the same hot path the live editor uses — `MediaEngine::preview_frame`
-//! (background decode pump) → `SceneBuilder::build` → `Compositor::render`
-//! (NV12 upload + GPU YUV convert + background/layers/post/cursor/captions/
-//! keystrokes/blur/present) — over a paced 60 fps loop, with a synthetic but
-//! realistic effects load: fullscreen 1080p60 screen clip, gradient backdrop,
-//! keyframed zoom camera + motion blur, one active caption (word highlight
-//! churn), one keystroke chip, one blur block and a moving cursor.
-//!
-//! If the source file is missing it is generated with `ffmpeg` using the
-//! recorder's own settings (`libx264`, `veryfast`, `zerolatency`, `yuv420p`,
-//! GOP = 1 s; see `recorder/encode.rs`).
-//!
-//! The only segment the live preview does *not* pay is readback: the live
-//! path blits on Rune's device with zero readback (`preview/gpu.rs`), so the
-//! readback here is a synchronous *present proxy* — it forces the GPU queue
-//! to drain and proves the frame actually finished. Disable it with
-//! `--no-readback` to see the pure CPU-submit cost.
-//!
-//! # Usage
-//!
-//! ```text
-//! cargo run --release -p ezdit-render --example preview_bench -- [path.mp4]
-//!   [--frames=180] [--warmup=30] [--start=0.5] [--target=1280x720]
-//!   [--no-readback] [--generate]
-//! ```
-//!
-//! Default target is 1280×720, the live playback cap (`cap_for_playback` in
-//! `preview/viewport.rs`); the *source* is always decoded at its real
-//! 1920×1080. Pass `--target=1920x1080` for the uncapped cost.
-
-use std::collections::HashSet;
-use std::hash::{Hash, Hasher};
-use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
-
 use ezdit_core::{AssetId, Viewport};
 use ezdit_media::{FrameLease, FramePixels, MediaEngine, MediaEngineOptions};
-use ezdit_model::{
-    BackgroundType, BlurBlock, BlurBlockId, Caption, CaptionId, CaptionWord, Clip, ClipEffects,
-    ClipId, ClipKeyframes, ClipKind, Keyframe, KeystrokeChip, KeystrokeId, KeystrokeKind, Project,
-    ProjectId, Track, TrackId, TrackKind, Transform,
-};
+use ezdit_model::Project;
 use ezdit_render::{
     CaptionTheme, Compositor, FrameRef, FrameSource, GpuContext, OffscreenTarget, Overlays,
     RenderOptions, TargetReader,
 };
 use ezdit_scene::{BuildSceneOptions, RenderCursor, SceneBuilder};
-
+use std::collections::HashSet;
+use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+use std::str::FromStr;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 const BUDGET_MS: f64 = 1000.0 / 60.0;
 const DEFAULT_SOURCE: &str = "/tmp/test_1080p60.mp4";
-
 #[derive(Debug)]
 struct Args {
     path: PathBuf,
@@ -63,7 +26,11 @@ struct Args {
     readback: bool,
     generate: bool,
 }
-
+fn num<T: FromStr>(flag: &str, value: &str) -> Result<T, String> {
+    value
+        .parse()
+        .map_err(|_| format!("{flag} needs a number, got {value:?}"))
+}
 fn parse_args() -> Result<Args, String> {
     let mut args = Args {
         path: PathBuf::from(DEFAULT_SOURCE),
@@ -80,27 +47,16 @@ fn parse_args() -> Result<Args, String> {
         } else if arg == "--generate" {
             args.generate = true;
         } else if let Some(value) = arg.strip_prefix("--frames=") {
-            args.frames = value
-                .parse()
-                .map_err(|_| format!("--frames needs a number, got {value:?}"))?;
+            args.frames = num("--frames", value)?;
         } else if let Some(value) = arg.strip_prefix("--warmup=") {
-            args.warmup = value
-                .parse()
-                .map_err(|_| format!("--warmup needs a number, got {value:?}"))?;
+            args.warmup = num("--warmup", value)?;
         } else if let Some(value) = arg.strip_prefix("--start=") {
-            args.start = value
-                .parse()
-                .map_err(|_| format!("--start needs seconds, got {value:?}"))?;
+            args.start = num("--start", value)?;
         } else if let Some(value) = arg.strip_prefix("--target=") {
             let (w, h) = value
                 .split_once('x')
                 .ok_or_else(|| format!("--target needs WxH, got {value:?}"))?;
-            args.target = (
-                w.parse()
-                    .map_err(|_| format!("--target width is not a number: {value:?}"))?,
-                h.parse()
-                    .map_err(|_| format!("--target height is not a number: {value:?}"))?,
-            );
+            args.target = (num("--target width", w)?, num("--target height", h)?);
         } else if let Some(value) = arg.strip_prefix("--") {
             return Err(format!("unknown flag --{value} (try --frames=180)"));
         } else {
@@ -112,8 +68,6 @@ fn parse_args() -> Result<Args, String> {
     }
     Ok(args)
 }
-
-/// Generates the fixture with the recorder's encoder settings when absent.
 fn ensure_source(path: &Path, args: &Args) -> Result<(), String> {
     if path.is_file() && !args.generate {
         return Ok(());
@@ -159,21 +113,16 @@ fn ensure_source(path: &Path, args: &Args) -> Result<(), String> {
     }
     Ok(())
 }
-
-/// [`FrameSource`] over one in-flight lease — the `CombinedSource` contract
-/// (`preview/render.rs`) reduced to the single-asset bench case.
 struct BenchSource {
     asset: AssetId,
     lease: Option<FrameLease>,
 }
-
 impl FrameSource for BenchSource {
     fn frame<'a>(&'a self, asset: &AssetId, _source_time: f64) -> Option<FrameRef<'a>> {
         if asset != &self.asset {
             return None;
         }
-        let lease = self.lease.as_ref()?;
-        match lease.pixels.as_ref() {
+        match self.lease.as_ref()?.pixels.as_ref() {
             FramePixels::Nv12 {
                 width,
                 height,
@@ -187,7 +136,6 @@ impl FrameSource for BenchSource {
             } => Some(FrameRef::rgba(pixels, *width, *height)),
         }
     }
-
     fn frame_key(&self, asset: &AssetId, _source_time: f64) -> Option<u64> {
         let lease = self.lease.as_ref()?;
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -199,132 +147,36 @@ impl FrameSource for BenchSource {
         Some(hasher.finish())
     }
 }
-
-/// Builds the effects-loaded project played by the bench.
-fn bench_project(asset: &AssetId, duration: f64, start: f64, end: f64) -> Project {
-    let mut words = Vec::new();
+fn bench_project(asset: &AssetId, duration: f64, start: f64, end: f64) -> Result<Project, String> {
+    let mut words = String::new();
     let mut word_time = start;
     for text in ["preview", "playback", "benchmark", "sixty", "frames"] {
         let word_end = (word_time + 0.5).min(end);
-        words.push(CaptionWord {
-            text: text.to_string(),
-            start: word_time,
-            end: word_end,
-        });
+        words.push_str(&format!(
+            r#"{{"text":"{text}","start":{word_time},"end":{word_end}}},"#
+        ));
         word_time = word_end;
     }
+    let words = words.trim_end_matches(',');
     let mid = (start + end) * 0.5;
-    let mut project = Project::blank(ProjectId::from("preview-bench"), "Preview bench");
-    project.canvas.width = 1920;
-    project.canvas.height = 1080;
-    project.canvas.fps = 60.0;
-    project.background.kind = BackgroundType::Gradient;
-    project.background.from = "#1b2430".to_string();
-    project.background.to = "#3a4a63".to_string();
-    project.captions = vec![Caption {
-        id: CaptionId::from("bench-caption"),
-        start,
-        end,
-        text: "Preview playback benchmark sixty frames".to_string(),
-        words,
-        style: None,
-        extra: Default::default(),
-    }];
-    project.keystrokes = Some(vec![KeystrokeChip {
-        id: KeystrokeId::from("bench-keys"),
-        start,
-        end,
-        text: "Ctrl+Shift+P".to_string(),
-        kind: KeystrokeKind::Shortcut,
-        keys: vec!["Ctrl".to_string(), "Shift".to_string(), "P".to_string()],
-        modifiers: Default::default(),
-        key_count: 3,
-        extra: Default::default(),
-    }]);
-    project.blurs = Some(vec![BlurBlock {
-        id: BlurBlockId::from("bench-blur"),
-        start,
-        duration: end - start,
-        x: 0.28,
-        y: 0.3,
-        width: 0.34,
-        height: 0.3,
-        rotation: 0.0,
-        strength: 1.0,
-        feather: 0.08,
-        radius: None,
-        follow: Default::default(),
-        fade: None,
-        extra: Default::default(),
-    }]);
-    project.tracks = vec![Track {
-        id: TrackId::from("track-screen"),
-        kind: TrackKind::Video,
-        name: "Screen".to_string(),
-        muted: false,
-        locked: false,
-        clips: vec![Clip {
-            id: ClipId::from("clip-screen"),
-            name: "Screen".to_string(),
-            kind: ClipKind::Screen,
-            start: 0.0,
-            duration,
-            source_in: 0.0,
-            media_id: Some(asset.clone()),
-            transform: Transform {
-                x: 0.0,
-                y: 0.0,
-                width: 1920.0,
-                height: 1080.0,
-                scale: 1.0,
-                rotation: 0.0,
-                opacity: 1.0,
-                radius: 12.0,
-            },
-            keyframes: ClipKeyframes {
-                scale: Some(vec![
-                    Keyframe {
-                        time: start,
-                        value: 1.0,
-                        easing: None,
-                    },
-                    Keyframe {
-                        time: mid,
-                        value: 1.6,
-                        easing: None,
-                    },
-                    Keyframe {
-                        time: end,
-                        value: 1.0,
-                        easing: None,
-                    },
-                ]),
-                x: None,
-                y: None,
-            },
-            volume: 1.0,
-            fade_in: 0.0,
-            fade_out: 0.0,
-            video_fade_in: 0.0,
-            video_fade_out: 0.0,
-            crossfade: None,
-            muted: false,
-            effects: ClipEffects {
-                cursor: true,
-                motion_blur: 0.4,
-                ..ClipEffects::default()
-            },
-            shadow: None,
-            crop: None,
-            mask: None,
-            frame: None,
-            extra: Default::default(),
-        }],
-        extra: Default::default(),
-    }];
-    project
+    let asset_json = serde_json::to_string(asset.as_str()).map_err(|error| error.to_string())?;
+    let json = format!(
+        r##"
+            {{ "id": "preview-bench", "name": "Preview bench",
+            "canvas": {{ "width": 1920, "height": 1080, "fps": 60 }}, "background": {{ "type": "gradient", "from": "#1b2430", "to": "#3a4a63" }},
+            "captions": [{{ "id": "bench-caption", "start": {start}, "end": {end}, "text": "Preview playback benchmark sixty frames", "words": [{words}] }}],
+            "keystrokes": [{{ "id": "bench-keys", "start": {start}, "end": {end}, "text": "Ctrl+Shift+P", "kind": "shortcut", "keys": ["Ctrl", "Shift", "P"], "keyCount": 3 }}],
+            "blurs": [{{ "id": "bench-blur", "start": {start}, "duration": {}, "x": 0.28, "y": 0.3, "width": 0.34, "height": 0.3, "rotation": 0.0, "strength": 1.0, "feather": 0.08 }}],
+            "tracks": [{{ "id": "track-screen", "kind": "video", "name": "Screen", "clips": [ {{ "id": "clip-screen", "name": "Screen", "kind": "screen", "start": 0.0, "duration": {duration},
+            "mediaId": {asset_json}, "transform": {{ "x": 0.0, "y": 0.0, "width": 1920.0, "height": 1080.0, "scale": 1.0, "rotation": 0.0, "opacity": 1.0, "radius": 12.0 }},
+            "keyframes": {{ "scale": [ {{ "time": {start}, "value": 1.0 }}, {{ "time": {mid}, "value": 1.6 }}, {{ "time": {end}, "value": 1.0 }}] }},
+            "effects": {{ "cursor": true, "motionBlur": 0.4 }} }}] }}] }}
+        "##,
+        end - start
+    );
+    serde_json::from_str(&json)
+        .map_err(|error| format!("bench project fixture is invalid: {error}"))
 }
-
 #[derive(Default)]
 struct Samples {
     fetch_ms: Vec<f64>,
@@ -339,7 +191,6 @@ struct Samples {
     late_starts: usize,
     unique_ts: HashSet<i64>,
 }
-
 fn stats_line(label: &str, samples: &[f64]) -> String {
     if samples.is_empty() {
         return format!("STAGE {label:<10} n=0");
@@ -351,20 +202,19 @@ fn stats_line(label: &str, samples: &[f64]) -> String {
         let idx = ((p / 100.0) * sorted.len() as f64).ceil() as usize;
         sorted[idx.saturating_sub(1).min(sorted.len() - 1)]
     };
-    format!(
-        "STAGE {label:<10} n={:<4} mean={:>8.3}ms p50={:>8.3}ms p95={:>8.3}ms p99={:>8.3}ms max={:>8.3}ms",
+    let (n, p50, p95, p99, max) = (
         sorted.len(),
-        mean,
         pct(50.0),
         pct(95.0),
         pct(99.0),
-        sorted.last().copied().unwrap_or(0.0)
+        sorted.last().copied().unwrap_or(0.0),
+    );
+    format!(
+        "STAGE {label:<10} n={n:<4} mean={mean:>8.3}ms p50={p50:>8.3}ms p95={p95:>8.3}ms p99={p99:>8.3}ms max={max:>8.3}ms"
     )
 }
-
 fn run(args: &Args) -> Result<(), String> {
     ensure_source(&args.path, args)?;
-
     let engine = Arc::new(MediaEngine::new(MediaEngineOptions::default()));
     let (asset_id, meta) = engine
         .import(&args.path)
@@ -377,8 +227,7 @@ fn run(args: &Args) -> Result<(), String> {
             args.path.display()
         ));
     }
-    let project = bench_project(&asset_id, duration, args.start, end);
-
+    let project = bench_project(&asset_id, duration, args.start, end)?;
     let gpu = GpuContext::new()
         .or_else(|_| GpuContext::new_software())
         .map_err(|error| format!("no GPU adapter for the bench: {error}"))?;
@@ -405,13 +254,7 @@ fn run(args: &Args) -> Result<(), String> {
         canvas_width: 1920.0,
         canvas_height: 1080.0,
     };
-    let viewport = Viewport {
-        offset_x: 0.0,
-        offset_y: 0.0,
-        scale: f64::from(target_w) / 1920.0,
-    };
-
-    // Cold start: how long until the pump hands us the exact first frame?
+    let viewport = Viewport::new(0.0, 0.0, f64::from(target_w) / 1920.0);
     let cold_t0 = Instant::now();
     let mut cold_ms = f64::NAN;
     while cold_t0.elapsed() < Duration::from_secs(5) {
@@ -424,13 +267,12 @@ fn run(args: &Args) -> Result<(), String> {
             Err(error) => return Err(format!("preview_frame failed cold: {error}")),
         }
     }
-
     let total_frames = args.warmup + args.frames;
     let loop_start = Instant::now();
     let mut samples = Samples::default();
     let mut checksum: u64 = 0;
     let mut measured_start: Option<Instant> = None;
-
+    let mut readback_buf: Vec<u8> = Vec::new();
     for i in 0..total_frames {
         let measured = i >= args.warmup;
         if measured && measured_start.is_none() {
@@ -444,8 +286,6 @@ fn run(args: &Args) -> Result<(), String> {
         } else if measured && now.duration_since(scheduled).as_secs_f64() * 1000.0 > BUDGET_MS {
             samples.late_starts += 1;
         }
-
-        // 1. Decode/fetch — non-blocking; the pump decodes ahead on its thread.
         let fetch_t0 = Instant::now();
         let fetched = engine
             .preview_frame(&asset_id, t)
@@ -468,19 +308,10 @@ fn run(args: &Args) -> Result<(), String> {
             }
         }
         source.lease = fetched;
-
-        // 2. Scene build.
         let scene_t0 = Instant::now();
-        let cursor = RenderCursor {
-            x: 960.0 + 700.0 * (t * 0.7).sin(),
-            y: 540.0 + 350.0 * (t * 0.9).cos(),
-            visible: true,
-            ..RenderCursor::default()
-        };
+        let cursor: RenderCursor = serde_json::from_value(serde_json::json!({"x": 960.0 + 700.0 * (t * 0.7).sin(), "y": 540.0 + 350.0 * (t * 0.9).cos(), "clipId": null, "force": false, "visible": true, "opacity": 1.0, "style": "precise", "shape": "arrow", "size": 1.0, "blurActive": false, "blurAngle": 0.0, "blurStrength": 0.0, "blurLength": 0.0, "rippleActive": false, "rippleX": 0.0, "rippleY": 0.0, "rippleProgress": 0.0, "rippleOpacity": 0.0})).unwrap_or_default();
         let scene = builder.build(&project, t, &BuildSceneOptions::default());
         let scene_ms = scene_t0.elapsed().as_secs_f64() * 1000.0;
-
-        // 3. GPU upload + composite (NV12 planes → YUV pass → layer), submit.
         let gpu_t0 = Instant::now();
         let options = RenderOptions {
             viewport: Some(viewport),
@@ -495,16 +326,13 @@ fn run(args: &Args) -> Result<(), String> {
             .render(scene, &source, &options, &target.render_target())
             .map_err(|error| format!("compositor failed at {t:.3}s: {error}"))?;
         let gpu_ms = gpu_t0.elapsed().as_secs_f64() * 1000.0;
-
-        // 4. Present proxy — readback forces GPU completion (live path blits).
         let present_t0 = Instant::now();
         if args.readback {
-            let pixels = reader.read(&device, &queue, &target);
-            checksum = checksum.wrapping_add(u64::from(pixels.first().copied().unwrap_or(0)));
-            checksum = checksum.wrapping_add(pixels.len() as u64);
+            reader.read_into(&device, &queue, &target, &mut readback_buf);
+            checksum = checksum.wrapping_add(u64::from(readback_buf.first().copied().unwrap_or(0)));
+            checksum = checksum.wrapping_add(readback_buf.len() as u64);
         }
         let present_ms = present_t0.elapsed().as_secs_f64() * 1000.0;
-
         if measured {
             samples.scene_ms.push(scene_ms);
             samples.gpu_ms.push(gpu_ms);
@@ -518,7 +346,6 @@ fn run(args: &Args) -> Result<(), String> {
         || loop_start.elapsed().as_secs_f64(),
         |start| start.elapsed().as_secs_f64(),
     );
-
     let dropped = samples
         .total_ms
         .iter()
@@ -539,7 +366,6 @@ fn run(args: &Args) -> Result<(), String> {
     } else {
         0.0
     };
-
     println!(
         "BENCH_META source={} {}x{}@{:.0}fps dur={:.2}s target={}x{} readback={} gpu={} budget_ms={BUDGET_MS:.2}",
         args.path.display(),
@@ -553,12 +379,16 @@ fn run(args: &Args) -> Result<(), String> {
         gpu.summary
     );
     println!("COLD first_exact_frame_ms={cold_ms:.3}");
-    println!("{}", stats_line("fetch", &samples.fetch_ms));
-    println!("{}", stats_line("scene", &samples.scene_ms));
-    println!("{}", stats_line("gpu", &samples.gpu_ms));
-    println!("{}", stats_line("present", &samples.present_ms));
-    println!("{}", stats_line("TOTAL", &samples.total_ms));
-    println!("{}", stats_line("lag", &samples.lag_ms));
+    for (label, stage) in [
+        ("fetch", &samples.fetch_ms),
+        ("scene", &samples.scene_ms),
+        ("gpu", &samples.gpu_ms),
+        ("present", &samples.present_ms),
+        ("TOTAL", &samples.total_ms),
+        ("lag", &samples.lag_ms),
+    ] {
+        println!("{}", stats_line(label, stage));
+    }
     println!(
         "SUMMARY frames={} warmup={} dropped_over_budget={} late_starts={} exact={} stale={} none={} unique_ts={} mean_total_ms={mean_total:.3} work_fps={work_fps:.2} paced_wall_fps={wall_fps:.2} wall_secs={wall_secs:.3} checksum={checksum}",
         samples.total_ms.len(),
@@ -572,7 +402,6 @@ fn run(args: &Args) -> Result<(), String> {
     );
     Ok(())
 }
-
 fn main() -> ExitCode {
     match parse_args().and_then(|args| run(&args)) {
         Ok(()) => ExitCode::SUCCESS,

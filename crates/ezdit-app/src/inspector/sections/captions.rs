@@ -1,92 +1,48 @@
-//! Captions cards: general typography defaults and the selected caption's editor.
-
+use super::super::pure;
+use super::super::{Host, Section, widgets};
+use crate::ui::{ElExt, caption, hairline, hrow, section_label, surface_box, vcol};
 use ezdit_model::{
     CAPTION_PRESETS, Caption, CaptionFont, CaptionPatch, CaptionPosition, CaptionPreset,
     CaptionStyle,
 };
-use rune::edit::TextEdit;
-use rune::tok::TextStyle;
-use rune::{El, col, el, row, text};
-
-use super::super::pure;
-use super::super::{Host, Section, sorted_captions, widgets};
-
+use rune::{El, el, text};
+use rune::{edit::TextEdit, tok::TextStyle};
+use std::rc::Rc;
 const FONTS: &[(&str, &str)] = &[("sans", "Sans"), ("serif", "Serif"), ("mono", "Mono")];
-/// Accessible names for the global 9-point grid, in [`CaptionPosition::ALL9`] order.
-const ANCHOR_LABELS: [&str; 9] = [
-    "Top left",
-    "Top centre",
-    "Top right",
-    "Middle left",
-    "Centre",
-    "Middle right",
-    "Bottom left",
-    "Bottom centre",
-    "Bottom right",
-];
-
+const FONT_KINDS: [CaptionFont; 3] = [CaptionFont::Sans, CaptionFont::Serif, CaptionFont::Mono];
 fn font_index(font: CaptionFont) -> usize {
-    match font {
-        CaptionFont::Sans => 0,
-        CaptionFont::Serif => 1,
-        CaptionFont::Mono => 2,
-    }
+    FONT_KINDS
+        .iter()
+        .position(|kind| *kind == font)
+        .unwrap_or_default()
 }
-
 fn font_at(index: usize) -> CaptionFont {
-    match index {
-        1 => CaptionFont::Serif,
-        2 => CaptionFont::Mono,
-        _ => CaptionFont::Sans,
-    }
+    FONT_KINDS.get(index).copied().unwrap_or_default()
 }
-
-/// Where a style edit lands: the general card edits **every** caption plus
-/// the project-wide default; the contextual card edits only its caption.
-#[derive(Clone)]
-enum StyleTarget {
-    /// All captions + the project default style.
-    Global,
-    /// Just this caption.
-    Caption(Box<Caption>),
+fn style_patch<S: Host>(state: &mut S, base: &CaptionStyle, edit: impl FnOnce(&mut CaptionStyle)) {
+    let mut next = base.clone();
+    edit(&mut next);
+    state.set_all_caption_style(next);
 }
-
-fn write_style<S: Host>(state: &mut S, target: &StyleTarget, style: CaptionStyle) {
-    match target {
-        StyleTarget::Global => state.set_all_caption_style(style),
-        StyleTarget::Caption(caption) => state.edit_caption(
-            "Caption style",
-            &caption.id,
-            CaptionPatch {
-                style: Some(Some(style)),
-                ..Default::default()
-            },
-        ),
-    }
-}
-
-fn active_caption<S: Host>(state: &S) -> Option<Caption> {
-    let captions = sorted_captions(state.project());
+fn active_caption<S: Host>(state: &S) -> Option<&Caption> {
+    let captions = &state.project().captions;
     let selected = state.ui().selected_caption.as_ref();
     captions
         .iter()
         .find(|caption| selected == Some(&caption.id))
-        .or_else(|| captions.first())
-        .cloned()
+        .or_else(|| captions.iter().min_by(|a, b| a.start.total_cmp(&b.start)))
 }
-
 fn edit_caption_text<S: Host>(state: &mut S) -> &mut TextEdit {
-    if let Some(active) = active_caption(state)
-        && state.ui().caption_edit_id.as_ref() != Some(&active.id)
+    if let Some((id, text)) = active_caption(state).map(|c| (c.id.clone(), c.text.clone()))
+        && state.ui().caption_edit_id.as_ref() != Some(&id)
     {
-        state.ui_mut().caption_edit = TextEdit::new(&active.text);
-        state.ui_mut().caption_edit_id = Some(active.id);
+        state.ui_mut().caption_edit = TextEdit::new(&text);
+        state.ui_mut().caption_edit_id = Some(id);
     }
     &mut state.ui_mut().caption_edit
 }
-
 fn commit_caption_text<S: Host>(state: &mut S) {
-    let Some(active) = active_caption(state) else {
+    let Some(active) = active_caption(state).cloned() else {
         return;
     };
     let text = state.ui().caption_edit.text.clone();
@@ -104,12 +60,9 @@ fn commit_caption_text<S: Host>(state: &mut S) {
         },
     );
 }
-
 fn add_caption<S: Host>(state: &mut S) {
     let playhead = state.playhead();
     let mut caption = pure::create_caption(playhead);
-    // New captions inherit the project-wide default picked on the general
-    // card, instead of falling back to hard-coded panel defaults.
     caption.style = state.project().caption_style();
     let id = caption.id.clone();
     let text = caption.text.clone();
@@ -120,7 +73,6 @@ fn add_caption<S: Host>(state: &mut S) {
     state.ui_mut().caption_edit = TextEdit::new(&text);
     state.ui_mut().caption_edit_id = Some(id);
 }
-
 fn generate_button<S: Host>() -> El {
     crate::ui::button(
         "Generate captions",
@@ -131,24 +83,14 @@ fn generate_button<S: Host>() -> El {
     .key("captions/generate")
     .w_full()
 }
-
 fn preset_color(hex: &str, opacity: Option<f64>) -> rune::Color {
     let color = rune::color::hex(hex).unwrap_or_default();
     match opacity {
-        // A fully transparent plate (Minimal) must read as "no plate".
         Some(opacity) => color.alpha(opacity.clamp(0.0, 1.0) as f32),
         None => color,
     }
 }
-
-/// One preset as a visual mini-preview card: sample words painted with the
-/// preset's own plate, outline and highlight accent, on a button that applies
-/// the whole look (one undo entry) while preserving the caption's position.
-fn preset_card<S: Host>(
-    target: &StyleTarget,
-    preset: &'static CaptionPreset,
-    selected: bool,
-) -> El {
+fn preset_card<S: Host>(preset: &'static CaptionPreset, selected: bool) -> El {
     let p = crate::theme::palette();
     let plate = preset_color(preset.background_color, Some(preset.background_opacity));
     let ink = preset_color(preset.text_color, None);
@@ -163,8 +105,15 @@ fn preset_card<S: Host>(
     if preset.font == CaptionFont::Mono {
         sample_style = sample_style.mono();
     }
-    let target = target.clone();
-    col()
+    let sample = surface_box(radius, plate, outline.unwrap_or_default())
+        .border(outline_width, outline.unwrap_or_default())
+        .px(8.0)
+        .py(4.0)
+        .child(text("Aa Hello").font(sample_style).color(ink));
+    let legend = hrow(5.0)
+        .child(el().size(10.0, 3.0).radius(1.5).fill(accent))
+        .child(caption(preset.name, if selected { p.ink } else { p.faint }).truncate());
+    vcol(5.0)
         .key(format!("captions/preset/{}", preset.id))
         .role("radio")
         .label(preset.name)
@@ -174,79 +123,41 @@ fn preset_card<S: Host>(
         .grow(1.0)
         .min_w(0.0)
         .padding(6.0)
-        .gap(5.0)
         .items_center()
-        .radius(8.0)
-        .fill(p.sunken)
+        .surface(8.0, p.sunken, if selected { p.bone } else { p.line })
         .border(
             if selected { 1.5 } else { 1.0 },
             if selected { p.bone } else { p.line },
         )
         .hover_fill(p.hover)
-        .on_press(move |s: &mut S| match &target {
-            StyleTarget::Global => s.set_all_caption_preset(preset),
-            StyleTarget::Caption(caption) => {
-                let next = pure::apply_caption_preset(caption, preset);
-                write_style(s, &target, next);
-            }
-        })
-        .child(
-            el().radius(radius)
-                .fill(plate)
-                .border(outline_width, outline.unwrap_or_default())
-                .px(8.0)
-                .py(4.0)
-                .child(text("Aa Hello").font(sample_style).color(ink)),
-        )
-        .child(
-            row()
-                .items_center()
-                .gap(5.0)
-                .child(el().size(10.0, 3.0).radius(1.5).fill(accent))
-                .child(
-                    text(preset.name)
-                        .font(TextStyle::new(10.0, 500.0))
-                        .color(if selected { p.ink } else { p.faint })
-                        .truncate(),
-                ),
-        )
+        .on_press(move |s: &mut S| s.set_all_caption_preset(preset))
+        .children([sample, legend])
 }
-
-/// The preset gallery: two visual preview cards per row.
-fn preset_cards<S: Host>(target: &StyleTarget, style: &CaptionStyle) -> El {
-    let mut grid = col().w_full().gap(6.0);
+fn preset_cards<S: Host>(style: &CaptionStyle) -> El {
+    let mut grid = vcol(6.0).w_full();
     for pair in CAPTION_PRESETS.chunks(2) {
-        let mut row_el = row().w_full().gap(6.0);
+        let mut row_el = hrow(6.0).w_full();
         for preset in pair {
-            row_el = row_el.child(preset_card::<S>(target, preset, preset.matches(style)));
+            row_el = row_el.child(preset_card::<S>(preset, preset.matches(style)));
         }
         grid = grid.child(row_el);
     }
-    col()
+    vcol(6.0)
         .w_full()
-        .gap(6.0)
-        .child(crate::ui::section_label("STYLE PRESETS"))
-        .child(grid)
+        .children([section_label("STYLE PRESETS"), grid])
 }
-
-fn style_controls<S: Host>(state: &S, style: &CaptionStyle, target: &StyleTarget) -> El {
-    let font_style = style.clone();
-    let font_target = target.clone();
+fn style_controls<S: Host>(state: &S, style: &CaptionStyle) -> El {
+    let base = Rc::new(style.clone());
+    let font_base = Rc::clone(&base);
     let fonts = widgets::tabs(
         state,
         "captions/font",
         FONTS,
         font_index(style.font),
-        move |s, index| {
-            let mut next = font_style.clone();
-            next.font = font_at(index);
-            write_style(s, &font_target, next);
-        },
+        move |s, index| style_patch(s, &font_base, |st| st.font = font_at(index)),
     );
-
-    let size_style = style.clone();
-    let size_target = target.clone();
-    let size = widgets::scrub(
+    let size_base = Rc::clone(&base);
+    let size = widgets::scrub_row(
         state,
         "captions/size",
         "Size",
@@ -255,16 +166,10 @@ fn style_controls<S: Host>(state: &S, style: &CaptionStyle, target: &StyleTarget
         96.0,
         1.0,
         "px",
-        move |s, value| {
-            let mut next = size_style.clone();
-            next.size = value;
-            write_style(s, &size_target, next);
-        },
+        move |s, value| style_patch(s, &size_base, |st| st.size = value),
     );
-
-    let margin_style = style.clone();
-    let margin_target = target.clone();
-    let margin = widgets::scrub(
+    let margin_base = Rc::clone(&base);
+    let margin = widgets::scrub_row(
         state,
         "captions/margin",
         "Space from border",
@@ -274,37 +179,30 @@ fn style_controls<S: Host>(state: &S, style: &CaptionStyle, target: &StyleTarget
         1.0,
         "px",
         move |s, value| {
-            let mut next = margin_style.clone();
-            next.margin = Some(value.clamp(0.0, ezdit_model::MAX_EDGE_MARGIN));
-            write_style(s, &margin_target, next);
+            style_patch(s, &margin_base, |st| {
+                st.margin = Some(value.clamp(0.0, ezdit_model::MAX_EDGE_MARGIN));
+            });
         },
     );
-
-    let highlight_style = style.clone();
-    let highlight_target = target.clone();
-    let highlight = crate::ui::toggle(
+    let highlight_base = Rc::clone(&base);
+    let highlight = widgets::toggle_row(
         "Highlight current word",
         style.highlight_word,
-        move |s: &mut S, on| {
-            let mut next = highlight_style.clone();
-            next.highlight_word = on;
-            write_style(s, &highlight_target, next);
-        },
+        move |s: &mut S, on| style_patch(s, &highlight_base, |st| st.highlight_word = on),
     );
-
-    col()
-        .w_full()
-        .gap(8.0)
-        .child(preset_cards::<S>(target, style))
-        .child(crate::ui::hairline())
-        .child(crate::ui::section_label("TYPOGRAPHY"))
-        .child(fonts)
-        .child(size)
-        .child(margin)
-        .child(highlight)
+    widgets::stack(
+        8.0,
+        vec![
+            preset_cards::<S>(style),
+            hairline(),
+            section_label("TYPOGRAPHY"),
+            fonts,
+            size,
+            margin,
+            highlight,
+        ],
+    )
 }
-
-/// The active global cell: every caption at the same anchor with no drag override.
 fn global_caption_anchor(captions: &[Caption]) -> Option<usize> {
     let first = captions.first()?;
     if captions.iter().any(|caption| caption.placement().is_some()) {
@@ -316,18 +214,15 @@ fn global_caption_anchor(captions: &[Caption]) -> Option<usize> {
         .all(|caption| pure::resolve_caption_style(caption).position == position)
         .then(|| position.index9())
 }
-
-/// Builds the general captions card: actions, the global 9-point position grid, and
-/// the selected caption's style.
-pub fn general<S: Host>(state: &S) -> El {
-    let captions = sorted_captions(state.project());
-    let badge = (!captions.is_empty()).then(|| captions.len().to_string());
-    // Picking a cell moves ALL captions there and clears drag overrides (one undo).
+pub(crate) fn general<S: Host>(state: &S) -> El {
+    let project = state.project();
+    let count = project.captions.len();
+    let badge = (count > 0).then(|| count.to_string());
     let grid = widgets::position_grid(
         state,
         "captions/anchor",
-        &ANCHOR_LABELS,
-        global_caption_anchor(&captions),
+        &widgets::ANCHOR_LABELS,
+        global_caption_anchor(&project.captions),
         |s: &mut S, index| {
             let position = CaptionPosition::ALL9
                 .get(index)
@@ -336,54 +231,32 @@ pub fn general<S: Host>(state: &S) -> El {
             s.set_all_caption_positions(position);
         },
     );
-
+    let controls = style_controls(state, &pure::global_caption_style(project));
     widgets::section(state, Section::Captions, badge, None, move || {
-        let mut body =
-            col()
-                .w_full()
-                .gap(8.0)
-                .child(generate_button::<S>())
-                .child(widgets::action(
-                    state,
-                    "Add caption",
-                    crate::ui::Variant::Secondary,
-                    add_caption::<S>,
-                ));
-        if !captions.is_empty() {
-            body = body
-                .child(crate::ui::section_label("POSITION — ALL CAPTIONS"))
-                .child(grid)
-                .child(widgets::note(
-                    "Applies to every caption and clears individual drags. Drag one \
-                     caption on the preview to override just that one.",
-                ));
+        let mut items = vec![
+            generate_button::<S>(),
+            widgets::action(
+                state,
+                "Add caption",
+                crate::ui::Variant::Secondary,
+                add_caption::<S>,
+            ),
+        ];
+        if count > 0 {
+            items.push(section_label("POSITION — ALL CAPTIONS"));
+            items.push(grid);
+            items.push(widgets::note("Applies to every caption and clears individual drags. Drag one caption on the preview to override just that one."));
         }
-        // The general card edits globally: every control below writes all
-        // captions plus the project default (see `set_all_caption_style`),
-        // so a global pick can never leave a caption behind on an old
-        // `style: Some(..)` override. With no captions yet it simply sets
-        // the default the next caption will inherit.
-        let global_style = pure::global_caption_style(state.project());
-        body = body
-            .child(crate::ui::hairline())
-            .child(crate::ui::section_label("STYLE — ALL CAPTIONS"))
-            .child(style_controls(state, &global_style, &StyleTarget::Global));
-        if captions.is_empty() {
-            body = body.child(widgets::note(
-                "No captions yet. Add one at the playhead, or generate word-level captions from \
-                 the timeline audio with Hex. The style above becomes the default new captions \
-                 inherit.",
-            ));
+        items.push(hairline());
+        items.push(section_label("STYLE — ALL CAPTIONS"));
+        items.push(controls);
+        if count == 0 {
+            items.push(widgets::note("No captions yet. Add one at the playhead, or generate word-level captions from the timeline audio with Hex. The style above becomes the default new captions inherit."));
         }
-        body
+        widgets::stack(8.0, items)
     })
 }
-
-/// Builds the contextual card for one caption: its text and Delete. Style is
-/// inherited from the global Captions card; timing is edited by dragging the
-/// block (or its edges) on the timeline.
-pub fn item<S: Host>(state: &S, active: &Caption) -> El {
-    let p = crate::theme::palette();
+pub(crate) fn item<S: Host>(state: &S, active: &Caption) -> El {
     let synced = state.ui().caption_edit_id.as_ref() == Some(&active.id);
     let fallback_edit;
     let draft = if synced {
@@ -392,43 +265,14 @@ pub fn item<S: Host>(state: &S, active: &Caption) -> El {
         fallback_edit = TextEdit::new(&active.text);
         &fallback_edit
     };
-    let text_changed = draft.text != active.text;
-    let text_row = row()
-        .w_full()
-        .gap(6.0)
-        .items_center()
-        .child(
-            el().grow(1.0)
-                .min_w(0.0)
-                .h(28.0)
-                .px(7.0)
-                .radius(5.0)
-                .fill(p.field)
-                .border(1.0, p.line)
-                .items_center()
-                .child(
-                    rune::text_input(draft, TextStyle::new(11.0, 440.0))
-                        .key("captions/text")
-                        .label("Caption text")
-                        .grow(1.0)
-                        .single_line()
-                        .placeholder("Caption text", p.ghost)
-                        .on_edit(edit_caption_text::<S>)
-                        .on_submit(|s: &mut S, _| commit_caption_text(s)),
-                ),
-        )
-        .child(
-            crate::ui::button(
-                "Apply",
-                crate::ui::Variant::Secondary,
-                crate::ui::Size::Sm,
-                |s: &mut S| commit_caption_text(s),
-            )
-            .key("captions/apply")
-            .disabled(!text_changed)
-            .opacity(if text_changed { 1.0 } else { 0.45 }),
-        );
-
+    let text_row = widgets::text_row::<S>(
+        draft,
+        ("captions/text", "Caption text", "Caption text"),
+        false,
+        draft.text != active.text,
+        edit_caption_text::<S>,
+        commit_caption_text::<S>,
+    );
     let remove_id = active.id.clone();
     let remove = move |s: &mut S| {
         let mut next = s.project().captions.clone();
@@ -438,7 +282,6 @@ pub fn item<S: Host>(state: &S, active: &Caption) -> El {
         s.ui_mut().caption_edit_id = None;
         s.ui_mut().close_context();
     };
-
     widgets::section(
         state,
         Section::Captions,
@@ -448,20 +291,17 @@ pub fn item<S: Host>(state: &S, active: &Caption) -> El {
         )),
         None,
         move || {
-            col()
-                .gap(8.0)
-                .child(crate::ui::section_label("TEXT"))
-                .child(text_row)
-                .child(widgets::note(
-                    "Style comes from the global Captions card. Drag this block on the \
-                     timeline to move it and its edges to retime it.",
-                ))
-                .child(widgets::action(
-                    state,
-                    "Delete caption",
-                    crate::ui::Variant::Danger,
-                    remove,
-                ))
+            widgets::stack(
+                8.0,
+                vec![
+                    section_label("TEXT"),
+                    text_row,
+                    widgets::note(
+                        "Style comes from the global Captions card. Drag this block on the timeline to move it and its edges to retime it.",
+                    ),
+                    widgets::action(state, "Delete caption", crate::ui::Variant::Danger, remove),
+                ],
+            )
         },
     )
 }

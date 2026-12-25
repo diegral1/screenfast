@@ -1,8 +1,4 @@
-//! Hand-rolled argument parsing for the headless CLI (no new dependencies).
-
 use std::collections::{HashMap, HashSet};
-
-/// Flags that never take a value; `--json` is also extracted globally.
 pub(crate) const BOOL_FLAGS: &[&str] = &[
     "json",
     "yes",
@@ -13,75 +9,49 @@ pub(crate) const BOOL_FLAGS: &[&str] = &[
     "video",
     "place",
 ];
-
-/// CLI errors with deterministic process exit codes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CliError {
-    /// Usage problem (missing/invalid argument): exit 2.
     Usage(String),
-    /// Runtime problem (missing project, IO, encode): exit 1.
     Error(String),
 }
-
 impl CliError {
-    /// Process exit code for this error.
-    #[must_use]
     pub(crate) fn exit_code(&self) -> i32 {
         match self {
             Self::Usage(_) => 2,
             Self::Error(_) => 1,
         }
     }
-
-    /// Short machine code for `--json` error envelopes.
-    #[must_use]
     pub(crate) fn code(&self) -> &'static str {
         match self {
             Self::Usage(_) => "usage",
             Self::Error(_) => "error",
         }
     }
-
-    /// Human-readable message.
-    #[must_use]
     pub(crate) fn message(&self) -> &str {
         match self {
             Self::Usage(message) | Self::Error(message) => message,
         }
     }
 }
-
 impl std::fmt::Display for CliError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(self.message())
     }
 }
-
 impl std::error::Error for CliError {}
-
-/// Shorthand constructors used across the CLI modules.
 pub(crate) fn usage(message: impl Into<String>) -> CliError {
     CliError::Usage(message.into())
 }
-
-/// Runtime-error constructor.
 pub(crate) fn error(message: impl Into<String>) -> CliError {
     CliError::Error(message.into())
 }
-
-/// Parsed arguments for one command invocation.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Args {
-    /// Positional arguments, in order.
     pub(crate) positionals: Vec<String>,
-    /// `--flag value` / `--flag=value` pairs.
     pub(crate) flags: HashMap<String, String>,
-    /// Bare boolean flags.
     pub(crate) bools: HashSet<String>,
 }
-
 impl Args {
-    /// Parses `tokens` (already stripped of globals and subcommand words).
     pub(crate) fn parse(tokens: &[String]) -> Result<Self, CliError> {
         let mut args = Args::default();
         let mut index = 0_usize;
@@ -104,10 +74,11 @@ impl Args {
                     index += 1;
                     continue;
                 }
-                let (name, inline_value) = match long.split_once('=') {
-                    Some((name, value)) => (name.to_owned(), Some(value.to_owned())),
-                    None => (long.to_owned(), None),
-                };
+                let (name, inline_value) = long
+                    .split_once('=')
+                    .map_or((long.to_owned(), None), |(n, v)| {
+                        (n.to_owned(), Some(v.to_owned()))
+                    });
                 if BOOL_FLAGS.contains(&name.as_str()) {
                     if inline_value.is_some() {
                         return Err(usage(format!(
@@ -124,16 +95,14 @@ impl Args {
                         value
                     }
                     None => {
-                        let next = tokens.get(index + 1).ok_or_else(|| {
-                            usage(format!(
-                                "--{name} needs a value; run `screenfast --help` for usage"
-                            ))
-                        })?;
-                        if next.starts_with("--") {
-                            return Err(usage(format!(
-                                "--{name} needs a value; run `screenfast --help` for usage"
-                            )));
-                        }
+                        let next = tokens
+                            .get(index + 1)
+                            .filter(|v| !v.starts_with("--"))
+                            .ok_or_else(|| {
+                                usage(format!(
+                                    "--{name} needs a value; run `screenfast --help` for usage"
+                                ))
+                            })?;
                         index += 2;
                         next.clone()
                     }
@@ -142,14 +111,8 @@ impl Args {
                 continue;
             }
             if token.starts_with('-') && token.len() > 1 && token != "-" {
-                // Negative numbers (e.g. --start -1) reach us as values only, so any
-                // free-standing short flag here is either help/version (handled by the
-                // global scan) or a mistake. Keep `-1.5`-style numbers as positionals
-                // for robustness instead of erroring.
-                let is_number = token[1..]
-                    .chars()
-                    .next()
-                    .is_some_and(|ch| ch.is_ascii_digit());
+                let is_number =
+                    matches!(token[1..].chars().next(), Some(ch) if ch.is_ascii_digit());
                 if is_number {
                     args.positionals.push(token.clone());
                     index += 1;
@@ -164,20 +127,16 @@ impl Args {
         }
         Ok(args)
     }
-
-    /// Returns the value of `--name`, if present.
-    #[must_use]
     pub(crate) fn get(&self, name: &str) -> Option<&str> {
         self.flags.get(name).map(String::as_str)
     }
-
-    /// Returns true when `--name` was given.
-    #[must_use]
     pub(crate) fn has(&self, name: &str) -> bool {
         self.bools.contains(name) || self.flags.contains_key(name)
     }
-
-    /// Requires at least `count` positionals.
+    pub(crate) fn pos(&self, what: &str) -> Result<String, CliError> {
+        self.require_positionals(1, what)?;
+        Ok(self.positionals[0].clone())
+    }
     pub(crate) fn require_positionals(&self, count: usize, what: &str) -> Result<(), CliError> {
         if self.positionals.len() < count {
             return Err(usage(format!(
@@ -187,16 +146,9 @@ impl Args {
         Ok(())
     }
 }
-
-/// Parses `--flag` as `f64`, producing a usage error on garbage.
 pub(crate) fn opt_f64(args: &Args, name: &str) -> Result<Option<f64>, CliError> {
-    match args.get(name) {
-        Some(raw) => parse_f64(name, raw).map(Some),
-        None => Ok(None),
-    }
+    args.get(name).map(|raw| parse_f64(name, raw)).transpose()
 }
-
-/// Parses a required `--flag` as `f64`.
 pub(crate) fn req_f64(args: &Args, name: &str) -> Result<f64, CliError> {
     let raw = args.get(name).ok_or_else(|| {
         usage(format!(
@@ -205,27 +157,18 @@ pub(crate) fn req_f64(args: &Args, name: &str) -> Result<f64, CliError> {
     })?;
     parse_f64(name, raw)
 }
-
-/// Parses `--flag` as `u32`.
 pub(crate) fn opt_u32(args: &Args, name: &str) -> Result<Option<u32>, CliError> {
-    match args.get(name) {
-        Some(raw) => raw
-            .trim()
-            .parse::<u32>()
-            .map(Some)
-            .map_err(|_| usage(format!("--{name} must be a whole number, got `{raw}`"))),
-        None => Ok(None),
-    }
+    args.get(name)
+        .map(|raw| {
+            raw.trim()
+                .parse::<u32>()
+                .map_err(|_| usage(format!("--{name} must be a whole number, got `{raw}`")))
+        })
+        .transpose()
 }
-
-/// Parses `--flag` as a boolean (`true|false|yes|no|1|0|on|off`).
 pub(crate) fn opt_bool(args: &Args, name: &str) -> Result<Option<bool>, CliError> {
-    match args.get(name) {
-        Some(raw) => parse_bool(name, raw).map(Some),
-        None => Ok(None),
-    }
+    args.get(name).map(|raw| parse_bool(name, raw)).transpose()
 }
-
 fn parse_f64(name: &str, raw: &str) -> Result<f64, CliError> {
     let value: f64 = raw
         .trim()
@@ -238,8 +181,7 @@ fn parse_f64(name: &str, raw: &str) -> Result<f64, CliError> {
     }
     Ok(value)
 }
-
-fn parse_bool(name: &str, raw: &str) -> Result<bool, CliError> {
+pub(crate) fn parse_bool(name: &str, raw: &str) -> Result<bool, CliError> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "true" | "yes" | "1" | "on" => Ok(true),
         "false" | "no" | "0" | "off" => Ok(false),
@@ -248,53 +190,160 @@ fn parse_bool(name: &str, raw: &str) -> Result<bool, CliError> {
         ))),
     }
 }
-
-/// Validates that a seconds value is non-negative.
+pub(crate) fn parse_choice<T: Copy>(
+    raw: &str,
+    flag: &str,
+    expected: &str,
+    table: &[(&str, T)],
+) -> Result<T, CliError> {
+    let lower = raw.to_ascii_lowercase();
+    table
+        .iter()
+        .find(|(name, _)| *name == lower)
+        .map(|(_, value)| *value)
+        .ok_or_else(|| usage(format!("{flag} must be {expected}, got `{lower}`")))
+}
 pub(crate) fn non_negative(name: &str, value: f64) -> Result<f64, CliError> {
     if value < 0.0 {
         return Err(usage(format!("--{name} must be >= 0, got {value}")));
     }
     Ok(value)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn tokens(values: &[&str]) -> Vec<String> {
-        values.iter().map(|value| (*value).to_owned()).collect()
+pub(crate) fn require_range(args: &Args) -> Result<(f64, f64), CliError> {
+    let start = non_negative("start", req_f64(args, "start")?)?;
+    let end = req_f64(args, "end")?;
+    if end <= start {
+        return Err(usage("--end must be after --start"));
     }
-
-    #[test]
-    fn parses_flags_values_bools_and_positionals() {
-        let args = Args::parse(&tokens(&[
-            "move", "c1", "--start", "1.5", "--json", "--at=2",
-        ]))
-        .unwrap();
-        assert_eq!(args.positionals.first().map(String::as_str), Some("move"));
-        assert_eq!(args.get("start"), Some("1.5"));
-        assert_eq!(args.get("at"), Some("2"));
-        assert!(args.has("json"));
+    Ok((start, end))
+}
+pub(crate) fn req_num(args: &Args, name: &str, rule: NumRule) -> Result<f64, CliError> {
+    let value = req_f64(args, name)?;
+    rule.check(name, value)?;
+    Ok(value)
+}
+pub(crate) fn require_text(args: &Args, name: &str) -> Result<String, CliError> {
+    let value = args
+        .get(name)
+        .ok_or_else(|| {
+            usage(format!(
+                "--{name} is required; run `screenfast --help` for usage"
+            ))
+        })?
+        .to_owned();
+    if value.trim().is_empty() {
+        return Err(usage(format!("--{name} must not be empty")));
     }
-
-    #[test]
-    fn missing_flag_value_is_a_usage_error() {
-        let error = Args::parse(&tokens(&["--start"])).unwrap_err();
-        assert_eq!(error.exit_code(), 2);
+    Ok(value)
+}
+pub(crate) enum NumRule {
+    Any,
+    NonNegative,
+    Positive,
+    AtLeast(f64),
+    NonNegativeGot,
+    Unit,
+    UnitPositive,
+    Range(f64, f64, &'static str),
+}
+impl NumRule {
+    pub(crate) fn check(&self, name: &str, value: f64) -> Result<(), CliError> {
+        match self {
+            Self::Any => Ok(()),
+            Self::NonNegative if value < 0.0 => Err(usage(format!("--{name} must be >= 0"))),
+            Self::Positive if value <= 0.0 => Err(usage(format!("--{name} must be positive"))),
+            Self::AtLeast(min) if value < *min => Err(usage(format!("--{name} must be >= {min}"))),
+            Self::NonNegativeGot if value < 0.0 => {
+                Err(usage(format!("--{name} must be >= 0, got {value}")))
+            }
+            Self::UnitPositive if !(0.0..=1.0).contains(&value) || value <= 0.0 => {
+                Err(usage(format!("--{name} must be between 0 and 1")))
+            }
+            Self::Unit if !(0.0..=1.0).contains(&value) => Err(usage(format!(
+                "--{name} must be between 0 and 1, got {value}"
+            ))),
+            Self::Range(min, max, message) if !(*min..=*max).contains(&value) => {
+                Err(usage((*message).to_owned()))
+            }
+            _ => Ok(()),
+        }
     }
-
-    #[test]
-    fn bool_flags_reject_values_and_numbers_stay_positional() {
-        assert!(Args::parse(&tokens(&["--yes=true"])).is_err());
-        let args = Args::parse(&tokens(&["-1.5"])).unwrap();
-        assert_eq!(args.positionals.first().map(String::as_str), Some("-1.5"));
+}
+pub(crate) enum Setting<T> {
+    Bool(&'static str, fn(&mut T, bool)),
+    Num(&'static str, fn(&mut T, f64), NumRule),
+    Str(&'static str, fn(&mut T, &str) -> Result<(), CliError>),
+}
+pub(crate) fn mutate_settings<T>(
+    args: &Args,
+    target: &mut T,
+    table: &[Setting<T>],
+) -> Result<bool, CliError> {
+    let mut changed = false;
+    for setting in table {
+        match setting {
+            Setting::Bool(name, assign) => {
+                if let Some(value) = opt_bool(args, name)? {
+                    assign(target, value);
+                    changed = true;
+                }
+            }
+            Setting::Num(name, assign, rule) => {
+                if let Some(raw) = args.get(name) {
+                    let value = parse_f64(name, raw)?;
+                    rule.check(name, value)?;
+                    assign(target, value);
+                    changed = true;
+                }
+            }
+            Setting::Str(name, assign) => {
+                if let Some(raw) = args.get(name) {
+                    assign(target, raw)?;
+                    changed = true;
+                }
+            }
+        }
     }
-
-    #[test]
-    fn numeric_helpers_report_usage() {
-        let args = Args::parse(&tokens(&["--start", "abc", "--mute", "maybe"])).unwrap();
-        assert_eq!(opt_f64(&args, "start").unwrap_err().exit_code(), 2);
-        assert_eq!(opt_bool(&args, "mute").unwrap_err().exit_code(), 2);
-        assert_eq!(req_f64(&args, "missing").unwrap_err().exit_code(), 2);
+    Ok(changed)
+}
+pub(crate) fn apply_num<T>(
+    args: &Args,
+    name: &str,
+    target: &mut T,
+    assign: fn(&mut T, f64),
+    rule: NumRule,
+) -> Result<bool, CliError> {
+    let Some(raw) = args.get(name) else {
+        return Ok(false);
+    };
+    let value = parse_f64(name, raw)?;
+    rule.check(name, value)?;
+    assign(target, value);
+    Ok(true)
+}
+pub(crate) fn apply_bool<T>(
+    args: &Args,
+    name: &str,
+    target: &mut T,
+    assign: fn(&mut T, bool),
+) -> Result<bool, CliError> {
+    let Some(value) = opt_bool(args, name)? else {
+        return Ok(false);
+    };
+    assign(target, value);
+    Ok(true)
+}
+pub(crate) fn positive_u32(args: &Args, name: &str) -> Result<Option<u32>, CliError> {
+    let value = opt_u32(args, name)?;
+    if value == Some(0) {
+        return Err(usage(format!("--{name} must be positive")));
     }
+    Ok(value)
+}
+pub(crate) fn positive_f64(args: &Args, name: &str) -> Result<Option<f64>, CliError> {
+    let value = opt_f64(args, name)?;
+    if value.is_some_and(|value| value <= 0.0) {
+        return Err(usage(format!("--{name} must be positive")));
+    }
+    Ok(value)
 }

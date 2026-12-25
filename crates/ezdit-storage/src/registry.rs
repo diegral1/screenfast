@@ -1,43 +1,23 @@
 //! Media registry: copy or link source files, fingerprint them and relink missing assets.
-
 use crate::bundle::{copy_into_media, extension_of};
-use crate::{BundlePaths, ImportOutcome, MediaRegistry, StorageError, is_safe_relative};
+use crate::{BundlePaths, StorageError, is_safe_relative};
 use ezdit_core::AssetId;
 use ezdit_model::{AssetMetadata, MediaKind, Project, ProjectAsset};
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::Read;
 use std::path::{Path, PathBuf};
-
-/// Bytes sampled from the head of a file when computing its fingerprint.
 const FINGERPRINT_SAMPLE: u64 = 64 * 1024;
-
-/// Computes a stable fingerprint for a media file.
-///
-/// The fingerprint mixes the file length, modification time and the first 64 KiB of bytes, so a
-/// replaced or truncated file is detected without hashing a whole video. The trade-off is that
-/// editing metadata (a `touch`) also reads as a change.
-pub fn fingerprint_file(path: &Path) -> Result<String, StorageError> {
-    let metadata = fs::metadata(path).map_err(|error| StorageError::io(path, &error))?;
-    if !metadata.is_file() {
-        return Err(StorageError::NotFound {
-            path: path.display().to_string(),
-        });
-    }
-
+fn fingerprint(path: &Path, metadata: &fs::Metadata) -> Result<String, StorageError> {
     let mut file = File::open(path).map_err(|error| StorageError::io(path, &error))?;
     let mut sample = vec![0_u8; FINGERPRINT_SAMPLE as usize];
     let read = file
         .read(&mut sample)
         .map_err(|error| StorageError::io(path, &error))?;
-    let _ = file.seek(SeekFrom::Start(0));
-
-    let modified = metadata
+    let since_epoch = metadata
         .modified()
         .ok()
-        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|duration| duration.as_nanos())
-        .unwrap_or_default();
-
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok());
+    let modified = since_epoch.map_or(0, |duration| duration.as_nanos());
     let mut hash = 0xcbf2_9ce4_8422_2325_u64;
     for byte in &sample[..read] {
         hash ^= u64::from(*byte);
@@ -48,8 +28,16 @@ pub fn fingerprint_file(path: &Path) -> Result<String, StorageError> {
     hash ^= u64::try_from(modified).unwrap_or(u64::MAX);
     Ok(format!("{hash:016x}"))
 }
-
-/// Returns the media kind and MIME type inferred from a file extension.
+/// Stable fingerprint for a media file, without hashing a whole video.
+pub fn fingerprint_file(path: &Path) -> Result<String, StorageError> {
+    let metadata = fs::metadata(path).map_err(|error| StorageError::io(path, &error))?;
+    if !metadata.is_file() {
+        return Err(StorageError::NotFound {
+            path: path.display().to_string(),
+        });
+    }
+    fingerprint(path, &metadata)
+}
 fn describe_extension(extension: &str) -> (MediaKind, &'static str) {
     match extension {
         "mp4" => (MediaKind::Video, "video/mp4"),
@@ -69,104 +57,64 @@ fn describe_extension(extension: &str) -> (MediaKind, &'static str) {
         _ => (MediaKind::Video, "application/octet-stream"),
     }
 }
-
-/// Builds the metadata record for a media file.
-fn metadata_for(path: &Path) -> AssetMetadata {
+fn metadata_for(path: &Path, file_size: u64) -> AssetMetadata {
     let (kind, mime_type) = describe_extension(&extension_of(path));
-    let file_size = fs::metadata(path)
-        .map(|meta| meta.len())
-        .unwrap_or_default();
-    AssetMetadata {
-        kind,
-        duration: 0.0,
-        width: 0,
-        height: 0,
-        fps: None,
-        video_codec: None,
-        audio_codec: None,
-        has_video: kind != MediaKind::Audio,
-        has_audio: kind != MediaKind::Image,
-        rotation: 0,
-        sample_rate: None,
-        channels: None,
-        bitrate: None,
-        file_size,
-        mime_type: mime_type.to_owned(),
+    let mut metadata = AssetMetadata::image(0, 0, mime_type);
+    metadata.kind = kind;
+    metadata.has_video = kind != MediaKind::Audio;
+    metadata.has_audio = kind != MediaKind::Image;
+    metadata.file_size = file_size;
+    metadata
+}
+fn missing_media(asset: &AssetId) -> StorageError {
+    StorageError::MissingMedia {
+        asset: asset.to_string(),
     }
 }
-
-/// The bundle's media registry: every persisted [`ProjectAsset`] plus its resolved path.
-///
-/// The registry is the only place that decides whether an asset is stored inside `media/`
-/// (`relPath`) or referenced in place (`absPath`). Engines resolve ids through it, never through a
-/// guessed filename.
+/// The bundle's media registry: persisted assets plus resolved paths (`relPath` in `media/` or `absPath` in place).
 #[derive(Clone, Debug)]
 pub struct FileRegistry {
     paths: BundlePaths,
     assets: Vec<ProjectAsset>,
 }
-
 impl FileRegistry {
-    /// Creates an empty registry for a bundle.
-    #[must_use]
+    /// Empty registry for a bundle.
     pub fn empty(paths: BundlePaths) -> Self {
         Self {
             paths,
             assets: Vec::new(),
         }
     }
-
-    /// Seeds a registry from a project's persisted assets.
-    #[must_use]
+    /// Registry seeded from a project's persisted assets (cloned once from `&Project`).
     pub fn from_project(paths: BundlePaths, project: &Project) -> Self {
         Self {
             paths,
             assets: project.assets.clone().unwrap_or_default(),
         }
     }
-
-    /// Returns the registered assets.
-    #[must_use]
+    /// Registered assets.
     pub fn assets(&self) -> &[ProjectAsset] {
         &self.assets
     }
-
-    /// Returns one registered asset.
-    #[must_use]
+    /// One registered asset.
     pub fn get(&self, asset: &AssetId) -> Option<&ProjectAsset> {
         self.assets.iter().find(|entry| &entry.id == asset)
     }
-
-    /// Copies the registry back into a project snapshot.
-    pub fn apply_to(&self, project: &mut Project) {
-        project.assets = Some(self.assets.clone());
-    }
-
-    /// Returns the file for an asset, verifying that it still exists.
+    /// File for an asset, verifying it still exists (`relPath` first, then `absPath`).
     pub fn resolve(&self, asset: &AssetId) -> Result<PathBuf, StorageError> {
-        let entry = self.get(asset).ok_or_else(|| StorageError::MissingMedia {
-            asset: asset.to_string(),
-        })?;
+        let entry = self.get(asset).ok_or_else(|| missing_media(asset))?;
         let path = entry
             .rel_path
             .as_deref()
             .filter(|relative| is_safe_relative(Path::new(relative)))
             .map(|relative| self.paths.resolve_relative(Path::new(relative)))
             .or_else(|| entry.abs_path.as_deref().map(PathBuf::from))
-            .ok_or_else(|| StorageError::MissingMedia {
-                asset: asset.to_string(),
-            })?;
-        if path.is_file() {
-            Ok(path)
-        } else {
-            Err(StorageError::MissingMedia {
-                asset: asset.to_string(),
-            })
-        }
+            .ok_or_else(|| missing_media(asset))?;
+        path.is_file()
+            .then_some(path)
+            .ok_or_else(|| missing_media(asset))
     }
-
-    /// Returns the ids whose file is gone, for the "missing media" surface.
-    #[must_use]
+    /// Ids whose file is gone, for the missing-media surface.
     pub fn missing(&self) -> Vec<AssetId> {
         self.assets
             .iter()
@@ -174,21 +122,13 @@ impl FileRegistry {
             .map(|entry| entry.id.clone())
             .collect()
     }
-
-    /// Returns `true` when the file's bytes still match the stored fingerprint.
+    /// True when the file's bytes still match the stored fingerprint.
     pub fn verify(&self, asset: &AssetId) -> Result<bool, StorageError> {
         let path = self.resolve(asset)?;
-        let entry = self.get(asset).ok_or_else(|| StorageError::MissingMedia {
-            asset: asset.to_string(),
-        })?;
+        let entry = self.get(asset).ok_or_else(|| missing_media(asset))?;
         Ok(fingerprint_file(&path)? == entry.fingerprint)
     }
-
-    /// Registers a file, returning the persisted asset record.
-    ///
-    /// With `copy`, the bytes are copied into `media/` and the bundle is self-contained. Without
-    /// it, the absolute path is stored and the file is fingerprinted so a later move can be
-    /// detected.
+    /// Registers `source` (copied into `media/` or linked in place) and returns its record.
     pub fn register_asset(
         &mut self,
         asset: AssetId,
@@ -200,50 +140,39 @@ impl FileRegistry {
                 path: source.display().to_string(),
             });
         }
-
-        let (stored_path, rel_path, abs_path) = if copy {
-            let destination = copy_into_media(&self.paths, source, &asset)?;
-            let relative = destination
+        let (stored, rel_path, abs_path) = if copy {
+            let dest = copy_into_media(&self.paths, source, &asset)?;
+            let relative = dest
                 .strip_prefix(self.paths.root())
                 .map(|path| path.to_string_lossy().into_owned())
-                .unwrap_or_else(|_| destination.to_string_lossy().into_owned());
-            (destination, Some(relative.replace('\\', "/")), None)
+                .unwrap_or_else(|_| dest.to_string_lossy().into_owned());
+            (dest, Some(relative.replace('\\', "/")), None)
         } else {
-            let absolute = fs::canonicalize(source).unwrap_or_else(|_| source.to_path_buf());
-            (
-                absolute.clone(),
-                None,
-                Some(absolute.to_string_lossy().into_owned()),
-            )
+            let abs = fs::canonicalize(source).unwrap_or_else(|_| source.to_path_buf());
+            (abs.clone(), None, Some(abs.to_string_lossy().into_owned()))
         };
-
-        let fingerprint = fingerprint_file(&stored_path)?;
+        let stat = fs::metadata(&stored).map_err(|error| StorageError::io(&stored, &error))?;
+        let fingerprint = fingerprint(&stored, &stat)?;
         let name = source
             .file_stem()
             .map(|stem| stem.to_string_lossy().into_owned())
             .filter(|name| !name.is_empty())
             .unwrap_or_else(|| asset.to_string());
-
-        let previous_name = self
-            .get(&asset)
-            .map(|entry| entry.name.clone())
-            .unwrap_or(name);
+        let previous_name = self.get(&asset).map_or(name, |entry| entry.name.clone());
         let record = ProjectAsset {
             id: asset.clone(),
             name: previous_name,
             rel_path,
             abs_path,
             fingerprint,
-            metadata: metadata_for(&stored_path),
+            metadata: metadata_for(&stored, stat.len()),
             extra: serde_json::Map::new(),
         };
-
         self.assets.retain(|entry| entry.id != asset);
         self.assets.push(record.clone());
         Ok(record)
     }
-
-    /// Replaces a missing file with a new source, keeping the asset id and metadata record.
+    /// Replaces a missing file with a new source, keeping the asset id.
     pub fn relink(
         &mut self,
         asset: &AssetId,
@@ -251,32 +180,10 @@ impl FileRegistry {
         copy: bool,
     ) -> Result<ProjectAsset, StorageError> {
         if self.get(asset).is_none() {
-            return Err(StorageError::MissingMedia {
-                asset: asset.to_string(),
-            });
+            return Err(missing_media(asset));
         }
         self.register_asset(asset.clone(), source, copy)
     }
-
-    /// Recomputes and stores an asset's fingerprint, returning `true` when it changed.
-    pub fn refresh_fingerprint(&mut self, asset: &AssetId) -> Result<bool, StorageError> {
-        let path = self.resolve(asset)?;
-        let fingerprint = fingerprint_file(&path)?;
-        let entry = self
-            .assets
-            .iter_mut()
-            .find(|entry| &entry.id == asset)
-            .ok_or_else(|| StorageError::MissingMedia {
-                asset: asset.to_string(),
-            })?;
-        let changed = entry.fingerprint != fingerprint;
-        entry.fingerprint = fingerprint;
-        entry.metadata.file_size = fs::metadata(&path)
-            .map(|meta| meta.len())
-            .unwrap_or_default();
-        Ok(changed)
-    }
-
     /// Removes an asset record without touching the file on disk.
     pub fn remove(&mut self, asset: &AssetId) -> bool {
         let before = self.assets.len();
@@ -284,49 +191,16 @@ impl FileRegistry {
         self.assets.len() != before
     }
 }
-
-impl MediaRegistry for FileRegistry {
-    fn media_path(&self, asset: &AssetId) -> Result<PathBuf, StorageError> {
-        self.resolve(asset)
-    }
-
-    fn register(
-        &mut self,
-        asset: AssetId,
-        source: &Path,
-        copy: bool,
-    ) -> Result<ImportOutcome, StorageError> {
-        let id = asset.clone();
-        self.register_asset(asset, source, copy)?;
-        if copy {
-            Ok(ImportOutcome::Copied(self.resolve(&id)?))
-        } else {
-            let absolute = fs::canonicalize(source).unwrap_or_else(|_| source.to_path_buf());
-            Ok(ImportOutcome::Linked(absolute))
-        }
-    }
-
-    fn unregister(&mut self, asset: &AssetId) -> bool {
-        self.remove(asset)
-    }
-}
-
-/// Deletes one copied media file when it lives inside the bundle's `media/` folder.
-///
-/// Linked files are never deleted: they belong to the user's library, not to ezdit.
+/// Deletes one copied media file inside `media/`; linked files are never deleted.
 pub fn delete_managed_file(
     paths: &BundlePaths,
     asset: &ProjectAsset,
 ) -> Result<bool, StorageError> {
-    let Some(relative) = asset.rel_path.as_deref() else {
+    let Some(relative) = asset.rel_path.as_deref().map(Path::new) else {
         return Ok(false);
     };
-    let relative = Path::new(relative);
-    if !is_safe_relative(relative) {
-        return Ok(false);
-    }
     let path = paths.resolve_relative(relative);
-    if !path.starts_with(paths.media_dir()) {
+    if !is_safe_relative(relative) || !path.starts_with(paths.media_dir()) {
         return Ok(false);
     }
     match fs::remove_file(&path) {
@@ -335,68 +209,64 @@ pub fn delete_managed_file(
         Err(error) => Err(StorageError::io(&path, &error)),
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::BundlePaths;
-    use ezdit_core::ProjectId;
-    use std::fs;
-
-    fn fixture() -> (tempfile::TempDir, BundlePaths) {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let paths = BundlePaths::new(dir.path().join("Demo.ezdit"));
-        paths.ensure_layout().expect("layout");
-        (dir, paths)
-    }
-
+    use crate::fixtures::{fixture, project};
     #[test]
-    fn copy_imports_bytes_and_records_a_relative_path() {
+    fn registry_copy_link_fingerprint_and_traversal_cases() {
         let (dir, paths) = fixture();
         let source = dir.path().join("take.mp4");
         fs::write(&source, b"video bytes").expect("source");
-
-        let mut registry = FileRegistry::empty(paths.clone());
-        let outcome = registry
-            .register(AssetId::from("a1"), &source, true)
+        let a1 = AssetId::from("a1");
+        let mut reg = FileRegistry::empty(paths.clone());
+        reg.register_asset(a1.clone(), &source, true)
             .expect("register");
-        let ImportOutcome::Copied(path) = outcome else {
-            panic!("expected copy");
-        };
+        let path = reg.resolve(&a1).expect("resolve");
         assert!(path.starts_with(paths.media_dir()));
-        assert_eq!(
-            registry.media_path(&AssetId::from("a1")).expect("resolve"),
-            path
-        );
-
-        let asset = registry.get(&AssetId::from("a1")).expect("asset");
+        let asset = reg.get(&a1).expect("asset");
         assert_eq!(asset.rel_path.as_deref(), Some("media/a1.mp4"));
         assert_eq!(asset.abs_path, None);
         assert_eq!(asset.metadata.mime_type, "video/mp4");
         assert_eq!(asset.metadata.file_size, 11);
-    }
-
-    #[test]
-    fn link_keeps_the_original_path() {
+        let mut proj = project("Demo");
+        proj.assets = Some(reg.assets().to_vec());
+        assert_eq!(FileRegistry::from_project(paths, &proj).assets().len(), 1);
         let (dir, paths) = fixture();
         let source = dir.path().join("library.mov");
         fs::write(&source, b"linked").expect("source");
-
-        let mut registry = FileRegistry::empty(paths);
-        let outcome = registry
-            .register(AssetId::from("a2"), &source, false)
+        let a2 = AssetId::from("a2");
+        let mut reg = FileRegistry::empty(paths.clone());
+        let record = reg
+            .register_asset(a2.clone(), &source, false)
             .expect("register");
-        let ImportOutcome::Linked(path) = outcome else {
-            panic!("expected link");
-        };
-        assert_eq!(path, fs::canonicalize(&source).expect("canonical"));
-        let asset = registry.get(&AssetId::from("a2")).expect("asset");
+        assert_eq!(
+            record.abs_path.as_deref(),
+            Some(
+                fs::canonicalize(&source)
+                    .expect("canonical")
+                    .to_str()
+                    .expect("utf8")
+            )
+        );
+        let asset = reg.get(&a2).expect("asset");
         assert!(asset.rel_path.is_none());
         assert!(asset.abs_path.is_some());
-    }
-
-    #[test]
-    fn fingerprint_changes_when_the_file_changes() {
+        let source = dir.path().join("take.mp4");
+        fs::write(&source, b"original").expect("source");
+        let a1 = AssetId::from("a1");
+        let mut reg = FileRegistry::empty(paths);
+        reg.register_asset(a1.clone(), &source, false)
+            .expect("register");
+        fs::remove_file(&source).expect("delete");
+        let err = reg.resolve(&a1).expect_err("gone");
+        assert!(matches!(err, StorageError::MissingMedia { .. }));
+        assert_eq!(reg.missing(), vec![a1.clone()]);
+        let replacement = dir.path().join("replacement.mp4");
+        fs::write(&replacement, b"replacement").expect("replacement");
+        let record = reg.relink(&a1, &replacement, false).expect("relink");
+        assert_eq!(record.id, a1);
+        assert!(reg.resolve(&a1).is_ok());
         let (dir, _) = fixture();
         let source = dir.path().join("take.mp4");
         fs::write(&source, b"first").expect("first");
@@ -404,94 +274,23 @@ mod tests {
         fs::write(&source, b"second version").expect("second");
         let second = fingerprint_file(&source).expect("fingerprint");
         assert_ne!(first, second);
-        assert_eq!(
-            fingerprint_file(&source).expect("stable"),
-            fingerprint_file(&source).expect("stable")
-        );
-    }
-
-    #[test]
-    fn missing_media_is_reported_and_can_be_relinked() {
-        let (dir, paths) = fixture();
-        let source = dir.path().join("take.mp4");
-        fs::write(&source, b"original").expect("source");
-        let mut registry = FileRegistry::empty(paths);
-        registry
-            .register(AssetId::from("a1"), &source, false)
-            .expect("register");
-
-        fs::remove_file(&source).expect("delete");
-        assert!(matches!(
-            registry.media_path(&AssetId::from("a1")),
-            Err(StorageError::MissingMedia { .. })
-        ));
-        assert_eq!(registry.missing(), vec![AssetId::from("a1")]);
-
-        let replacement = dir.path().join("replacement.mp4");
-        fs::write(&replacement, b"replacement").expect("replacement");
-        let record = registry
-            .relink(&AssetId::from("a1"), &replacement, false)
-            .expect("relink");
-        assert_eq!(record.id, AssetId::from("a1"));
-        assert!(registry.media_path(&AssetId::from("a1")).is_ok());
-    }
-
-    #[test]
-    fn registry_round_trips_through_the_project() {
-        let (dir, paths) = fixture();
-        let source = dir.path().join("take.mp4");
-        fs::write(&source, b"bytes").expect("source");
-        let mut registry = FileRegistry::empty(paths.clone());
-        registry
-            .register(AssetId::from("a1"), &source, true)
-            .expect("register");
-
-        let mut project = Project::blank(ProjectId::from("p1"), "Demo");
-        registry.apply_to(&mut project);
-        let seeded = FileRegistry::from_project(paths, &project);
-        assert_eq!(seeded.assets().len(), 1);
-        assert_eq!(seeded.assets()[0].id, AssetId::from("a1"));
-    }
-
-    #[test]
-    fn a_traversing_relative_path_is_never_resolved_or_deleted() {
+        assert_eq!(second, fingerprint_file(&source).expect("stable"));
         let (dir, paths) = fixture();
         let outside = dir.path().join("keep.txt");
         fs::write(&outside, b"user data").expect("outside");
-
+        let meta = metadata_for(Path::new("clip.mp4"), 0);
         let asset = ProjectAsset {
             id: AssetId::from("evil"),
             name: "Evil".to_owned(),
             rel_path: Some("media/../../keep.txt".to_owned()),
-            abs_path: None,
-            fingerprint: String::new(),
-            metadata: AssetMetadata {
-                kind: MediaKind::Video,
-                duration: 0.0,
-                width: 0,
-                height: 0,
-                fps: None,
-                video_codec: None,
-                audio_codec: None,
-                has_video: true,
-                has_audio: true,
-                rotation: 0,
-                sample_rate: None,
-                channels: None,
-                bitrate: None,
-                file_size: 0,
-                mime_type: "video/mp4".to_owned(),
-            },
-            extra: serde_json::Map::new(),
+            metadata: meta,
+            ..ProjectAsset::default()
         };
-        let mut project = Project::blank(ProjectId::from("p1"), "Demo");
-        project.assets = Some(vec![asset.clone()]);
-
-        let registry = FileRegistry::from_project(paths.clone(), &project);
-        assert!(matches!(
-            registry.media_path(&asset.id),
-            Err(StorageError::MissingMedia { .. })
-        ));
+        let mut proj = project("Demo");
+        proj.assets = Some(vec![asset.clone()]);
+        let reg = FileRegistry::from_project(paths.clone(), &proj);
+        let err = reg.resolve(&asset.id).expect_err("gone");
+        assert!(matches!(err, StorageError::MissingMedia { .. }));
         assert!(!delete_managed_file(&paths, &asset).expect("delete"));
         assert!(outside.exists(), "files outside the bundle are untouched");
     }

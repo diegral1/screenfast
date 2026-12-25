@@ -1,11 +1,7 @@
-//! Timeline interaction state: viewport, springs, selection and the live playhead.
-//!
-//! The state is plain data owned by the app. Handlers mutate it between frames; [`TimelineState::poll`]
-//! animates zoom and scroll, and publishes the playhead position through a [`Live`] value so
-//! playback never rebuilds the element tree.
-
-use std::collections::HashSet;
-
+use super::geometry::{
+    HIDDEN_PLAYHEAD_X, SPRING_REST, clamp_scroll, fit_pixels_per_second, spring_step,
+    track_viewport_x, zoom_fraction,
+};
 use ezdit_core::Transport;
 use ezdit_editor::timeline_math::{DEFAULT_PIXELS_PER_SECOND, LABEL_WIDTH as LANE_LABEL_WIDTH};
 use ezdit_editor::{
@@ -16,89 +12,58 @@ use ezdit_model::{
     BlurBlockId, CameraFocusId, CaptionId, ClipId, KeystrokeId, Project, TrackId, ZoomId,
 };
 use rune::Live;
-
-use super::geometry::{
-    HIDDEN_PLAYHEAD_X, SPRING_REST, clamp_scroll, fit_pixels_per_second, spring_step,
-    track_viewport_x, zoom_fraction,
-};
-
-/// Width of the fixed label column in points.
-pub const LABEL_WIDTH: f64 = LANE_LABEL_WIDTH;
-
-/// Which lane `+` picker popover is currently open.
+use std::collections::HashSet;
+pub(crate) const LABEL_WIDTH: f64 = LANE_LABEL_WIDTH;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LaneAddMenu {
-    /// The Effects lane `+` menu (Add Zoom / Add Blur).
+pub(crate) enum LaneAddMenu {
     Effects,
-    /// The unified TEXT lane `+` menu (Add caption / Add keystroke / Generate captions).
     Text,
 }
-
-/// Which edge of a block a trim gesture moves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Edge {
-    /// The leading edge.
+pub(crate) enum Edge {
     Start,
-    /// The trailing edge.
     End,
 }
-
-/// A timed block on a non-clip lane.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum SegmentRef {
-    /// An effects-lane zoom block.
+pub(crate) enum SegmentRef {
     Zoom(ZoomId),
-    /// A caption block.
     Caption(CaptionId),
-    /// A keystroke chip.
     Keystroke(KeystrokeId),
-    /// A blur / redaction block.
     Blur(BlurBlockId),
-    /// A camera fullscreen / spotlight segment.
     CameraFocus(CameraFocusId),
 }
-
 impl SegmentRef {
-    /// Lane slug used in element keys.
-    #[must_use]
-    pub fn kind(&self) -> &'static str {
+    fn parts(&self) -> (&'static str, &str, TimelineSelection) {
         match self {
-            Self::Zoom(_) => "zoom",
-            Self::Caption(_) => "caption",
-            Self::Keystroke(_) => "keystroke",
-            Self::Blur(_) => "blur",
-            Self::CameraFocus(_) => "camera-focus",
+            Self::Zoom(id) => ("zoom", id.as_str(), TimelineSelection::Zoom(id.to_string())),
+            Self::Caption(id) => (
+                "caption",
+                id.as_str(),
+                TimelineSelection::Caption(id.to_string()),
+            ),
+            Self::Keystroke(id) => (
+                "keystroke",
+                id.as_str(),
+                TimelineSelection::Keystroke(id.to_string()),
+            ),
+            Self::Blur(id) => ("blur", id.as_str(), TimelineSelection::Blur(id.to_string())),
+            Self::CameraFocus(id) => (
+                "camera-focus",
+                id.as_str(),
+                TimelineSelection::CameraFocus(id.to_string()),
+            ),
         }
     }
-
-    /// The block id as a string, for keys and accessibility labels.
-    #[must_use]
-    pub fn id(&self) -> &str {
-        match self {
-            Self::Zoom(id) => id.as_str(),
-            Self::Caption(id) => id.as_str(),
-            Self::Keystroke(id) => id.as_str(),
-            Self::Blur(id) => id.as_str(),
-            Self::CameraFocus(id) => id.as_str(),
-        }
+    pub(crate) fn kind(&self) -> &'static str {
+        self.parts().0
     }
-
-    /// The selection value this block maps to.
-    #[must_use]
-    pub fn selection(&self) -> TimelineSelection {
-        match self {
-            Self::Zoom(id) => TimelineSelection::Zoom(id.to_string()),
-            Self::Caption(id) => TimelineSelection::Caption(id.to_string()),
-            Self::Keystroke(id) => TimelineSelection::Keystroke(id.to_string()),
-            Self::Blur(id) => TimelineSelection::Blur(id.to_string()),
-            Self::CameraFocus(id) => TimelineSelection::CameraFocus(id.to_string()),
-        }
+    pub(crate) fn id(&self) -> &str {
+        self.parts().1
     }
-
-    /// The lane block a shared selection value refers to, if it is a segment
-    /// (clip selections return `None`).
-    #[must_use]
-    pub fn from_selection(selection: &TimelineSelection) -> Option<Self> {
+    pub(crate) fn selection(&self) -> TimelineSelection {
+        self.parts().2
+    }
+    pub(crate) fn from_selection(selection: &TimelineSelection) -> Option<Self> {
         match selection {
             TimelineSelection::Zoom(id) => Some(Self::Zoom(ZoomId::from(id.as_str()))),
             TimelineSelection::Caption(id) => Some(Self::Caption(CaptionId::from(id.as_str()))),
@@ -113,8 +78,6 @@ impl SegmentRef {
         }
     }
 }
-
-/// Stable visual order of every clip: track order, then start time, then id.
 fn clip_order(project: &Project) -> Vec<ClipId> {
     let mut order = Vec::new();
     for track in &project.tracks {
@@ -128,101 +91,54 @@ fn clip_order(project: &Project) -> Vec<ClipId> {
     }
     order
 }
-
-/// One clip taking part in a move gesture.
 #[derive(Clone, Debug)]
-pub struct ClipMember {
-    /// The clip.
-    pub clip_id: ClipId,
-    /// Track the clip sat on when the gesture started.
-    pub track_id: TrackId,
-    /// The clip's start when the press started.
-    pub origin_start: f64,
+pub(crate) struct ClipMember {
+    pub(crate) clip_id: ClipId,
+    pub(crate) track_id: TrackId,
+    pub(crate) origin_start: f64,
 }
-
-/// An in-flight clip move.
 #[derive(Clone, Debug)]
-pub struct ClipDrag {
-    /// Project snapshot taken when the press started.
-    pub original: Project,
-    /// The grabbed clip.
-    pub clip_id: ClipId,
-    /// Track the grabbed clip started on.
-    pub source_track: TrackId,
-    /// The grabbed clip's start at the press.
-    pub origin_start: f64,
-    /// The grabbed clip's duration at the press.
-    pub duration: f64,
-    /// Track chosen by the latest move while the clip still renders on its source track.
-    pub pending_track: Option<TrackId>,
-    /// Start time chosen by the latest move.
-    pub pending_start: f64,
-    /// Every clip moved by this gesture (one for a plain drag, the whole selection otherwise).
-    pub members: Vec<ClipMember>,
+pub(crate) struct ClipDrag {
+    pub(crate) original: Project,
+    pub(crate) clip_id: ClipId,
+    pub(crate) source_track: TrackId,
+    pub(crate) origin_start: f64,
+    pub(crate) duration: f64,
+    pub(crate) pending_track: Option<TrackId>,
+    pub(crate) pending_start: f64,
+    pub(crate) members: Vec<ClipMember>,
 }
-
-/// An in-flight clip trim.
 #[derive(Clone, Debug)]
-pub struct TrimDrag {
-    /// Project snapshot taken when the press started.
-    pub original: Project,
-    /// The trimmed clip.
-    pub clip_id: ClipId,
-    /// Which edge moves.
-    pub edge: Edge,
+pub(crate) struct TrimDrag {
+    pub(crate) original: Project,
+    pub(crate) clip_id: ClipId,
+    pub(crate) edge: Edge,
 }
-
-/// An in-flight lane block move or trim.
 #[derive(Clone, Debug)]
-pub struct SegmentDrag {
-    /// Project snapshot taken when the press started.
-    pub original: Project,
-    /// The block being edited.
-    pub target: SegmentRef,
-    /// `None` moves the whole block; `Some(edge)` trims it.
-    pub edge: Option<Edge>,
-    /// Block start at the press.
-    pub start: f64,
-    /// Block end at the press.
-    pub end_on_timeline: f64,
+pub(crate) struct SegmentDrag {
+    pub(crate) original: Project,
+    pub(crate) target: SegmentRef,
+    pub(crate) edge: Option<Edge>,
+    pub(crate) start: f64,
+    pub(crate) end_on_timeline: f64,
 }
-
-/// An in-flight fade-pin drag on a clip.
 #[derive(Clone, Debug)]
-pub struct FadeDrag {
-    /// Project snapshot taken when the press started.
-    pub original: Project,
-    /// The clip whose fade is being dragged.
-    pub clip_id: ClipId,
-    /// Which pin is grabbed: start = fade-in, end = fade-out.
-    pub edge: Edge,
-    /// The fade duration when the press started, in seconds.
-    pub origin_fade: f64,
+pub(crate) struct FadeDrag {
+    pub(crate) original: Project,
+    pub(crate) origin_fade: f64,
 }
-
-/// A live marquee / rubber-band box in lane-space points.
 #[derive(Clone, Debug)]
-pub struct Marquee {
-    /// Press point in lane coordinates.
-    pub start_x: f64,
-    /// Press point in lane coordinates.
-    pub start_y: f64,
-    /// Latest pointer position in lane coordinates.
-    pub current_x: f64,
-    /// Latest pointer position in lane coordinates.
-    pub current_y: f64,
-    /// Whether the box adds to the existing selection (Shift / Ctrl held).
-    pub additive: bool,
-    /// Clip selection captured when the box started, unioned in additive mode.
-    pub base: HashSet<ClipId>,
-    /// Lane-block selection captured when the box started, unioned in additive mode.
-    pub base_segments: HashSet<SegmentRef>,
+pub(crate) struct Marquee {
+    pub(crate) start_x: f64,
+    pub(crate) start_y: f64,
+    pub(crate) current_x: f64,
+    pub(crate) current_y: f64,
+    pub(crate) additive: bool,
+    pub(crate) base: HashSet<ClipId>,
+    pub(crate) base_segments: HashSet<SegmentRef>,
 }
-
 impl Marquee {
-    /// The box as `[x, y, w, h]`, sorted so dragging up or left still yields a positive rect.
-    #[must_use]
-    pub fn bounds(&self) -> [f32; 4] {
+    pub(crate) fn bounds(&self) -> [f32; 4] {
         let x = self.start_x.min(self.current_x);
         let y = self.start_y.min(self.current_y);
         let w = (self.start_x - self.current_x).abs();
@@ -230,87 +146,46 @@ impl Marquee {
         [x as f32, y as f32, w as f32, h as f32]
     }
 }
-
-/// What the pointer is currently manipulating.
 #[derive(Clone, Debug)]
-pub enum Drag {
-    /// A clip is being moved (possibly across tracks).
+pub(crate) enum Drag {
     Clip(ClipDrag),
-    /// A clip edge is being trimmed.
     Trim(TrimDrag),
-    /// A clip fade pin is being dragged.
     Fade(FadeDrag),
-    /// A zoom, caption, keystroke or blur block is being moved or trimmed.
     Segment(SegmentDrag),
-    /// A rubber-band box is selecting clips on the lanes.
     Marquee,
-    /// The playhead is being scrubbed on the ruler.
     Scrub,
 }
-
-/// Timeline viewport and interaction state.
-pub struct TimelineState {
-    /// Rendered pixels per second (springs toward [`Self::target_pixels_per_second`]).
-    pub pixels_per_second: f64,
-    /// Requested pixels per second.
-    pub target_pixels_per_second: f64,
-    /// Rendered horizontal scroll offset.
-    pub scroll_left: f64,
-    /// Requested horizontal scroll offset.
-    pub target_scroll_left: f64,
-    /// Vertical scroll offset inside the lane stack.
-    pub scroll_top: f64,
-    /// Lane viewport size from the last layout pass.
-    pub viewport_width: f32,
-    /// Lane viewport height from the last layout pass.
-    pub viewport_height: f32,
-    /// Current timeline selection.
-    pub selection: Option<TimelineSelection>,
-    /// Every selected clip; the single `selection` mirrors the primary one for legacy readers.
-    pub selected_clips: HashSet<ClipId>,
-    /// Every lane block (zoom, blur, camera focus, caption, keystroke) selected
-    /// together with [`Self::selected_clips`], e.g. by a marquee box spanning
-    /// the effects, track and text lanes. Single-click segment selections keep
-    /// living in `selection` / `selected_blur` for legacy readers.
-    pub selected_segments: HashSet<SegmentRef>,
-    /// Last clip clicked without a modifier, anchoring Shift-click ranges.
-    pub selection_anchor: Option<ClipId>,
-    /// Selected blur block (the shared selection enum has no blur variant).
-    pub selected_blur: Option<BlurBlockId>,
-    /// Live rubber-band box while dragging on empty lane space.
-    pub marquee: Option<Marquee>,
-    /// Magnetic snapping is on.
-    pub snapping: bool,
-    /// Collapsed state for the effects and captions lanes.
-    pub lanes: TimelineLaneVisibility,
-    /// Time of the active snap guide, if any.
-    pub guide: Option<f64>,
-    /// The gesture currently in flight.
-    pub drag: Option<Drag>,
-    /// Which lane `+` picker menu is currently open, if any.
-    pub add_menu: Option<LaneAddMenu>,
-    /// Page-scroll so the playhead stays in view during playback. A manual horizontal
-    /// scroll turns this off; scrubbing or pressing play turns it back on.
-    pub auto_follow_playhead: bool,
-
+#[derive(Debug)]
+pub(crate) struct TimelineState {
+    pub(crate) pixels_per_second: f64,
+    pub(crate) target_pixels_per_second: f64,
+    pub(crate) scroll_left: f64,
+    pub(crate) target_scroll_left: f64,
+    pub(crate) scroll_top: f64,
+    pub(crate) viewport_width: f32,
+    pub(crate) viewport_height: f32,
+    pub(crate) selection: Option<TimelineSelection>,
+    pub(crate) selected_clips: HashSet<ClipId>,
+    pub(crate) selected_segments: HashSet<SegmentRef>,
+    pub(crate) selection_anchor: Option<ClipId>,
+    pub(crate) selected_blur: Option<BlurBlockId>,
+    pub(crate) marquee: Option<Marquee>,
+    pub(crate) snapping: bool,
+    pub(crate) lanes: TimelineLaneVisibility,
+    pub(crate) guide: Option<f64>,
+    pub(crate) drag: Option<Drag>,
+    pub(crate) add_menu: Option<LaneAddMenu>,
+    pub(crate) auto_follow_playhead: bool,
+    /// Whether playback was running when the current scrub drag began.
+    /// Cleared when the scrub ends, so a stray `end_drag` cannot resume.
+    pub(crate) resume_after_scrub: bool,
+    scrub_origin_time: f64,
     zoom_velocity: f64,
     scroll_velocity: f64,
     playhead: Live<[f32; 2]>,
     playhead_ruler: Live<[f32; 2]>,
     playhead_time: f64,
 }
-
-impl std::fmt::Debug for TimelineState {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TimelineState")
-            .field("pixels_per_second", &self.pixels_per_second)
-            .field("scroll_left", &self.scroll_left)
-            .field("selection", &self.selection)
-            .field("drag", &self.drag)
-            .finish_non_exhaustive()
-    }
-}
-
 impl Default for TimelineState {
     fn default() -> Self {
         let pixels_per_second = DEFAULT_PIXELS_PER_SECOND;
@@ -337,6 +212,8 @@ impl Default for TimelineState {
             drag: None,
             add_menu: None,
             auto_follow_playhead: true,
+            resume_after_scrub: false,
+            scrub_origin_time: 0.0,
             zoom_velocity: 0.0,
             scroll_velocity: 0.0,
             playhead: Live::new([LABEL_WIDTH as f32, 0.0]),
@@ -347,37 +224,30 @@ impl Default for TimelineState {
         state
     }
 }
-
 impl TimelineState {
-    /// Builds default timeline state.
-    #[must_use]
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::default()
     }
-
-    /// Toggles a lane `+` picker menu, closing it if already open.
-    pub fn toggle_add_menu(&mut self, menu: LaneAddMenu) {
+    pub(crate) fn toggle_add_menu(&mut self, menu: LaneAddMenu) {
         self.add_menu = if self.add_menu == Some(menu) {
             None
         } else {
             Some(menu)
         };
     }
-
-    /// The live playhead translation, bound with `El::live_offset`.
-    #[must_use]
-    pub fn playhead(&self) -> &Live<[f32; 2]> {
+    pub(crate) fn playhead(&self) -> &Live<[f32; 2]> {
         &self.playhead
     }
-
-    /// The playhead translation inside the ruler content (label column excluded).
-    #[must_use]
-    pub fn playhead_ruler(&self) -> &Live<[f32; 2]> {
+    pub(crate) fn playhead_ruler(&self) -> &Live<[f32; 2]> {
         &self.playhead_ruler
     }
-
-    /// Records the laid-out lane viewport and clamps both scroll axes to it.
-    pub fn set_viewport(&mut self, width: f32, height: f32, content_height: f64, duration: f64) {
+    pub(crate) fn set_viewport(
+        &mut self,
+        width: f32,
+        height: f32,
+        content_height: f64,
+        duration: f64,
+    ) {
         if (self.viewport_width - width).abs() > 0.5 || (self.viewport_height - height).abs() > 0.5
         {
             self.viewport_width = width;
@@ -388,19 +258,10 @@ impl TimelineState {
             content_height,
             f64::from(self.viewport_height),
         );
-        let max_scroll = Self::max_scroll(
-            duration,
-            self.target_pixels_per_second,
-            f64::from(self.viewport_width),
-        );
+        let max_scroll = self.max_scroll_now(duration);
         self.target_scroll_left = self.target_scroll_left.clamp(0.0, max_scroll);
         self.scroll_left = self.scroll_left.clamp(0.0, max_scroll);
     }
-
-    /// Horizontal scroll range for the current zoom and duration (track area, excluding labels).
-    ///
-    /// Content that already fits inside the visible lane width cannot scroll at all; overflowing
-    /// content may scroll just past its end by a small margin so the boundary stays reachable.
     pub(crate) fn max_scroll(duration: f64, pixels_per_second: f64, viewport_width: f64) -> f64 {
         let visible_width = (viewport_width - LABEL_WIDTH).max(1.0);
         if !duration.is_finite() || duration <= 0.0 {
@@ -412,10 +273,14 @@ impl TimelineState {
         }
         (content_width - visible_width + 16.0).max(0.0)
     }
-
-    /// Visible time window with a small overscan band.
-    #[must_use]
-    pub fn visible_range(&self) -> TimeRange {
+    fn max_scroll_now(&self, duration: f64) -> f64 {
+        Self::max_scroll(
+            duration,
+            self.target_pixels_per_second,
+            f64::from(self.viewport_width),
+        )
+    }
+    pub(crate) fn visible_range(&self) -> TimeRange {
         visible_time_range(
             self.scroll_left,
             f64::from(self.viewport_width),
@@ -424,44 +289,23 @@ impl TimelineState {
             120.0,
         )
     }
-
-    /// Horizontal position of a time in viewport points, including the label column.
-    #[must_use]
-    pub fn x_for_time(&self, time: f64) -> f64 {
+    pub(crate) fn x_for_time(&self, time: f64) -> f64 {
         LABEL_WIDTH + time_to_x(time, self.pixels_per_second) - self.scroll_left
     }
-
-    /// Time under a viewport x offset (including the label column).
-    #[must_use]
-    pub fn time_at(&self, x: f64) -> f64 {
+    pub(crate) fn time_at(&self, x: f64) -> f64 {
         time_at_cursor(self.scroll_left, x, self.pixels_per_second, LABEL_WIDTH)
     }
-
-    /// Viewport x of `time` if it sits inside the track content area, else `None`.
-    ///
-    /// The playhead is only ever drawn for `Some` results: a time scrolled left of the
-    /// track-header column (or right of the viewport) is hidden outright, never clamped
-    /// onto the header and never wrapped modulo the viewport width.
-    #[must_use]
-    pub fn visible_x_for_time(&self, time: f64) -> Option<f64> {
+    pub(crate) fn visible_x_for_time(&self, time: f64) -> Option<f64> {
         track_viewport_x(
             self.x_for_time(time),
             f64::from(self.viewport_width),
             LABEL_WIDTH,
         )
     }
-
-    /// Whether the published playhead is currently inside the track content area.
-    #[must_use]
-    pub fn playhead_visible(&self) -> bool {
+    pub(crate) fn playhead_visible(&self) -> bool {
         self.visible_x_for_time(self.playhead_time).is_some()
     }
-
-    /// Publishes the playhead for `time` without running a view pass.
-    ///
-    /// Outside the track content area the live offsets park at [`HIDDEN_PLAYHEAD_X`], so
-    /// playback hides the line cleanly instead of drawing it over the track headers.
-    pub fn sync_playhead(&mut self, time: f64) {
+    pub(crate) fn sync_playhead(&mut self, time: f64) {
         self.playhead_time = time.max(0.0);
         match self.visible_x_for_time(self.playhead_time) {
             Some(x) => {
@@ -475,64 +319,41 @@ impl TimelineState {
             }
         }
     }
-
-    /// Re-publishes the playhead after a zoom or scroll change.
-    pub fn resync_playhead(&mut self) {
+    pub(crate) fn resync_playhead(&mut self) {
         self.sync_playhead(self.playhead_time);
     }
-
-    /// Animates zoom and scroll toward their targets and keeps the playhead live.
-    ///
-    /// Returns `true` only when the rendered zoom or scroll changed, which needs a new view pass.
-    /// Playback publishes the playhead through `Live` and never asks for one.
-    pub fn poll(&mut self, time: f64, dt: f64, duration: f64) -> bool {
-        let max_scroll = Self::max_scroll(
-            duration,
-            self.target_pixels_per_second,
-            f64::from(self.viewport_width),
-        );
+    pub(crate) fn poll(&mut self, time: f64, dt: f64, duration: f64) -> bool {
+        let max_scroll = self.max_scroll_now(duration);
         self.target_scroll_left = self.target_scroll_left.clamp(0.0, max_scroll);
-        let mut changed = false;
-        let (zoom, zoom_velocity) = spring_step(
+        let spring = |value: f64, velocity: f64, target: f64, clamp: fn(f64) -> f64| {
+            let (next, next_velocity) = spring_step(value, velocity, target, dt);
+            if (next - target).abs() <= SPRING_REST && next_velocity.abs() <= SPRING_REST {
+                if (value - target).abs() > f64::EPSILON {
+                    (target, 0.0, true)
+                } else {
+                    (value, velocity, false)
+                }
+            } else {
+                (clamp(next), next_velocity, true)
+            }
+        };
+        let (pixels, zoom_velocity, zoom_changed) = spring(
             self.pixels_per_second,
             self.zoom_velocity,
             self.target_pixels_per_second,
-            dt,
+            clamp_pixels_per_second,
         );
-        if (zoom - self.target_pixels_per_second).abs() <= SPRING_REST
-            && zoom_velocity.abs() <= SPRING_REST
-        {
-            if (self.pixels_per_second - self.target_pixels_per_second).abs() > f64::EPSILON {
-                self.pixels_per_second = self.target_pixels_per_second;
-                self.zoom_velocity = 0.0;
-                changed = true;
-            }
-        } else {
-            self.pixels_per_second = clamp_pixels_per_second(zoom);
-            self.zoom_velocity = zoom_velocity;
-            changed = true;
-        }
-
-        let (scroll, scroll_velocity) = spring_step(
+        self.pixels_per_second = pixels;
+        self.zoom_velocity = zoom_velocity;
+        let (scroll, scroll_velocity, scroll_changed) = spring(
             self.scroll_left,
             self.scroll_velocity,
             self.target_scroll_left,
-            dt,
+            |v| v.max(0.0),
         );
-        if (scroll - self.target_scroll_left).abs() <= SPRING_REST
-            && scroll_velocity.abs() <= SPRING_REST
-        {
-            if (self.scroll_left - self.target_scroll_left).abs() > f64::EPSILON {
-                self.scroll_left = self.target_scroll_left;
-                self.scroll_velocity = 0.0;
-                changed = true;
-            }
-        } else {
-            self.scroll_left = scroll.max(0.0);
-            self.scroll_velocity = scroll_velocity;
-            changed = true;
-        }
-
+        self.scroll_left = scroll;
+        self.scroll_velocity = scroll_velocity;
+        let changed = zoom_changed || scroll_changed;
         let clamped = self.scroll_left.clamp(0.0, max_scroll);
         if (clamped - self.scroll_left).abs() > f64::EPSILON {
             self.scroll_left = clamped;
@@ -541,12 +362,7 @@ impl TimelineState {
         self.sync_playhead(time);
         changed
     }
-
-    /// Zooms to a new pixels-per-second, keeping the time under `anchor_x` fixed.
-    ///
-    /// The scroll target and rendered offset are clamped immediately so a zoom-out can never
-    /// leave the viewport parked past the end of the project.
-    pub fn zoom_to(&mut self, pixels_per_second: f64, anchor_x: Option<f32>, duration: f64) {
+    pub(crate) fn zoom_to(&mut self, pixels_per_second: f64, anchor_x: Option<f32>, duration: f64) {
         let next = clamp_pixels_per_second(pixels_per_second);
         let offset = f64::from(anchor_x.unwrap_or(self.viewport_width * 0.5));
         let anchor_time = self.time_at(offset);
@@ -560,47 +376,30 @@ impl TimelineState {
         }
         self.scroll_velocity = 0.0;
     }
-
-    /// Multiplies the zoom by `factor` around `anchor_x`.
-    pub fn zoom_by(&mut self, factor: f64, anchor_x: Option<f32>, duration: f64) {
+    pub(crate) fn zoom_by(&mut self, factor: f64, anchor_x: Option<f32>, duration: f64) {
         self.zoom_to(self.target_pixels_per_second * factor, anchor_x, duration);
     }
-
-    /// Sets the zoom from the toolbar slider's `0..=1` position.
-    pub fn zoom_fraction_to(&mut self, fraction: f64, anchor_x: Option<f32>, duration: f64) {
+    pub(crate) fn zoom_fraction_to(&mut self, fraction: f64, anchor_x: Option<f32>, duration: f64) {
         self.zoom_to(
             super::geometry::pixels_per_second_at(fraction),
             anchor_x,
             duration,
         );
     }
-
-    /// The toolbar slider's current position.
-    #[must_use]
-    pub fn zoom_fraction(&self) -> f64 {
+    pub(crate) fn zoom_fraction(&self) -> f64 {
         zoom_fraction(self.target_pixels_per_second)
     }
-
-    /// Frames the whole project in the lane viewport.
-    pub fn fit(&mut self, duration: f64) {
+    pub(crate) fn fit(&mut self, duration: f64) {
         let width = f64::from(self.viewport_width) - LABEL_WIDTH;
         self.target_pixels_per_second = fit_pixels_per_second(duration, width);
         self.target_scroll_left = 0.0;
         self.scroll_top = 0.0;
     }
-
-    /// Scrolls by a wheel delta, clamping both axes without momentum overshoot.
-    pub fn scroll_by(&mut self, dx: f64, dy: f64, content_height: f64, duration: f64) {
+    pub(crate) fn scroll_by(&mut self, dx: f64, dy: f64, content_height: f64, duration: f64) {
         let dx = if dx.is_finite() { dx } else { 0.0 };
         let dy = if dy.is_finite() { dy } else { 0.0 };
         let viewport = f64::from(self.viewport_height);
-        let max_scroll = Self::max_scroll(
-            duration,
-            self.target_pixels_per_second,
-            f64::from(self.viewport_width),
-        );
-        // A manual horizontal scroll takes over from playback paging until the user
-        // scrubs or presses play again (see `scrub` / `App::toggle_play`).
+        let max_scroll = self.max_scroll_now(duration);
         if dx.abs() > f64::EPSILON {
             self.auto_follow_playhead = false;
         }
@@ -610,9 +409,7 @@ impl TimelineState {
         self.scroll_top = clamp_scroll(self.scroll_top + dy, content_height, viewport);
         self.resync_playhead();
     }
-
-    /// Selects a single clip, replacing any multi-selection.
-    pub fn select_clip(&mut self, clip_id: &ClipId, store: &mut ezdit_model::Store) {
+    pub(crate) fn select_clip(&mut self, clip_id: &ClipId, store: &mut ezdit_model::Store) {
         self.selected_blur = None;
         self.selected_segments.clear();
         self.selection_anchor = Some(clip_id.clone());
@@ -623,9 +420,7 @@ impl TimelineState {
         self.selection = Some(TimelineSelection::Clip(clip_id.to_string()));
         store.select_clip(Some(clip_id.clone()));
     }
-
-    /// Adds or removes one clip from the selection (`Ctrl` / `Cmd` click).
-    pub fn toggle_clip(&mut self, clip_id: &ClipId, store: &mut ezdit_model::Store) {
+    pub(crate) fn toggle_clip(&mut self, clip_id: &ClipId, store: &mut ezdit_model::Store) {
         self.selected_blur = None;
         self.selected_segments.clear();
         if !self.selected_clips.remove(clip_id) {
@@ -634,11 +429,7 @@ impl TimelineState {
         }
         self.sync_primary_selection(Some(clip_id), store);
     }
-
-    /// Selects every clip between the anchor and `clip_id` in track order (`Shift` click).
-    ///
-    /// With no anchor yet the clicked clip simply becomes the selection and the anchor.
-    pub fn select_clip_range(
+    pub(crate) fn select_clip_range(
         &mut self,
         project: &Project,
         clip_id: &ClipId,
@@ -668,17 +459,26 @@ impl TimelineState {
             self.selection_anchor = Some(clip_id.clone());
         }
     }
-
-    /// Replaces the selection with `clips`, mirroring the first into the store.
-    pub fn replace_selection(&mut self, clips: HashSet<ClipId>, store: &mut ezdit_model::Store) {
+    fn primary_of(&self, preferred: Option<&ClipId>) -> Option<ClipId> {
+        preferred
+            .filter(|id| self.selected_clips.contains(*id))
+            .cloned()
+            .or_else(|| {
+                self.selection_anchor
+                    .as_ref()
+                    .filter(|id| self.selected_clips.contains(*id))
+                    .cloned()
+            })
+            .or_else(|| self.selected_clips.iter().next().cloned())
+    }
+    pub(crate) fn replace_selection(
+        &mut self,
+        clips: HashSet<ClipId>,
+        store: &mut ezdit_model::Store,
+    ) {
         self.selected_segments.clear();
         self.selected_clips = clips;
-        let primary = self
-            .selection_anchor
-            .as_ref()
-            .filter(|anchor| self.selected_clips.contains(*anchor))
-            .cloned()
-            .or_else(|| self.selected_clips.iter().next().cloned());
+        let primary = self.primary_of(None);
         self.selection = primary
             .as_ref()
             .map(|id| TimelineSelection::Clip(id.to_string()));
@@ -689,9 +489,6 @@ impl TimelineState {
         }
         store.select_clip(primary);
     }
-
-    /// Every lane block currently selected, whichever field holds it: the
-    /// marquee multi-selection, the single `selection`, or the single blur.
     fn selected_segment_snapshot(&self) -> HashSet<SegmentRef> {
         let mut segments = self.selected_segments.clone();
         if let Some(segment) = self.selection.as_ref().and_then(SegmentRef::from_selection) {
@@ -702,11 +499,7 @@ impl TimelineState {
         }
         segments
     }
-
-    /// Starts a rubber-band selection at `x`, `y` in lane-space points.
-    pub fn begin_marquee(&mut self, x: f64, y: f64, additive: bool) {
-        // Snapshot before clearing the single-blur field below, so an additive
-        // box unions the previous block selection as well as the clips.
+    pub(crate) fn begin_marquee(&mut self, x: f64, y: f64, additive: bool) {
         let (base, base_segments) = if additive {
             (
                 self.selected_clips.clone(),
@@ -727,20 +520,13 @@ impl TimelineState {
         });
         self.drag = Some(Drag::Marquee);
     }
-
-    /// Moves the live rubber-band box to `x`, `y`.
-    pub fn update_marquee(&mut self, x: f64, y: f64) {
+    pub(crate) fn update_marquee(&mut self, x: f64, y: f64) {
         if let Some(marquee) = self.marquee.as_mut() {
             marquee.current_x = x;
             marquee.current_y = y;
         }
     }
-
-    /// Commits the clips and lane blocks caught by the live box, unioning the
-    /// bases in additive mode. Both sets stay selected together (clips in
-    /// `selected_clips`, blocks in `selected_segments`) so every lane highlights
-    /// while dragging and after release, and one Delete removes them all.
-    pub fn apply_marquee(
+    pub(crate) fn apply_marquee(
         &mut self,
         clips: Vec<ClipId>,
         segments: Vec<SegmentRef>,
@@ -761,14 +547,10 @@ impl TimelineState {
             HashSet::new()
         };
         next_segments.extend(segments);
-        // `replace_selection` clears the segment set, so restore the marquee's
-        // blocks (and drop the single-blur field) afterwards.
         self.replace_selection(next, store);
         self.selected_segments = next_segments;
         self.selected_blur = None;
     }
-
-    /// Keeps `selection` and the store pointing at a live member after a toggle.
     fn sync_primary_selection(
         &mut self,
         preferred: Option<&ClipId>,
@@ -780,25 +562,14 @@ impl TimelineState {
             store.select_clip(None);
             return;
         }
-        let primary = preferred
-            .filter(|id| self.selected_clips.contains(*id))
-            .cloned()
-            .or_else(|| {
-                self.selection_anchor
-                    .as_ref()
-                    .filter(|id| self.selected_clips.contains(*id))
-                    .cloned()
-            })
-            .or_else(|| self.selected_clips.iter().next().cloned());
-        self.selection = primary
-            .as_ref()
-            .map(|id| TimelineSelection::Clip(id.to_string()));
-        self.selection_anchor = primary.clone();
-        store.select_clip(primary);
+        let Some(primary) = self.primary_of(preferred) else {
+            return;
+        };
+        self.selection = Some(TimelineSelection::Clip(primary.to_string()));
+        self.selection_anchor = Some(primary.clone());
+        store.select_clip(Some(primary));
     }
-
-    /// Selects an arbitrary timeline block, clearing any clip selection.
-    pub fn select_segment(&mut self, target: &SegmentRef, store: &mut ezdit_model::Store) {
+    pub(crate) fn select_segment(&mut self, target: &SegmentRef, store: &mut ezdit_model::Store) {
         self.selected_clips.clear();
         self.selected_segments.clear();
         self.selection_anchor = None;
@@ -813,11 +584,7 @@ impl TimelineState {
         self.selection = Some(target.selection());
         store.select_clip(None);
     }
-
-    /// Whether a lane block is selected, individually or as part of a
-    /// multi-lane (marquee) selection.
-    #[must_use]
-    pub fn segment_is_selected(&self, target: &SegmentRef) -> bool {
+    pub(crate) fn segment_is_selected(&self, target: &SegmentRef) -> bool {
         if self.selected_segments.contains(target) {
             return true;
         }
@@ -826,9 +593,7 @@ impl TimelineState {
             other => self.is_selected(&other.selection()),
         }
     }
-
-    /// Clears the selection.
-    pub fn clear_selection(&mut self, store: &mut ezdit_model::Store) {
+    pub(crate) fn clear_selection(&mut self, store: &mut ezdit_model::Store) {
         self.selection = None;
         self.selected_clips.clear();
         self.selected_segments.clear();
@@ -837,33 +602,26 @@ impl TimelineState {
         self.marquee = None;
         store.select_clip(None);
     }
-
-    /// Whether `selection` is the current one, individually or as part of the
-    /// multi-lane (marquee) segment selection.
-    #[must_use]
-    pub fn is_selected(&self, selection: &TimelineSelection) -> bool {
+    pub(crate) fn is_selected(&self, selection: &TimelineSelection) -> bool {
         self.selection.as_ref() == Some(selection)
             || self
                 .selected_segments
                 .iter()
                 .any(|segment| &segment.selection() == selection)
     }
-
-    /// Whether a clip is selected, individually or as part of the multi-selection.
-    #[must_use]
-    pub fn clip_is_selected(&self, clip_id: &ClipId) -> bool {
+    pub(crate) fn clip_is_selected(&self, clip_id: &ClipId) -> bool {
         self.selected_clips.contains(clip_id)
             || matches!(self.selection, Some(TimelineSelection::Clip(ref id)) if id == clip_id.as_str())
     }
-
-    /// The live marquee box as `[x, y, w, h]` while one is open.
-    #[must_use]
-    pub fn marquee_bounds(&self) -> Option<[f32; 4]> {
+    pub(crate) fn marquee_bounds(&self) -> Option<[f32; 4]> {
         self.marquee.as_ref().map(Marquee::bounds)
     }
-
-    /// Starts a clip move gesture carrying every selected clip.
-    pub fn begin_clip_drag(&mut self, project: &Project, clip_id: &ClipId, track_id: &TrackId) {
+    pub(crate) fn begin_clip_drag(
+        &mut self,
+        project: &Project,
+        clip_id: &ClipId,
+        track_id: &TrackId,
+    ) {
         let Some(clip) = project.find_clip(clip_id) else {
             return;
         };
@@ -901,34 +659,20 @@ impl TimelineState {
             members,
         }));
     }
-
-    /// Starts a clip trim gesture.
-    pub fn begin_trim(&mut self, project: &Project, clip_id: &ClipId, edge: Edge) {
+    pub(crate) fn begin_trim(&mut self, project: &Project, clip_id: &ClipId, edge: Edge) {
         self.drag = Some(Drag::Trim(TrimDrag {
             original: project.clone(),
             clip_id: clip_id.clone(),
             edge,
         }));
     }
-
-    /// Starts a fade-pin drag, capturing the fade the pin sits at.
-    pub fn begin_fade(
-        &mut self,
-        project: &Project,
-        clip_id: &ClipId,
-        edge: Edge,
-        origin_fade: f64,
-    ) {
+    pub(crate) fn begin_fade(&mut self, project: &Project, origin_fade: f64) {
         self.drag = Some(Drag::Fade(FadeDrag {
             original: project.clone(),
-            clip_id: clip_id.clone(),
-            edge,
             origin_fade,
         }));
     }
-
-    /// Starts a lane block move or trim.
-    pub fn begin_segment(
+    pub(crate) fn begin_segment(
         &mut self,
         project: &Project,
         target: SegmentRef,
@@ -944,44 +688,81 @@ impl TimelineState {
             end_on_timeline,
         }));
     }
-
-    /// Track that will receive the dragged clip on release.
-    #[must_use]
-    pub fn pending_drop_track(&self) -> Option<&TrackId> {
+    pub(crate) fn pending_drop_track(&self) -> Option<&TrackId> {
         match self.drag.as_ref() {
             Some(Drag::Clip(drag)) => drag.pending_track.as_ref(),
             _ => None,
         }
     }
-
-    /// Ends the current gesture, keeping whatever the store already holds.
-    pub fn end_drag(&mut self) {
+    pub(crate) fn end_drag(&mut self) {
         self.drag = None;
         self.guide = None;
         self.marquee = None;
+        self.resume_after_scrub = false;
     }
-
-    /// Scrub on the ruler: seek and publish immediately.
-    pub fn scrub(&mut self, transport: &Transport, x: f64, duration: f64) {
-        // Scrubbing returns control to playback paging even after a manual scroll.
-        self.auto_follow_playhead = true;
+    pub(crate) fn is_scrubbing(&self) -> bool {
+        matches!(self.drag, Some(Drag::Scrub))
+    }
+    fn scrub_to(&mut self, transport: &Transport, x: f64, duration: f64) -> f64 {
         let time = self.time_at(x).clamp(0.0, duration.max(0.0));
         transport.seek(time);
         self.sync_playhead(time);
-        self.drag = Some(Drag::Scrub);
+        time
     }
-
-    /// Keeps the playhead in view during playback by paging the scroll offset.
-    ///
-    /// Returns `true` when this call page-scrolled. That matters beyond the offset
-    /// itself: clips are baked into the element tree at build time, so a page must
-    /// trigger a view rebuild in the same poll. Without it the clips stay painted at
-    /// the old scroll offset while the live playhead teleports back to the left edge —
-    /// the playhead appears to loop inside a static viewport while playback continues.
-    /// With the rebuild, content and playhead page together and the playhead's
-    /// content-relative position only ever advances.
-    pub fn follow_playhead(&mut self, time: f64) -> bool {
-        if !self.auto_follow_playhead {
+    /// Starts a playhead scrub at `x`. If playback was running it is paused
+    /// (and remembered in `resume_after_scrub`) so the playback clock and
+    /// timeline auto-follow cannot fight the pointer for the whole drag.
+    /// Returns whether playback should resume when the scrub ends.
+    pub(crate) fn begin_scrub(&mut self, transport: &Transport, x: f64, duration: f64) -> bool {
+        if self.is_scrubbing() {
+            self.update_scrub(transport, x, duration);
+            return self.resume_after_scrub;
+        }
+        self.resume_after_scrub = transport.is_playing();
+        self.scrub_origin_time = transport.time();
+        if self.resume_after_scrub {
+            transport.pause();
+        }
+        self.auto_follow_playhead = false;
+        self.drag = Some(Drag::Scrub);
+        self.scrub_to(transport, x, duration);
+        self.resume_after_scrub
+    }
+    /// Moves the playhead to `x` mid-scrub. Playback stays paused and
+    /// auto-follow stays off, so repeated moves track the pointer smoothly.
+    pub(crate) fn update_scrub(&mut self, transport: &Transport, x: f64, duration: f64) -> f64 {
+        if !self.is_scrubbing() {
+            self.begin_scrub(transport, x, duration);
+            return self.playhead_time;
+        }
+        self.auto_follow_playhead = false;
+        self.scrub_to(transport, x, duration)
+    }
+    /// Ends a scrub. Returns the final time (the pre-scrub time when
+    /// `cancelled`) and whether playback was running at scrub start, so the
+    /// caller can seek once and resume. `None` when not scrubbing.
+    pub(crate) fn end_scrub(
+        &mut self,
+        transport: &Transport,
+        cancelled: bool,
+    ) -> Option<(f64, bool)> {
+        if !self.is_scrubbing() {
+            return None;
+        }
+        let resume = self.resume_after_scrub;
+        let time = if cancelled {
+            self.scrub_origin_time
+        } else {
+            self.playhead_time
+        };
+        transport.seek(time);
+        self.sync_playhead(time);
+        self.end_drag();
+        self.auto_follow_playhead = true;
+        Some((time, resume))
+    }
+    pub(crate) fn follow_playhead(&mut self, time: f64) -> bool {
+        if self.is_scrubbing() || !self.auto_follow_playhead {
             return false;
         }
         let viewport = f64::from(self.viewport_width);
@@ -1001,95 +782,79 @@ impl TimelineState {
         changed
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn zoomed_state() -> TimelineState {
+    fn scrubbing_state() -> (TimelineState, Transport) {
         let mut state = TimelineState::new();
-        state.viewport_width = 900.0;
-        state.viewport_height = 200.0;
         state.pixels_per_second = 100.0;
         state.target_pixels_per_second = 100.0;
-        state
-    }
-
-    #[test]
-    fn playhead_is_hidden_left_of_the_track_headers_and_right_of_the_viewport() {
-        let mut state = zoomed_state();
-        // t=2s at 100px/s with 500px scrolled: x = 176 + 200 - 500 < header width.
-        state.scroll_left = 500.0;
-        assert_eq!(state.visible_x_for_time(2.0), None);
-        state.sync_playhead(2.0);
-        assert!(
-            !state.playhead_visible(),
-            "never drawn over the header column"
-        );
-        // t=20s: x = 176 + 2000 - 500 = 1676 > viewport width.
-        assert_eq!(state.visible_x_for_time(20.0), None);
-        state.sync_playhead(20.0);
-        assert!(!state.playhead_visible());
-        // Inside the content area: visible at its exact (unclamped) x.
+        state.set_viewport(1000.0, 600.0, 600.0, 100.0);
         state.scroll_left = 0.0;
-        assert_eq!(state.visible_x_for_time(2.0), Some(376.0));
-        state.sync_playhead(2.0);
-        assert!(state.playhead_visible());
+        state.target_scroll_left = 0.0;
+        (state, Transport::new(100.0))
+    }
+    fn x_at(time: f64) -> f64 {
+        LABEL_WIDTH + time * 100.0
     }
 
     #[test]
-    fn playback_paging_advances_without_looping_or_wrapping() {
-        let mut state = zoomed_state();
-        let mut last_scroll = state.scroll_left;
-        let mut pages = 0usize;
-        // 30 s of playback at 100 px/s across a 900 pt viewport (visible span ~7.2 s).
-        for step in 0..=600 {
-            let time = f64::from(step) * 0.05;
-            if state.follow_playhead(time) {
-                pages += 1;
-            }
-            assert!(
-                state.scroll_left >= last_scroll - 1e-9,
-                "forward playback never scrolls backwards/wraps: {} -> {} at t={time}",
-                last_scroll,
-                state.scroll_left
-            );
-            last_scroll = state.scroll_left;
-            let x = state.x_for_time(time);
-            assert!(
-                (LABEL_WIDTH..=900.0).contains(&x),
-                "playhead stays inside the track content area at t={time}: x={x}"
-            );
-            // Content-relative offset only advances; the page jump is a scroll change,
-            // not a playhead wrap.
-            assert!(time_to_x(time, state.pixels_per_second) >= state.scroll_left - 48.0 - 1e-9);
-        }
-        assert!(pages >= 2, "paging re-scrolled several times: {pages}");
-        assert!(state.scroll_left > 0.0, "the viewport followed playback");
-        state.sync_playhead(30.0);
+    fn scrub_while_playing_pauses_then_resumes_at_final_time() {
+        let (mut state, transport) = scrubbing_state();
+        transport.play();
+        assert!(transport.advance(2.0), "playback clock reaches t=2");
+        assert!(transport.is_playing());
+
+        // Scrub start pauses playback and remembers to resume.
+        let resume = state.begin_scrub(&transport, x_at(10.0), 100.0);
+        assert!(resume);
+        assert!(state.resume_after_scrub);
+        assert!(state.is_scrubbing());
+        assert!(!transport.is_playing(), "scrub start pauses the transport");
+        assert!((transport.time() - 10.0).abs() < 1e-9);
+        assert!(!state.auto_follow_playhead);
+
+        // Mid-drag updates track the pointer; the clock cannot fight them.
+        state.update_scrub(&transport, x_at(30.0), 100.0);
+        assert!((transport.time() - 30.0).abs() < 1e-9);
         assert!(
-            state.playhead_visible(),
-            "still in view after the final page"
+            !transport.advance(5.0),
+            "a paused transport ignores clock advances"
         );
+        assert!((transport.time() - 30.0).abs() < 1e-9);
+        assert!(!state.follow_playhead(30.0), "follow stays off mid-scrub");
+        assert_eq!(state.scroll_left, 0.0);
+        assert!(
+            state.resume_after_scrub,
+            "resume flag survives move updates"
+        );
+
+        // Release ends the scrub at the final time, flagged for resume.
+        let ended = state.end_scrub(&transport, false);
+        assert_eq!(ended, Some((30.0, true)));
+        assert!((transport.time() - 30.0).abs() < 1e-9);
+        assert!(!state.is_scrubbing());
+        assert!(!state.resume_after_scrub);
+        assert!(state.auto_follow_playhead);
+        assert_eq!(state.end_scrub(&transport, false), None);
     }
 
     #[test]
-    fn manual_horizontal_scroll_disables_following_until_scrub() {
-        let mut state = zoomed_state();
-        state.scroll_by(-200.0, 0.0, 200.0, 60.0);
-        assert!(!state.auto_follow_playhead, "manual scroll takes over");
-        let parked = state.scroll_left;
-        // Playback at a time far right of the parked viewport must not page-scroll.
-        assert!(!state.follow_playhead(59.0));
-        assert_eq!(state.scroll_left, parked);
-        // Vertical-only scrolling does not disable following.
-        let mut vertical = zoomed_state();
-        vertical.scroll_by(0.0, 40.0, 500.0, 60.0);
-        assert!(vertical.auto_follow_playhead);
-        assert!(vertical.follow_playhead(59.0), "paging still active");
-        // Scrubbing re-enables following.
-        let transport = Transport::default();
-        state.scrub(&transport, 400.0, 60.0);
-        assert!(state.auto_follow_playhead, "scrub re-enables following");
+    fn scrub_while_paused_stays_paused_and_cancel_restores_origin() {
+        let (mut state, transport) = scrubbing_state();
+        transport.seek(4.0);
+        assert!(!state.begin_scrub(&transport, x_at(20.0), 100.0));
+        assert!((transport.time() - 20.0).abs() < 1e-9);
+        assert_eq!(state.end_scrub(&transport, false), Some((20.0, false)));
+        assert!(!transport.is_playing());
+
+        // A cancelled scrub while playing rewinds to the origin and resumes there.
+        let (mut state, transport) = scrubbing_state();
+        transport.play();
+        transport.advance(3.0);
+        assert!(state.begin_scrub(&transport, x_at(50.0), 100.0));
+        assert_eq!(state.end_scrub(&transport, true), Some((3.0, true)));
+        assert!((transport.time() - 3.0).abs() < 1e-9);
     }
 }

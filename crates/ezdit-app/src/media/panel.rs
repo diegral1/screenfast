@@ -1,76 +1,31 @@
-//! The media bin panel: header, filter tabs, asset grid, empty drop zone, selected footer and
-//! the relink-missing dialog.
-//!
-//! The panel is a pure function of [`MediaLibrary`]. It never opens a file dialog or touches
-//! disk: the import button and relink chooser set request flags that the app's IO worker drains
-//! on its next poll. That keeps the UI thread free of blocking calls and makes every surface
-//! testable in Rune's headless runtime.
-
-use rune::tok::TextStyle;
-use rune::{El, Phase, SurfaceFit, col, el, icon, row, text};
-
-use ezdit_model::{AssetId, MediaKind};
-
+use super::library::{BinAsset, Filter, LibraryStatus, MediaLibrary};
 use crate::icons;
 use crate::theme::{metrics, motion, palette};
-use crate::ui::{self, Size, Variant};
-
-use super::library::{BinAsset, Filter, LibraryStatus, MediaLibrary};
-
-/// State the media panel renders from.
-pub trait MediaHost: 'static {
-    /// Borrows the media library.
+use crate::ui::{self, ElExt, Size, Variant, hrow, spacer, surface_box, vcol};
+use ezdit_model::{AssetId, MediaKind};
+use rune::tok::TextStyle;
+use rune::{Color, El, Phase, SurfaceFit, col, el, icon, row, text};
+pub(crate) trait MediaHost: 'static {
     fn media(&self) -> &MediaLibrary;
-
-    /// Mutably borrows the media library.
     fn media_mut(&mut self) -> &mut MediaLibrary;
-
-    /// Closes the relink dialog.
     fn close_relink(&mut self);
-
-    /// Opens the YouTube import dialog.
-    ///
-    /// Default is a no-op for scratch hosts; the app overrides it to mount the dialog.
     fn open_youtube_import(&mut self) {}
-
-    /// Places the selected asset on the timeline (the shell's one-undo insert).
-    ///
-    /// Default is a no-op for scratch hosts; the app overrides it.
     fn insert_selected_media(&mut self) {}
-
-    /// Places one specific asset on the timeline, with a single undo entry.
-    ///
-    /// The default selects the card and reuses [`Self::insert_selected_media`], so the shell's
-    /// existing insert path (and its "already on the timeline" guard) stays authoritative.
     fn insert_media(&mut self, id: &AssetId) {
         self.media_mut().select(Some(id.clone()));
         self.insert_selected_media();
     }
-
-    /// Deletes one specific asset, with any clips that referenced it.
-    ///
-    /// The default selects the card and reuses [`Self::delete_selected_media`]. Scratch hosts
-    /// only drop the card; the shell overrides this to remove the project asset and its clips
-    /// in one undo entry.
     fn delete_media(&mut self, id: &AssetId) {
         self.media_mut().select(Some(id.clone()));
         self.delete_selected_media();
     }
-
-    /// Deletes the selected asset, with any clips that referenced it.
-    ///
-    /// Scratch hosts only drop the card; the shell overrides this to remove the
-    /// project asset and its clips in one undo entry.
     fn delete_selected_media(&mut self) {
         if let Some(id) = self.media().selected.clone() {
             self.media_mut().remove(&id);
         }
     }
 }
-
-/// A Rune element key safe for asset ids that may contain path separators.
-#[must_use]
-pub fn asset_key(id: &str) -> String {
+pub(crate) fn asset_key(id: &str) -> String {
     id.chars()
         .map(|ch| {
             if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
@@ -81,7 +36,6 @@ pub fn asset_key(id: &str) -> String {
         })
         .collect()
 }
-
 fn glyph_for(kind: MediaKind) -> &'static rune::text::Icon {
     match kind {
         MediaKind::Video => &icons::Film,
@@ -89,7 +43,6 @@ fn glyph_for(kind: MediaKind) -> &'static rune::text::Icon {
         MediaKind::Audio => &icons::Music,
     }
 }
-
 fn kind_label(kind: MediaKind) -> &'static str {
     match kind {
         MediaKind::Video => "Video",
@@ -97,36 +50,30 @@ fn kind_label(kind: MediaKind) -> &'static str {
         MediaKind::Audio => "Audio",
     }
 }
-
-/// Renders the whole media panel.
-#[must_use]
-pub fn view<S: MediaHost>(host: &S) -> El {
+fn txt(s: impl Into<String>, size: f32, weight: f32, c: Color) -> El {
+    text(s.into()).font(TextStyle::new(size, weight)).color(c)
+}
+fn mono_txt(s: impl Into<String>, size: f32, weight: f32, c: Color) -> El {
+    text(s.into())
+        .font(TextStyle::new(size, weight).mono())
+        .color(c)
+}
+pub(crate) fn view<S: MediaHost>(host: &S) -> El {
     let p = palette();
     let media = host.media();
     let counts = media.counts();
-
-    let mut header = row()
+    let mut header = hrow(6.0)
         .key("media/header")
         .h(34.0)
         .px(10.0)
-        .gap(6.0)
-        .items_center()
         .border_sides([0.0, 0.0, 1.0, 0.0], p.line)
         .child(ui::section_label("MEDIA"))
-        .child(
-            text(format!("{}", counts.all))
-                .font(TextStyle::new(10.0, 520.0).mono())
-                .color(p.ghost),
-        );
+        .child(mono_txt(counts.all.to_string(), 10.0, 520.0, p.ghost));
     if media.status == LibraryStatus::Importing {
-        header = header.child(
-            text("Importing")
-                .font(TextStyle::new(10.5, 440.0))
-                .color(p.muted),
-        );
+        header = header.child(txt("Importing", 10.5, 440.0, p.muted));
     }
     header = header
-        .child(el().grow(1.0))
+        .child(spacer())
         .child(
             ui::button_with_icon(
                 &icons::Youtube,
@@ -143,10 +90,9 @@ pub fn view<S: MediaHost>(host: &S) -> El {
             Size::Sm,
             |s: &mut S| s.media_mut().request_import(),
         ));
-
     let mut body = col().w_full().min_h(0.0).grow(1.0);
     if !media.assets.is_empty() {
-        body = body.child(filter_tabs::<S>(media));
+        body = body.child(filter_tabs::<S>(media, counts));
     }
     body = body.child(
         col()
@@ -158,11 +104,9 @@ pub fn view<S: MediaHost>(host: &S) -> El {
             .scroll(rune::ScrollSpec::default())
             .child(grid::<S>(media)),
     );
-
     if let Some(selected) = media.selected_asset() {
         body = body.child(selected_footer(selected));
     }
-
     let mut panel = col()
         .key("media-panel")
         .role("region")
@@ -195,10 +139,8 @@ pub fn view<S: MediaHost>(host: &S) -> El {
     }
     panel
 }
-
-fn filter_tabs<S: MediaHost>(media: &MediaLibrary) -> El {
+fn filter_tabs<S: MediaHost>(media: &MediaLibrary, counts: super::library::Counts) -> El {
     let p = palette();
-    let counts = media.counts();
     let mut tabs = row()
         .key("media/filters")
         .role("tablist")
@@ -212,67 +154,131 @@ fn filter_tabs<S: MediaHost>(media: &MediaLibrary) -> El {
     for filter in Filter::ALL {
         let active = filter == media.filter;
         let count = counts.for_filter(filter);
+        let fill = if active { p.raised } else { Color::default() };
+        let ink = if active { p.ink } else { p.faint };
         tabs = tabs.child(
-            row()
-                .key(format!("media/filter/{}", filter.key()))
-                .role("tab")
-                .label(filter.label())
+            hrow(4.0)
+                .irow(
+                    format!("media/filter/{}", filter.key()),
+                    "tab",
+                    filter.label(),
+                    24.0,
+                )
                 .checked(active)
-                .focusable(true)
-                .h(24.0)
                 .px(7.0)
-                .gap(4.0)
                 .radius(6.0)
-                .items_center()
-                .fill(if active {
-                    p.raised
-                } else {
-                    rune::Color::default()
-                })
+                .fill(fill)
                 .hover_fill(if active { p.raised } else { p.hover })
                 .motion(motion::CONTROL)
                 .on_press(move |s: &mut S| s.media_mut().set_filter(filter))
-                .child(
-                    text(filter.label())
-                        .font(TextStyle::new(11.0, 500.0))
-                        .color(if active { p.ink } else { p.faint }),
-                )
-                .child(
-                    text(format!("{count}"))
-                        .font(TextStyle::new(9.5, 460.0).mono())
-                        .color(p.ghost),
-                ),
+                .child(txt(filter.label(), 11.0, 500.0, ink))
+                .child(mono_txt(count.to_string(), 9.5, 460.0, p.ghost)),
         );
     }
     tabs
 }
-
 fn grid<S: MediaHost>(media: &MediaLibrary) -> El {
-    let visible = media.visible();
-    if visible.is_empty() {
+    let mut column = col().w_full().gap(10.0);
+    let mut line: Option<El> = None;
+    let mut in_line = 0usize;
+    let mut any = false;
+    for asset in media
+        .assets
+        .iter()
+        .filter(|asset| media.filter.matches(asset))
+    {
+        any = true;
+        if in_line == 0 {
+            line = Some(row().w_full().gap(8.0).items_start());
+        }
+        if let Some(current) = line {
+            line = Some(current.child(asset_card::<S>(asset, media)));
+        }
+        in_line += 1;
+        if in_line == 2 {
+            if let Some(finished) = line.take() {
+                column = column.child(finished);
+            }
+            in_line = 0;
+        }
+    }
+    if !any {
         return empty_state::<S>(media);
     }
-    let mut column = col().w_full().gap(10.0);
-    for chunk in visible.chunks(2) {
-        let mut line = row().w_full().gap(8.0).items_start();
-        for asset in chunk {
-            line = line.child(asset_card::<S>(asset, media));
-        }
-        if chunk.len() == 1 {
-            line = line.child(el().grow(1.0));
-        }
-        column = column.child(line);
+    if let Some(line) = line {
+        column = column.child(line.child(el().grow(1.0)));
     }
     column
 }
-
+fn asset_texts(asset: &BinAsset, name_size: f32, subtitle: String) -> El {
+    let p = palette();
+    vcol(1.0)
+        .w_full()
+        .min_w(0.0)
+        .child(txt(asset.name.clone(), name_size, 500.0, p.ink).truncate())
+        .child(txt(subtitle, 9.5, 420.0, p.faint).truncate())
+}
+struct ThumbSpec<'a> {
+    surface: Option<&'a rune::NativeSurface>,
+    width: Option<f32>,
+    height: f32,
+    radius: f32,
+    icon_px: f32,
+    thumb_key: Option<String>,
+    still_key: Option<String>,
+}
+fn thumb_el(asset: &BinAsset, spec: ThumbSpec<'_>) -> El {
+    let ThumbSpec {
+        surface,
+        width,
+        height,
+        radius,
+        icon_px,
+        thumb_key,
+        still_key,
+    } = spec;
+    let p = palette();
+    let fill = if asset.missing {
+        p.danger_soft
+    } else {
+        p.sunken
+    };
+    let mut thumb = surface_box(radius, fill, p.line)
+        .h(height)
+        .clip_rounded(radius)
+        .centered();
+    thumb = match width {
+        Some(w) => thumb.w(w),
+        None => thumb.w_full(),
+    };
+    if let Some(key) = thumb_key {
+        thumb = thumb.key(key);
+    }
+    if let Some(surface) = surface {
+        let mut still = el()
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .native_surface(surface, SurfaceFit::Fill);
+        if let Some(key) = still_key {
+            still = still.key(key);
+        }
+        thumb.child(still)
+    } else {
+        thumb.child(
+            icon(
+                if asset.missing {
+                    &icons::Warning
+                } else {
+                    glyph_for(asset.kind)
+                },
+                icon_px,
+            )
+            .color(if asset.missing { p.danger_ink } else { p.faint }),
+        )
+    }
+}
 fn empty_state<S: MediaHost>(media: &MediaLibrary) -> El {
     let p = palette();
     let filtered = !media.assets.is_empty();
-    // A truly empty library sits beside the stage's welcome hero, which already
-    // offers the big Record/Import actions — keep this bin's hint compact and
-    // quiet instead of shouting a second primary button at the same moment.
-    // A filtered-empty bin has no such hero, so it keeps the full-size state.
     col()
         .key("media/empty")
         .w_full()
@@ -287,29 +293,28 @@ fn empty_state<S: MediaHost>(media: &MediaLibrary) -> El {
         .child(
             el().size(34.0, 34.0)
                 .radius(8.0)
-                .items_center()
-                .justify_center()
+                .centered()
                 .fill(p.raised)
                 .child(icon(&icons::Upload, 16.0).color(p.muted)),
         )
-        .child(
-            text(if filtered {
+        .child(txt(
+            if filtered {
                 "Nothing in this filter"
             } else {
                 "Drop a recording"
-            })
-            .font(TextStyle::new(12.0, 560.0))
-            .color(p.ink),
-        )
-        .child(
-            text(if filtered {
+            },
+            12.0,
+            560.0,
+            p.ink,
+        ))
+        .child(ui::caption(
+            if filtered {
                 "Switch filters or import another file."
             } else {
                 "Video, image or audio. It stays on this device."
-            })
-            .font(TextStyle::new(10.5, 420.0))
-            .color(p.faint),
-        )
+            },
+            p.faint,
+        ))
         .child(if filtered {
             ui::button("Show all media", Variant::Ghost, Size::Sm, |s: &mut S| {
                 s.media_mut().set_filter(Filter::All)
@@ -324,7 +329,6 @@ fn empty_state<S: MediaHost>(media: &MediaLibrary) -> El {
             )
         })
 }
-
 fn asset_card<S: MediaHost>(asset: &BinAsset, media: &MediaLibrary) -> El {
     let p = palette();
     let playing = media
@@ -341,40 +345,18 @@ fn asset_card<S: MediaHost>(asset: &BinAsset, media: &MediaLibrary) -> El {
     let leave_id = asset.id.clone();
     let delete_id = asset.id.clone();
     let key = asset_key(asset.id.as_str());
-
-    let mut thumb = el()
-        .key(format!("media/thumb/{key}"))
-        .w_full()
-        .h(72.0)
-        .radius(6.0)
-        .clip_rounded(6.0)
-        .items_center()
-        .justify_center()
-        .fill(if asset.missing {
-            p.danger_soft
-        } else {
-            p.sunken
-        })
-        .border(1.0, p.line);
-    if let Some(surface) = surface {
-        thumb = thumb.child(
-            el().key(format!("media/still/{key}"))
-                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .native_surface(surface, SurfaceFit::Fill),
-        );
-    } else {
-        thumb = thumb.child(
-            icon(
-                if asset.missing {
-                    &icons::Warning
-                } else {
-                    glyph_for(asset.kind)
-                },
-                18.0,
-            )
-            .color(if asset.missing { p.danger_ink } else { p.faint }),
-        );
-    }
+    let mut thumb = thumb_el(
+        asset,
+        ThumbSpec {
+            surface,
+            width: None,
+            height: 72.0,
+            radius: 6.0,
+            icon_px: 18.0,
+            thumb_key: Some(format!("media/thumb/{key}")),
+            still_key: Some(format!("media/still/{key}")),
+        },
+    );
     if hovered && !asset.missing {
         thumb = thumb.child(
             ui::icon_button(
@@ -408,27 +390,10 @@ fn asset_card<S: MediaHost>(asset: &BinAsset, media: &MediaLibrary) -> El {
                 ),
         );
     }
-
-    let mut caption = col()
-        .w_full()
-        .min_w(0.0)
-        .gap(1.0)
-        .child(
-            text(asset.name.clone())
-                .font(TextStyle::new(11.0, 500.0))
-                .color(p.ink)
-                .truncate(),
-        )
-        .child(
-            text(asset.subtitle())
-                .font(TextStyle::new(9.5, 420.0))
-                .color(p.faint)
-                .truncate(),
-        );
+    let mut caption = asset_texts(asset, 11.0, asset.subtitle());
     if asset.missing {
         caption = caption.child(ui::badge("Missing", p.danger_ink));
     }
-
     let mut card = col()
         .key(format!("media/asset/{key}"))
         .role("button")
@@ -468,8 +433,6 @@ fn asset_card<S: MediaHost>(asset: &BinAsset, media: &MediaLibrary) -> El {
             }
             Phase::Up => {
                 s.media_mut().end_card_drag();
-                // A drag that ends past the panel lands on the stage or timeline: place the
-                // media there. A double-click is the keyboard-free fallback on the card itself.
                 let moved = d.dx.abs() > 6.0 || d.dy.abs() > 6.0;
                 let outside = !s.media().panel_contains(d.window_point());
                 if (outside && moved) || d.clicks >= 2 {
@@ -480,30 +443,23 @@ fn asset_card<S: MediaHost>(asset: &BinAsset, media: &MediaLibrary) -> El {
         })
         .child(thumb)
         .child(caption);
-
     if media.is_dragging_card(&asset.id) {
         card = card.opacity(0.45);
     }
-
-    let mut top = row().w_full().items_center().gap(4.0);
+    let mut top = hrow(4.0).w_full();
     top = top
         .child(
             text(kind_label(asset.kind).to_uppercase())
                 .font(TextStyle::new(8.5, 620.0).tracking(0.8))
                 .color(p.muted),
         )
-        .child(el().grow(1.0));
+        .child(spacer());
     if let Some(duration) = duration {
-        top = top.child(
-            text(duration)
-                .font(TextStyle::new(9.0, 460.0).mono())
-                .color(p.faint),
-        );
+        top = top.child(mono_txt(duration, 9.0, 460.0, p.faint));
     }
     card = card.child(top);
     card
 }
-
 fn selected_footer(asset: &BinAsset) -> El {
     let p = palette();
     col()
@@ -512,45 +468,23 @@ fn selected_footer(asset: &BinAsset) -> El {
         .padding(10.0)
         .border_sides([1.0, 0.0, 0.0, 0.0], p.line)
         .child(
-            row()
+            hrow(7.0)
                 .w_full()
-                .gap(7.0)
-                .items_center()
                 .child(
                     el().size(28.0, 28.0)
                         .radius(6.0)
-                        .items_center()
-                        .justify_center()
+                        .centered()
                         .fill(p.raised)
                         .child(icon(glyph_for(asset.kind), 14.0).color(p.muted)),
                 )
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .child(
-                            text(asset.name.clone())
-                                .font(TextStyle::new(11.5, 500.0))
-                                .color(p.ink)
-                                .truncate(),
-                        )
-                        .child(
-                            text(asset.subtitle())
-                                .font(TextStyle::new(9.5, 420.0))
-                                .color(p.faint)
-                                .truncate(),
-                        ),
-                ),
+                .child(col().grow(1.0).min_w(0.0).child(asset_texts(
+                    asset,
+                    11.5,
+                    asset.subtitle(),
+                ))),
         )
 }
-
-/// The floating card that follows a media drag, or `None` when no card is leaving the bin.
-///
-/// It is mounted inside the panel and clamped to its bounds so the ghost stays visible in the
-/// narrow bin; the "Drop on timeline" badge tells the user the pointer has left the panel and a
-/// release there will insert the media.
-#[must_use]
-pub fn drag_ghost<S: MediaHost>(host: &S) -> Option<El> {
+pub(crate) fn drag_ghost<S: MediaHost>(host: &S) -> Option<El> {
     let media = host.media();
     let drag = media.card_drag.as_ref()?;
     let asset = media.assets.iter().find(|asset| asset.id == drag.id)?;
@@ -567,58 +501,26 @@ pub fn drag_ghost<S: MediaHost>(host: &S) -> Option<El> {
     let margin = 8.0;
     let x = (drag.point[0] - panel_x + 16.0).clamp(margin, (panel_w - width - margin).max(margin));
     let y = (drag.point[1] - panel_y + 14.0).clamp(margin, (panel_h - height - margin).max(margin));
-
-    let mut thumb = el()
-        .size(48.0, 34.0)
-        .radius(5.0)
-        .clip_rounded(5.0)
-        .items_center()
-        .justify_center()
-        .fill(if asset.missing {
-            p.danger_soft
-        } else {
-            p.sunken
-        })
-        .border(1.0, p.line);
-    if let Some(surface) = media.thumbs.surface(&asset.id) {
-        thumb = thumb.child(
-            el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .native_surface(surface, SurfaceFit::Fill),
-        );
-    } else {
-        thumb = thumb.child(
-            icon(
-                if asset.missing {
-                    &icons::Warning
-                } else {
-                    glyph_for(asset.kind)
-                },
-                16.0,
-            )
-            .color(if asset.missing { p.danger_ink } else { p.faint }),
-        );
-    }
-
+    let thumb = thumb_el(
+        asset,
+        ThumbSpec {
+            surface: media.thumbs.surface(&asset.id),
+            width: Some(48.0),
+            height: 34.0,
+            radius: 5.0,
+            icon_px: 16.0,
+            thumb_key: None,
+            still_key: None,
+        },
+    );
     let meta = asset
         .duration_label()
         .unwrap_or_else(|| kind_label(asset.kind).to_owned());
-    let detail = col()
+    let detail = vcol(1.0)
         .grow(1.0)
         .min_w(0.0)
-        .gap(1.0)
-        .child(
-            text(asset.name.clone())
-                .font(TextStyle::new(11.5, 540.0))
-                .color(p.ink)
-                .truncate(),
-        )
-        .child(
-            text(meta)
-                .font(TextStyle::new(9.5, 450.0).mono())
-                .color(p.muted)
-                .truncate(),
-        );
-
+        .child(txt(asset.name.clone(), 11.5, 540.0, p.ink).truncate())
+        .child(mono_txt(meta, 9.5, 450.0, p.muted).truncate());
     let mut ghost = col()
         .key("media/drag-ghost")
         .pin(Some(x), Some(y), None, None)
@@ -649,16 +551,11 @@ pub fn drag_ghost<S: MediaHost>(host: &S) -> Option<El> {
                 .fill(p.steel_soft)
                 .border(1.0, p.steel)
                 .child(icon(&icons::PanelBottom, 11.0).color(p.steel_bright))
-                .child(
-                    text("Drop on timeline")
-                        .font(TextStyle::new(10.0, 560.0))
-                        .color(p.steel_bright),
-                ),
+                .child(txt("Drop on timeline", 10.0, 560.0, p.steel_bright)),
         );
     }
     Some(ghost)
 }
-
 fn drop_overlay() -> El {
     let p = palette();
     el().key("media/drop-target")
@@ -678,19 +575,10 @@ fn drop_overlay() -> El {
                 .fill(p.steel_soft)
                 .items_center()
                 .child(icon(&icons::Upload, 20.0).color(p.steel_bright))
-                .child(
-                    text("Drop to import")
-                        .font(TextStyle::new(12.0, 560.0))
-                        .color(p.ink),
-                )
-                .child(
-                    text("Video, image or audio")
-                        .font(TextStyle::new(10.0, 420.0))
-                        .color(p.muted),
-                ),
+                .child(txt("Drop to import", 12.0, 560.0, p.ink))
+                .child(txt("Video, image or audio", 10.0, 420.0, p.muted)),
         )
 }
-
 fn relink_dialog<S: MediaHost>(media: &MediaLibrary) -> Option<El> {
     let relink = media.relink.as_ref()?;
     let p = palette();
@@ -714,21 +602,11 @@ fn relink_dialog<S: MediaHost>(media: &MediaLibrary) -> Option<El> {
                 .border(1.0, p.line)
                 .child(icon(&icons::Warning, 14.0).color(p.danger_ink))
                 .child(
-                    col()
+                    vcol(0.0)
                         .grow(1.0)
                         .min_w(0.0)
-                        .child(
-                            text(entry.name.clone())
-                                .font(TextStyle::new(11.0, 500.0))
-                                .color(p.ink)
-                                .truncate(),
-                        )
-                        .child(
-                            text(chosen)
-                                .font(TextStyle::new(9.5, 420.0))
-                                .color(p.faint)
-                                .truncate(),
-                        ),
+                        .child(txt(entry.name.clone(), 11.0, 500.0, p.ink).truncate())
+                        .child(txt(chosen, 9.5, 420.0, p.faint).truncate()),
                 )
                 .child(ui::button(
                     "Choose…",
@@ -742,24 +620,20 @@ fn relink_dialog<S: MediaHost>(media: &MediaLibrary) -> Option<El> {
                 )),
         );
     }
-    let body = col()
-        .gap(8.0)
-        .child(
-            text("These files moved or were deleted. Point each one at its new location.")
-                .font(TextStyle::new(11.0, 430.0))
-                .color(p.muted),
-        )
+    let body = vcol(8.0)
+        .child(txt(
+            "These files moved or were deleted. Point each one at its new location.",
+            11.0,
+            430.0,
+            p.muted,
+        ))
         .child(list)
         .child(if let Some(error) = &relink.error {
-            text(error.clone())
-                .font(TextStyle::new(10.5, 460.0))
-                .color(p.danger_ink)
+            txt(error.clone(), 10.5, 460.0, p.danger_ink)
         } else {
             text("")
         });
-
-    let footer = row()
-        .gap(8.0)
+    let footer = hrow(8.0)
         .child(ui::button(
             "Cancel",
             Variant::Ghost,

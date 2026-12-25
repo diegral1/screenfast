@@ -1,11 +1,5 @@
-//! The canonical input-telemetry contract shared by capture, telemetry fusion and auto-edit.
-//!
-//! Times are seconds from recording start. Coordinates are normalized to the captured surface:
-//! `(0, 0)` is the top-left corner and `(1, 1)` the bottom-right corner. The JSON shape matches
-//! `src/engine/telemetry/types.ts` exactly, including the `kind` tag on events.
-
+//! Canonical input-telemetry contract: times are seconds from recording start, coordinates are normalized to the captured surface, JSON is tagged with `kind`.
 use serde::{Deserialize, Serialize};
-
 /// Where a telemetry track came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -17,7 +11,6 @@ pub enum TelemetrySource {
     /// Cursor position recovered from pixels as a fallback.
     Vision,
 }
-
 /// Mouse button involved in a press or release event.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -29,7 +22,6 @@ pub enum MouseButton {
     /// Middle button.
     Middle,
 }
-
 /// Modifier state captured with a key event.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -43,41 +35,12 @@ pub struct KeyModifiers {
     /// Meta / Command / Windows is held.
     pub meta: bool,
 }
-
 impl KeyModifiers {
     /// Returns `true` when no modifier is held.
-    #[must_use]
     pub fn is_empty(&self) -> bool {
         !self.ctrl && !self.shift && !self.alt && !self.meta
     }
-
-    /// Returns the display labels (`Ctrl`, `Shift`, …) for the current OS in the canonical
-    /// modifier order.
-    #[must_use]
-    pub fn labels(&self) -> Vec<&'static str> {
-        self.labels_for(KeyLabelOs::current())
-    }
-
-    /// Returns the display labels for one OS in the canonical modifier order.
-    #[must_use]
-    pub fn labels_for(&self, os: KeyLabelOs) -> Vec<&'static str> {
-        let mut labels = Vec::with_capacity(4);
-        if self.ctrl {
-            labels.push(os.ctrl());
-        }
-        if self.shift {
-            labels.push(os.shift());
-        }
-        if self.alt {
-            labels.push(os.alt());
-        }
-        if self.meta {
-            labels.push(os.meta());
-        }
-        labels
-    }
 }
-
 /// Operating-system family that decides how modifier keys are spelled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -89,63 +52,39 @@ pub enum KeyLabelOs {
     /// Windows: `Win`, `Alt`, `Ctrl`, `Shift`.
     Windows,
 }
-
 impl KeyLabelOs {
     /// The OS this build runs on.
-    #[must_use]
     pub fn current() -> Self {
-        #[cfg(target_os = "macos")]
-        {
-            Self::MacOs
-        }
-        #[cfg(target_os = "windows")]
-        {
-            Self::Windows
-        }
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        {
-            Self::Linux
+        match (cfg!(target_os = "macos"), cfg!(target_os = "windows")) {
+            (true, _) => Self::MacOs,
+            (_, true) => Self::Windows,
+            _ => Self::Linux,
         }
     }
-
+    fn labels(self) -> [&'static str; 4] {
+        match self {
+            Self::MacOs => ["⌃", "⇧", "⌥", "⌘"],
+            Self::Linux => ["Ctrl", "Shift", "Alt", "Super"],
+            Self::Windows => ["Ctrl", "Shift", "Alt", "Win"],
+        }
+    }
     /// Label for the Control modifier.
-    #[must_use]
     pub fn ctrl(self) -> &'static str {
-        match self {
-            Self::MacOs => "⌃",
-            Self::Linux | Self::Windows => "Ctrl",
-        }
+        self.labels()[0]
     }
-
     /// Label for the Shift modifier.
-    #[must_use]
     pub fn shift(self) -> &'static str {
-        match self {
-            Self::MacOs => "⇧",
-            Self::Linux | Self::Windows => "Shift",
-        }
+        self.labels()[1]
     }
-
     /// Label for the Alt / Option modifier.
-    #[must_use]
     pub fn alt(self) -> &'static str {
-        match self {
-            Self::MacOs => "⌥",
-            Self::Linux | Self::Windows => "Alt",
-        }
+        self.labels()[2]
     }
-
     /// Label for the Meta / Command / Super / Windows modifier.
-    #[must_use]
     pub fn meta(self) -> &'static str {
-        match self {
-            Self::MacOs => "⌘",
-            Self::Linux => "Super",
-            Self::Windows => "Win",
-        }
+        self.labels()[3]
     }
 }
-
 /// Semantic cursor shape reported by the operating system.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -165,7 +104,6 @@ pub enum CursorShape {
     /// Anything the platform could not classify.
     Other,
 }
-
 /// One input event, tagged like the TypeScript union.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
@@ -231,14 +169,12 @@ pub enum TelemetryEvent {
     Cursor {
         /// Seconds from recording start.
         t: f64,
-        /// The new shape.
+        /// Shape at the time of the event.
         shape: CursorShape,
     },
 }
-
 impl TelemetryEvent {
     /// Returns the event time in seconds.
-    #[must_use]
     pub fn time(&self) -> f64 {
         match self {
             Self::Move { t, .. }
@@ -250,7 +186,6 @@ impl TelemetryEvent {
         }
     }
 }
-
 /// A screen-space rectangle sampled over time, used to mask the recorder HUD.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -266,7 +201,6 @@ pub struct TelemetryRect {
     /// Normalized height.
     pub h: f64,
 }
-
 /// A complete recording telemetry track, persisted next to the media in the project bundle.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -287,14 +221,11 @@ pub struct TelemetryTrack {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hud_rects: Option<Vec<TelemetryRect>>,
 }
-
 const fn default_version() -> u32 {
     1
 }
-
 impl TelemetryTrack {
     /// Creates an empty track for a captured surface.
-    #[must_use]
     pub fn new(source: TelemetrySource, width: u32, height: u32) -> Self {
         Self {
             version: 1,
@@ -305,53 +236,36 @@ impl TelemetryTrack {
             hud_rects: None,
         }
     }
-
     /// Returns `true` when there are no events to fuse.
-    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.events.is_empty()
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
-    fn event_json_uses_kind_tag() {
-        let event = TelemetryEvent::Down {
-            t: 1.5,
-            x: 0.25,
-            y: 0.5,
-            button: MouseButton::Left,
-        };
+    fn json_uses_kind_tag_and_tracks_round_trip() {
+        let event: TelemetryEvent = serde_json::from_value(
+            serde_json::json!({"kind": "down", "t": 1.5, "x": 0.25, "y": 0.5, "button": "left"}),
+        )
+        .expect("event");
         let json = serde_json::to_value(&event).expect("serialises");
         assert_eq!(json["kind"], "down");
         assert_eq!(json["button"], "left");
         let parsed: TelemetryEvent = serde_json::from_value(json).expect("deserialises");
         assert_eq!(parsed, event);
-    }
-
-    #[test]
-    fn track_round_trips() {
-        let track = TelemetryTrack {
-            version: 1,
-            source: TelemetrySource::Tab,
-            width: 1920,
-            height: 1080,
-            events: vec![TelemetryEvent::Move {
-                t: 0.0,
-                x: 0.5,
-                y: 0.5,
-            }],
-            hud_rects: Some(vec![TelemetryRect {
-                t: 0.0,
-                x: 0.1,
-                y: 0.1,
-                w: 0.2,
-                h: 0.2,
-            }]),
-        };
+        let mut track = TelemetryTrack::new(TelemetrySource::Tab, 1920, 1080);
+        track.events = serde_json::from_value(
+            serde_json::json!([{"kind": "move", "t": 0.0, "x": 0.5, "y": 0.5}]),
+        )
+        .expect("events");
+        track.hud_rects = Some(
+            serde_json::from_value(
+                serde_json::json!([{"t": 0.0, "x": 0.1, "y": 0.1, "w": 0.2, "h": 0.2}]),
+            )
+            .expect("rects"),
+        );
         let json = serde_json::to_string(&track).expect("serialises");
         let parsed: TelemetryTrack = serde_json::from_str(&json).expect("deserialises");
         assert_eq!(parsed, track);

@@ -1,90 +1,44 @@
-//! Caption style resolution and block layout.
-//!
-//! The layout is pure: all text measurement goes through a caller-supplied callback, so the
-//! preview and the exporter rasterise exactly the same lines and blocks.
-
+//! Caption style resolution and block layout (pure; measurement via caller callback).
 use ezdit_model::{Caption, CaptionFont, CaptionPosition, CaptionWord};
 use serde::Serialize;
-
-/// Captions are authored against a 1080p reference frame.
-pub const CAPTION_REFERENCE_WIDTH: f64 = 1920.0;
-
+use std::borrow::Cow;
+pub(crate) const CAPTION_REFERENCE_WIDTH: f64 = 1920.0;
 /// Default font size used when a caption has no style.
 pub const DEFAULT_CAPTION_SIZE: f64 = 42.0;
-
-/// Sans-serif stack shared by the burned-in caption pass.
-pub const CAPTION_FONT_SANS: &str =
+pub(crate) const CAPTION_FONT_SANS: &str =
     "\"Geist\", ui-sans-serif, system-ui, -apple-system, \"Segoe UI\", sans-serif";
-/// Serif stack shared by the burned-in caption pass.
-pub const CAPTION_FONT_SERIF: &str = "ui-serif, Georgia, Cambria, \"Times New Roman\", serif";
-/// Monospace stack shared by the burned-in caption pass.
-pub const CAPTION_FONT_MONO: &str =
+pub(crate) const CAPTION_FONT_SERIF: &str =
+    "ui-serif, Georgia, Cambria, \"Times New Roman\", serif";
+pub(crate) const CAPTION_FONT_MONO: &str =
     "\"Geist Mono\", ui-monospace, \"SF Mono\", SFMono-Regular, Menlo, monospace";
-
-/// Resolved caption typography for a concrete canvas.
-#[allow(missing_docs)]
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ResolvedCaptionStyle {
-    pub font: CaptionFont,
-    pub size: f64,
-    pub position: CaptionPosition,
-    pub highlight_word: bool,
-    pub font_family: &'static str,
-    pub font_weight: u32,
-    /// Inactive-word colour override (`None` = theme).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub text_color: Option<[f32; 4]>,
-    /// Text outline colour override (`None` = no stroke).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub outline_color: Option<[f32; 4]>,
-    /// Resolved text outline width in layout pixels.
-    #[serde(skip_serializing_if = "is_zero")]
-    pub outline_width: f64,
-    /// Plate colour override (`None` = theme plate).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub background_color: Option<[f32; 4]>,
-    /// Resolved plate opacity (`None` = theme plate alpha).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub background_opacity: Option<f64>,
-    /// Resolved plate corner radius in layout pixels (`None` = size-derived).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub background_radius: Option<f64>,
-    /// Karaoke active-word colour override (`None` = theme).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub highlight_color: Option<[f32; 4]>,
-    /// Resolved space-from-border in layout pixels for edge anchors
-    /// (authored margin scaled to this canvas; centre anchors ignore it).
-    pub margin: f64,
+/// Generates a struct plus its `Default` impl; the caller gives every field a default value.
+macro_rules! defaulted_struct {
+    ($doc:literal #[derive($($d:meta),+)] $(#[$sa:meta])* $name:ident { $( $(#[$a:meta])* $f:ident: $t:ty = $v:expr ),+ $(,)? }) => {
+        #[doc = $doc]
+        #[derive($($d),+)]
+        $(#[$sa])*
+        pub struct $name { $( #[doc = stringify!($f)] $(#[$a])* pub $f: $t ),+ }
+        impl Default for $name {
+            fn default() -> Self { Self { $( $f: $v ),+ } }
+        }
+    };
 }
-
+defaulted_struct! { "Resolved caption typography for a concrete canvas." #[derive(Clone, Copy, Debug, PartialEq, Serialize)] #[serde(rename_all = "camelCase")] ResolvedCaptionStyle {
+    font: CaptionFont = CaptionFont::Sans, size: f64 = DEFAULT_CAPTION_SIZE,
+    position: CaptionPosition = CaptionPosition::Bottom, highlight_word: bool = true,
+    font_family: &'static str = CAPTION_FONT_SANS, font_weight: u32 = 600,
+    #[serde(skip_serializing_if = "Option::is_none")] text_color: Option<[f32; 4]> = None,
+    #[serde(skip_serializing_if = "Option::is_none")] outline_color: Option<[f32; 4]> = None,
+    #[serde(skip_serializing_if = "is_zero")] outline_width: f64 = 0.0,
+    #[serde(skip_serializing_if = "Option::is_none")] background_color: Option<[f32; 4]> = None,
+    #[serde(skip_serializing_if = "Option::is_none")] background_opacity: Option<f64> = None,
+    #[serde(skip_serializing_if = "Option::is_none")] background_radius: Option<f64> = None,
+    #[serde(skip_serializing_if = "Option::is_none")] highlight_color: Option<[f32; 4]> = None,
+    margin: f64 = ezdit_model::DEFAULT_CAPTION_MARGIN
+} }
 fn is_zero(value: &f64) -> bool {
     *value == 0.0
 }
-
-impl Default for ResolvedCaptionStyle {
-    fn default() -> Self {
-        Self {
-            font: CaptionFont::Sans,
-            size: DEFAULT_CAPTION_SIZE,
-            position: CaptionPosition::Bottom,
-            highlight_word: true,
-            font_family: CAPTION_FONT_SANS,
-            font_weight: 600,
-            text_color: None,
-            outline_color: None,
-            outline_width: 0.0,
-            background_color: None,
-            background_opacity: None,
-            background_radius: None,
-            highlight_color: None,
-            margin: ezdit_model::DEFAULT_CAPTION_MARGIN,
-        }
-    }
-}
-
-/// Parses a CSS hex colour (`#rgb`, `#rrggbb`, `#rrggbbaa`) into straight
-/// `0..=1` RGBA. Returns `None` for anything else (callers fall back to theme).
 fn parse_hex_color(value: &str) -> Option<[f32; 4]> {
     let hex = value.trim().strip_prefix('#')?;
     let expanded: String = match hex.len() {
@@ -92,7 +46,7 @@ fn parse_hex_color(value: &str) -> Option<[f32; 4]> {
         6 | 8 => hex.to_owned(),
         _ => return None,
     };
-    let channel = |index: usize| -> Option<f32> {
+    let channel = |index: usize| {
         u8::from_str_radix(expanded.get(index * 2..index * 2 + 2)?, 16)
             .ok()
             .map(|byte| f32::from(byte) / 255.0)
@@ -104,49 +58,37 @@ fn parse_hex_color(value: &str) -> Option<[f32; 4]> {
     };
     Some([channel(0)?, channel(1)?, channel(2)?, alpha])
 }
-
-/// Returns the font stack for a caption font token.
-#[must_use]
-pub fn caption_font_stack(font: CaptionFont) -> &'static str {
+pub(crate) fn caption_font_stack(font: CaptionFont) -> &'static str {
     match font {
         CaptionFont::Sans => CAPTION_FONT_SANS,
         CaptionFont::Serif => CAPTION_FONT_SERIF,
         CaptionFont::Mono => CAPTION_FONT_MONO,
     }
 }
-
 fn caption_font_weight(font: CaptionFont) -> u32 {
     match font {
-        CaptionFont::Sans => 600,
+        CaptionFont::Sans | CaptionFont::Mono => 600,
         CaptionFont::Serif => 500,
-        CaptionFont::Mono => 600,
     }
 }
-
-/// Resolves a caption's optional style into concrete layout values.
-///
-/// `reference_width` is the project canvas width and `scale` the caller's caption scale
-/// multiplier.
-#[must_use]
+/// Resolves a caption's optional style into concrete layout values for the canvas width and caption scale.
 pub fn resolve_caption_style(
     caption: &Caption,
     reference_width: f64,
     scale: f64,
 ) -> ResolvedCaptionStyle {
-    let base = caption.style.clone().unwrap_or(ezdit_model::CaptionStyle {
+    let default_style = ezdit_model::CaptionStyle {
         size: DEFAULT_CAPTION_SIZE,
         ..ezdit_model::CaptionStyle::default()
-    });
+    };
+    let base = caption.style.as_ref().unwrap_or(&default_style);
     let width_scale = reference_width.max(0.01) / CAPTION_REFERENCE_WIDTH;
     let user_scale = crate::math::clamp(scale, 0.1, 4.0);
-    // A preview drag sets a per-caption placement whose scale rides on the styled size.
     let placement_scale = caption.placement().map_or(1.0, |placement| placement.scale);
-    let size =
-        crate::math::clamp(base.size, 8.0, 400.0) * width_scale * user_scale * placement_scale;
     let px_scale = width_scale * user_scale * placement_scale;
     ResolvedCaptionStyle {
         font: base.font,
-        size: size.max(6.0),
+        size: (crate::math::clamp(base.size, 8.0, 400.0) * px_scale).max(6.0),
         position: base.position,
         highlight_word: base.highlight_word,
         font_family: caption_font_stack(base.font),
@@ -170,68 +112,73 @@ pub fn resolve_caption_style(
             .filter(|radius| radius.is_finite())
             .map(|radius| radius.clamp(0.0, 4096.0) * px_scale),
         highlight_color: base.highlight_color.as_deref().and_then(parse_hex_color),
-        // Space-from-border is placement, not type size: it scales with the
-        // canvas width only (never the caption scale multiplier).
         margin: base.margin_value() * width_scale,
     }
 }
-
 /// CSS/Canvas font shorthand for a resolved caption style.
-#[must_use]
 pub fn caption_font(style: &ResolvedCaptionStyle) -> String {
     format!(
         "{} {}px {}",
         style.font_weight, style.size, style.font_family
     )
 }
-
-/// A measured token inside a caption line.
-#[allow(missing_docs)]
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
+/// A measured token inside a caption line.
 pub struct CaptionToken {
+    /// Display text of this token.
     pub text: String,
+    /// Start timestamp in seconds.
     pub start: f64,
+    /// End timestamp in seconds.
     pub end: f64,
-    /// Index into `caption.words`, or `-1` for generated punctuation/ellipsis.
+    /// Word index in the parent caption.
     pub word_index: i32,
+    /// Horizontal offset inside the line.
     pub x: f64,
+    /// Measured token width in pixels.
     pub width: f64,
 }
-
-/// One wrapped caption line.
-#[allow(missing_docs)]
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
+/// One wrapped caption line.
 pub struct CaptionLine {
+    /// Tokens on this line.
     pub tokens: Vec<CaptionToken>,
+    /// Total line width in pixels.
     pub width: f64,
 }
-
-/// A laid-out caption block, including the plate padding.
-#[allow(missing_docs)]
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
+/// A laid-out caption block, including the plate padding.
 pub struct CaptionBlock {
+    /// Source caption model.
     pub caption: Caption,
+    /// Resolved typography style.
     pub style: ResolvedCaptionStyle,
+    /// Wrapped caption lines.
     pub lines: Vec<CaptionLine>,
+    /// Plate left coordinate.
     pub x: f64,
+    /// Plate top coordinate.
     pub y: f64,
+    /// Plate width in pixels.
     pub width: f64,
+    /// Plate height in pixels.
     pub height: f64,
+    /// Horizontal plate padding.
     pub padding_x: f64,
+    /// Vertical plate padding.
     pub padding_y: f64,
+    /// Line height in pixels.
     pub line_height: f64,
+    /// Plate corner radius in pixels.
     pub radius: f64,
 }
-
-/// Caller-supplied text measurement in layout pixels.
-pub type CaptionMeasure<'a> = dyn Fn(&str, &ResolvedCaptionStyle) -> f64 + 'a;
-
-/// Options for [`layout_caption_blocks`].
+pub(crate) type CaptionMeasure<'a> = dyn Fn(&str, &ResolvedCaptionStyle) -> f64 + 'a;
 #[allow(missing_docs)]
 #[derive(Clone, Copy)]
+/// Options for [`layout_caption_blocks`].
 pub struct CaptionLayoutOptions<'a> {
     pub canvas_width: f64,
     pub canvas_height: f64,
@@ -242,10 +189,8 @@ pub struct CaptionLayoutOptions<'a> {
     pub max_lines: usize,
     pub measure_text: &'a CaptionMeasure<'a>,
 }
-
 impl<'a> CaptionLayoutOptions<'a> {
     /// Creates options with the reference defaults and a measurement callback.
-    #[must_use]
     pub fn new(
         canvas_width: f64,
         canvas_height: f64,
@@ -263,40 +208,41 @@ impl<'a> CaptionLayoutOptions<'a> {
         }
     }
 }
-
 /// Captions visible at `time` (`start <= t < end`), in project order.
-#[must_use]
 pub fn captions_at(captions: &[Caption], time: f64) -> Vec<&Caption> {
     captions
         .iter()
         .filter(|caption| time >= caption.start && time < caption.end)
         .collect()
 }
-
 /// First active caption, for callers that only need one.
-#[must_use]
 pub fn caption_at(captions: &[Caption], time: f64) -> Option<&Caption> {
     captions
         .iter()
         .find(|caption| time >= caption.start && time < caption.end)
 }
-
-/// Index of the word being spoken at `time`, or `-1` between words.
-#[must_use]
+/// Index of the word being spoken at `time`, or `-1` between words (binary search over word starts, scanning back through overlaps so the earliest containing word wins).
 pub fn active_word_index(caption: &Caption, time: f64) -> i32 {
-    for (index, word) in caption.words.iter().enumerate() {
-        if time >= word.start && time < word.end {
-            return index as i32;
-        }
+    let words = &caption.words;
+    let index = words.partition_point(|word| word.start <= time);
+    if index == 0 {
+        return -1;
     }
-    -1
+    let mut result = -1;
+    let mut i = index - 1;
+    loop {
+        let word = &words[i];
+        if word.start <= time && time < word.end {
+            result = i as i32;
+        }
+        if i == 0 || words[i - 1].end <= time {
+            break;
+        }
+        i -= 1;
+    }
+    result
 }
-
-/// Index of the word to paint in the karaoke highlight colour at `time`.
-///
-/// Returns `-1` when `highlight_word` is off, so a caption with the toggle
-/// disabled never paints an active word — in preview or export.
-#[must_use]
+/// Index of the word to paint in the karaoke highlight colour at `time` (`-1` when the toggle is off).
 pub fn highlighted_word_index(caption: &Caption, time: f64, highlight_word: bool) -> i32 {
     if highlight_word {
         active_word_index(caption, time)
@@ -304,12 +250,7 @@ pub fn highlighted_word_index(caption: &Caption, time: f64, highlight_word: bool
         -1
     }
 }
-
 /// Entrance/exit alpha for one caption.
-///
-/// Only this scalar animates with the playhead, so the caption texture stays cached across the
-/// fade.
-#[must_use]
 pub fn caption_fade_alpha(caption: &Caption, time: f64, fade: f64) -> f64 {
     if time < caption.start || time >= caption.end {
         return 0.0;
@@ -326,36 +267,32 @@ pub fn caption_fade_alpha(caption: &Caption, time: f64, fade: f64) -> f64 {
     let fade_out = 1.0 - crate::math::smoothstep(caption.end - ramp, caption.end, time);
     crate::math::clamp(fade_in.min(fade_out), 0.0, 1.0)
 }
-
 /// Combined opacity for overlapping captions (the most transparent wins).
-#[must_use]
 pub fn captions_opacity_at(captions: &[Caption], time: f64, fade: f64) -> f64 {
-    let mut opacity: f64 = 1.0;
-    for caption in captions {
-        opacity = opacity.min(caption_fade_alpha(caption, time, fade));
-    }
-    opacity
+    captions.iter().fold(1.0, |opacity, caption| {
+        opacity.min(caption_fade_alpha(caption, time, fade))
+    })
 }
-
-fn fallback_text(caption: &Caption) -> String {
-    if !caption.text.trim().is_empty() {
-        return caption.text.clone();
+fn fallback_text(caption: &Caption) -> Cow<'_, str> {
+    if caption.text.trim().is_empty() {
+        Cow::Owned(
+            caption
+                .words
+                .iter()
+                .map(|word| word.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" "),
+        )
+    } else {
+        Cow::Borrowed(&caption.text)
     }
-    caption
-        .words
-        .iter()
-        .map(|word| word.text.as_str())
-        .collect::<Vec<_>>()
-        .join(" ")
 }
-
 struct RawToken {
     text: String,
     start: f64,
     end: f64,
     word_index: i32,
 }
-
 fn paragraph_tokens(caption: &Caption) -> Vec<Vec<RawToken>> {
     let text = fallback_text(caption);
     let mut word_cursor = 0usize;
@@ -385,10 +322,9 @@ fn paragraph_tokens(caption: &Caption) -> Vec<Vec<RawToken>> {
     }
     paragraphs
 }
-
-fn append_token(line: &mut CaptionLine, token: &RawToken, x: f64, width: f64) {
+fn append_token(line: &mut CaptionLine, token: RawToken, x: f64, width: f64) {
     line.tokens.push(CaptionToken {
-        text: token.text.clone(),
+        text: token.text,
         start: token.start,
         end: token.end,
         word_index: token.word_index,
@@ -397,14 +333,12 @@ fn append_token(line: &mut CaptionLine, token: &RawToken, x: f64, width: f64) {
     });
     line.width = x + width;
 }
-
 fn append_ellipsis(
     line: &mut CaptionLine,
     style: &ResolvedCaptionStyle,
     measure: &CaptionMeasure<'_>,
 ) {
-    let text = "…";
-    let width = measure(text, style);
+    let width = measure("…", style);
     let space = if line.tokens.is_empty() {
         0.0
     } else {
@@ -413,7 +347,7 @@ fn append_ellipsis(
     let x = line.width + space;
     let end = line.tokens.last().map_or(0.0, |token| token.end);
     line.tokens.push(CaptionToken {
-        text: text.to_owned(),
+        text: "…".to_owned(),
         start: end,
         end,
         word_index: -1,
@@ -422,12 +356,7 @@ fn append_ellipsis(
     });
     line.width = x + width;
 }
-
-/// Wraps one caption into at most `max_lines` measured lines.
-///
-/// Word timings are preserved so the pass can paint the active word (karaoke) without re-laying
-/// out the block.
-#[must_use]
+/// Wraps one caption into at most `max_lines` measured lines, preserving word timings for karaoke.
 pub fn layout_caption_lines(
     caption: &Caption,
     style: &ResolvedCaptionStyle,
@@ -440,16 +369,10 @@ pub fn layout_caption_lines(
     let space_width = measure_text(" ", style);
     let mut lines: Vec<CaptionLine> = Vec::new();
     let mut line = CaptionLine::default();
-
     for paragraph in paragraph_tokens(caption) {
-        for token in &paragraph {
+        for token in paragraph {
             let width = measure_text(&token.text, style);
-            let gap = if line.tokens.is_empty() {
-                0.0
-            } else {
-                space_width
-            };
-            if !line.tokens.is_empty() && line.width + gap + width > width_limit {
+            if !line.tokens.is_empty() && line.width + space_width + width > width_limit {
                 lines.push(std::mem::take(&mut line));
             }
             let x = if line.tokens.is_empty() {
@@ -466,33 +389,15 @@ pub fn layout_caption_lines(
     if !line.tokens.is_empty() {
         lines.push(line);
     }
-    if lines.is_empty() {
-        return lines;
-    }
-
     if lines.len() > limit {
         lines.truncate(limit);
         if let Some(last) = lines.last_mut() {
             append_ellipsis(last, style, measure_text);
         }
-        return lines;
     }
     lines
 }
-
-fn block_width(lines: &[CaptionLine], style: &ResolvedCaptionStyle, max_width: f64) -> f64 {
-    let content = lines.iter().fold(0.0f64, |acc, line| acc.max(line.width));
-    max_width.min(content + style.size * 1.1)
-}
-
-/// Lays out every active caption into non-overlapping blocks.
-///
-/// Captions sharing an anchor (`top`, `middle`, `bottom`) stack in start order; the latest caption
-/// never covers an earlier one. Edge-anchored stacks sit their `margin`
-/// (space-from-border) inside the anchored canvas edge(s); centre-anchored
-/// blocks stay centred. Dragged (placement-override) captions sit exactly
-/// where they were dropped, clamped inside the safe margins.
-#[must_use]
+/// Lays out every active caption into non-overlapping blocks (anchor stacks in start order; dragged captions sit where dropped, clamped in safe margins).
 pub fn layout_caption_blocks(
     captions: &[Caption],
     options: &CaptionLayoutOptions<'_>,
@@ -501,14 +406,12 @@ pub fn layout_caption_blocks(
     let canvas_height = options.canvas_height.max(1.0);
     let safe_x = options.safe_margin_x.clamp(0.0, 0.45) * canvas_width;
     let safe_y = options.safe_margin_y.clamp(0.0, 0.45) * canvas_height;
-    let ratio = options.max_width_ratio.clamp(0.1, 1.0);
-    let max_width = (canvas_width * ratio)
+    let max_width = (canvas_width * options.max_width_ratio.clamp(0.1, 1.0))
         .min(canvas_width - safe_x * 2.0)
         .max(1.0);
     let max_lines = options.max_lines.max(1);
     let measure = options.measure_text;
     let mut blocks: Vec<CaptionBlock> = Vec::new();
-
     for caption in captions {
         let style = resolve_caption_style(caption, canvas_width, options.scale);
         let padding_x = style.size * 0.55;
@@ -524,7 +427,8 @@ pub fn layout_caption_blocks(
         if lines.is_empty() {
             continue;
         }
-        let width = block_width(&lines, &style, max_width);
+        let width = max_width
+            .min(lines.iter().fold(0.0f64, |acc, line| acc.max(line.width)) + style.size * 1.1);
         let height = lines.len() as f64 * line_height + padding_y * 2.0;
         blocks.push(CaptionBlock {
             caption: caption.clone(),
@@ -542,44 +446,33 @@ pub fn layout_caption_blocks(
                 .unwrap_or_else(|| (style.size * 0.55).min(height * 0.4)),
         });
     }
-
-    // Captions with a preview-drag placement sit exactly where they were dropped and
-    // take no part in the anchor stacks below.
     for block in &mut blocks {
         if let Some(placement) = block.caption.placement() {
-            let centre_x = placement.x * canvas_width;
-            let centre_y = placement.y * canvas_height;
             let min_x = safe_x.min((canvas_width - block.width).max(0.0));
             let max_x = (canvas_width - safe_x - block.width).max(min_x);
             let min_y = safe_y.min((canvas_height - block.height).max(0.0));
             let max_y = (canvas_height - safe_y - block.height).max(min_y);
-            block.x = (centre_x - block.width / 2.0).clamp(min_x, max_x);
-            block.y = (centre_y - block.height / 2.0).clamp(min_y, max_y);
+            block.x = (placement.x * canvas_width - block.width / 2.0).clamp(min_x, max_x);
+            block.y = (placement.y * canvas_height - block.height / 2.0).clamp(min_y, max_y);
         }
     }
-
-    // Anchor stacks group by the grid row; each block's column comes from its own cell
-    // (legacy `Top`/`Middle`/`Bottom` are the centred column).
     let mut rows: [Vec<usize>; 3] = [Vec::new(), Vec::new(), Vec::new()];
     for (index, block) in blocks.iter().enumerate() {
-        if block.caption.placement().is_some() {
-            continue;
+        if block.caption.placement().is_none() {
+            let row = (block.style.position.align_y() * 2.0).round() as usize;
+            rows[row.min(2)].push(index);
         }
-        let row = (block.style.position.align_y() * 2.0).round() as usize;
-        rows[row.min(2)].push(index);
     }
-
     for (row, indices) in rows.iter_mut().enumerate() {
         if indices.is_empty() {
             continue;
         }
         indices.sort_by(|a, b| {
-            let left = &blocks[*a];
-            let right = &blocks[*b];
-            left.caption
+            blocks[*a]
+                .caption
                 .start
-                .total_cmp(&right.caption.start)
-                .then(left.caption.end.total_cmp(&right.caption.end))
+                .total_cmp(&blocks[*b].caption.start)
+                .then(blocks[*a].caption.end.total_cmp(&blocks[*b].caption.end))
         });
         let gap = (canvas_height * 0.012).max(0.0);
         let total: f64 = indices
@@ -587,10 +480,6 @@ pub fn layout_caption_blocks(
             .map(|index| blocks[*index].height)
             .sum::<f64>()
             + gap * (indices.len().saturating_sub(1)) as f64;
-
-        // Space-from-border: the stack edge nearest the anchored border sits
-        // `margin` inside it (top row: first block; bottom row: last block).
-        // The middle row stays centred whatever the margin.
         let edge_inset_y = match row {
             0 => blocks[indices[0]].style.margin,
             2 => indices
@@ -599,111 +488,48 @@ pub fn layout_caption_blocks(
             _ => 0.0,
         }
         .clamp(0.0, canvas_height);
-
         let mut y = match row {
             0 => edge_inset_y,
             1 => ((canvas_height - total) / 2.0).max(0.0),
             _ => (canvas_height - edge_inset_y - total).max(0.0),
         };
-
         for index in indices.iter() {
             let block = &mut blocks[*index];
             let inset_x = block.style.margin.clamp(0.0, canvas_width);
-            let max_x = (canvas_width - block.width).max(0.0);
-            block.x = match block.style.position.align_x() {
-                x if x < 0.25 => inset_x,
-                x if x > 0.75 => canvas_width - inset_x - block.width,
-                _ => (canvas_width - block.width) / 2.0,
-            }
-            .max(0.0)
-            .min(max_x);
+            block.x = crate::math::anchored_x(
+                canvas_width,
+                block.width,
+                block.style.position.align_x(),
+                inset_x,
+            );
             block.y = y;
             y += block.height + gap;
         }
     }
-
     blocks
 }
-
 /// Font shorthand for a block, used by the Canvas2D rasteriser.
-#[must_use]
 pub fn caption_block_font(block: &CaptionBlock) -> String {
     caption_font(&block.style)
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ezdit_model::{CaptionId, CaptionStyle, CaptionWord, Extra};
-
+    use ezdit_model::{CaptionStyle, CaptionWord};
+    fn word(text: &str, start: f64, end: f64) -> CaptionWord {
+        serde_json::from_value(serde_json::json!({"text": text, "start": start, "end": end}))
+            .expect("word")
+    }
     fn caption(style: Option<CaptionStyle>) -> Caption {
-        Caption {
-            id: CaptionId::from("cap-1"),
-            start: 0.0,
-            end: 2.0,
-            text: "one two".to_owned(),
-            words: vec![
-                CaptionWord {
-                    text: "one".to_owned(),
-                    start: 0.0,
-                    end: 1.0,
-                },
-                CaptionWord {
-                    text: "two".to_owned(),
-                    start: 1.0,
-                    end: 2.0,
-                },
-            ],
-            style,
-            extra: Extra::new(),
-        }
+        serde_json::from_value(serde_json::json!({"id": "cap-1", "start": 0.0, "end": 2.0, "text": "one two", "words": [word("one", 0.0, 1.0), word("two", 1.0, 2.0)], "style": style})).expect("caption")
     }
-
-    #[test]
-    fn highlight_word_defaults_on_and_the_toggle_gates_the_active_word() {
-        assert!(
-            ResolvedCaptionStyle::default().highlight_word,
-            "the resolved default highlights"
-        );
-        let unstyled = caption(None);
-        let resolved = resolve_caption_style(&unstyled, 1920.0, 1.0);
-        assert!(resolved.highlight_word, "no style means highlight on");
-        assert_eq!(
-            highlighted_word_index(&unstyled, 0.5, resolved.highlight_word),
-            0,
-            "karaoke active word at 0.5 s"
-        );
-
-        let off = CaptionStyle {
-            highlight_word: false,
+    fn with_margin(position: CaptionPosition, margin: Option<f64>) -> Caption {
+        caption(Some(CaptionStyle {
+            position,
+            margin,
             ..CaptionStyle::default()
-        };
-        let styled_off = caption(Some(off));
-        let resolved_off = resolve_caption_style(&styled_off, 1920.0, 1.0);
-        assert!(!resolved_off.highlight_word);
-        assert_eq!(
-            highlighted_word_index(&styled_off, 0.5, resolved_off.highlight_word),
-            -1,
-            "toggle off: no word is highlighted even mid-word"
-        );
-        assert_eq!(
-            highlighted_word_index(&styled_off, 1.5, resolved_off.highlight_word),
-            -1
-        );
-
-        let on = CaptionStyle {
-            highlight_word: true,
-            ..CaptionStyle::default()
-        };
-        let styled_on = caption(Some(on));
-        let resolved_on = resolve_caption_style(&styled_on, 1920.0, 1.0);
-        assert_eq!(
-            highlighted_word_index(&styled_on, 1.5, resolved_on.highlight_word),
-            1,
-            "toggle back on: karaoke highlighting resumes"
-        );
+        }))
     }
-
     fn layout_one(caption: &Caption) -> CaptionBlock {
         let measure = |text: &str, style: &ResolvedCaptionStyle| {
             text.chars().count() as f64 * style.size * 0.5
@@ -714,70 +540,56 @@ mod tests {
             .next()
             .expect("one block")
     }
-
-    fn with_margin(position: CaptionPosition, margin: Option<f64>) -> Caption {
-        caption(Some(CaptionStyle {
-            position,
-            margin,
-            ..CaptionStyle::default()
-        }))
-    }
-
     #[test]
-    fn margin_defaults_and_scales_with_canvas_width() {
+    fn caption_style_and_margin_cases() {
+        assert!(ResolvedCaptionStyle::default().highlight_word);
+        assert!(resolve_caption_style(&caption(None), 1920.0, 1.0).highlight_word);
+        for (highlight, time, expected) in [
+            (true, 0.5, 0),
+            (false, 0.5, -1),
+            (false, 1.5, -1),
+            (true, 1.5, 1),
+        ] {
+            let cap = caption(Some(CaptionStyle {
+                highlight_word: highlight,
+                ..CaptionStyle::default()
+            }));
+            let resolved = resolve_caption_style(&cap, 1920.0, 1.0);
+            assert_eq!(resolved.highlight_word, highlight);
+            assert_eq!(
+                highlighted_word_index(&cap, time, resolved.highlight_word),
+                expected
+            );
+        }
+        let resolve = resolve_caption_style;
         let unstyled = caption(None);
-        assert_eq!(
-            resolve_caption_style(&unstyled, 1920.0, 1.0).margin,
-            48.0,
-            "no authored margin resolves to the 48px default at 1080p"
-        );
-        assert_eq!(resolve_caption_style(&unstyled, 960.0, 1.0).margin, 24.0);
-        let authored = with_margin(CaptionPosition::Bottom, Some(200.0));
-        assert_eq!(
-            resolve_caption_style(&authored, 1920.0, 2.0).margin,
-            200.0,
-            "margin scales with canvas width, not the caption size scale"
-        );
-        let wild = with_margin(CaptionPosition::Bottom, Some(999.0));
-        assert_eq!(resolve_caption_style(&wild, 1920.0, 1.0).margin, 200.0);
-    }
-
-    #[test]
-    fn margin_moves_edge_anchors_and_leaves_centre_alone() {
-        // Bottom-centre: raising the margin lifts the block off the bottom edge.
+        assert_eq!(resolve(&unstyled, 1920.0, 1.0).margin, 48.0);
+        assert_eq!(resolve(&unstyled, 960.0, 1.0).margin, 24.0);
+        for (margin, scale) in [(200.0, 2.0), (999.0, 1.0)] {
+            let got = resolve(
+                &with_margin(CaptionPosition::Bottom, Some(margin)),
+                1920.0,
+                scale,
+            );
+            assert_eq!(got.margin, 200.0);
+        }
         let close = layout_one(&with_margin(CaptionPosition::Bottom, Some(0.0)));
         let far = layout_one(&with_margin(CaptionPosition::Bottom, Some(200.0)));
-        assert!(
-            (close.y + close.height - 1080.0).abs() < 1e-9,
-            "touching the edge"
-        );
-        assert!(
-            (far.y + far.height - 880.0).abs() < 1e-9,
-            "200px from the edge"
-        );
-        assert_eq!(close.x, far.x, "still horizontally centred");
-
-        // Top-left corner: both insets follow the margin.
+        assert!((close.y + close.height - 1080.0).abs() < 1e-9);
+        assert!((far.y + far.height - 880.0).abs() < 1e-9);
+        assert_eq!(close.x, far.x);
         let corner = layout_one(&with_margin(CaptionPosition::TopLeft, Some(150.0)));
-        assert_eq!(corner.x, 150.0);
-        assert_eq!(corner.y, 150.0);
-
-        // Bottom-right: the far corner keeps the margin on both axes.
+        assert_eq!((corner.x, corner.y), (150.0, 150.0));
         let corner = layout_one(&with_margin(CaptionPosition::BottomRight, Some(60.0)));
         assert!((corner.x + corner.width - 1860.0).abs() < 1e-9);
         assert!((corner.y + corner.height - 1020.0).abs() < 1e-9);
-
-        // Middle-left: margin moves it horizontally only; vertically centred.
-        let middle_left = layout_one(&with_margin(CaptionPosition::MiddleLeft, Some(90.0)));
-        assert_eq!(middle_left.x, 90.0);
-        assert!((middle_left.y + middle_left.height / 2.0 - 540.0).abs() < 1e-9);
-
-        // True centre: identical placement whatever the margin.
-        let centre_small = layout_one(&with_margin(CaptionPosition::Middle, Some(0.0)));
-        let centre_large = layout_one(&with_margin(CaptionPosition::Middle, Some(200.0)));
-        assert_eq!(centre_small.x, centre_large.x);
-        assert_eq!(centre_small.y, centre_large.y);
-        assert!((centre_small.x + centre_small.width / 2.0 - 960.0).abs() < 1e-9);
-        assert!((centre_small.y + centre_small.height / 2.0 - 540.0).abs() < 1e-9);
+        let mid = layout_one(&with_margin(CaptionPosition::MiddleLeft, Some(90.0)));
+        assert_eq!(mid.x, 90.0);
+        assert!((mid.y + mid.height / 2.0 - 540.0).abs() < 1e-9);
+        let small = layout_one(&with_margin(CaptionPosition::Middle, Some(0.0)));
+        let large = layout_one(&with_margin(CaptionPosition::Middle, Some(200.0)));
+        assert_eq!((small.x, small.y), (large.x, large.y));
+        assert!((small.x + small.width / 2.0 - 960.0).abs() < 1e-9);
+        assert!((small.y + small.height / 2.0 - 540.0).abs() < 1e-9);
     }
 }

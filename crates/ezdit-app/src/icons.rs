@@ -1,31 +1,17 @@
-//! The shell's icon set.
-//!
-//! Icons are Lucide's 24×24 line vectors, embedded as SVG and painted by Rune's native icon
-//! renderer at any size (crisper than an icon font, and no glyph fallback cost). Source files
-//! live in `assets/icons/`; Lucide is ISC licensed (see `assets/icons/LICENSE.txt`).
-//!
-//! The catalog is intentionally broader than the shell's current icons: timeline, media and
-//! inspector cards draw the rest without adding assets.
-
 #![allow(dead_code, non_upper_case_globals)]
-
 use rune::text::Icon;
-
 macro_rules! icons {
     ($($name:ident => $file:literal),+ $(,)?) => {
         $(
             #[doc = concat!("Lucide `", stringify!($name), "`.")]
-            pub const $name: Icon = Icon::svg(
+            pub(crate) const $name: Icon = Icon::svg(
                 stringify!($name),
                 include_str!(concat!("../../../assets/icons/", $file, ".svg")),
             );
         )+
     };
 }
-
-/// The ScreenFast app mark (white paths on transparent).
-pub const LOGO: Icon = Icon::svg("logo", include_str!("../../../assets/screenfast.svg"));
-
+pub(crate) const LOGO: Icon = Icon::svg("logo", include_str!("../../../assets/screenfast.svg"));
 icons! {
     Download => "download",
     Undo => "undo-2",

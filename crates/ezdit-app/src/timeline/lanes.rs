@@ -1,5 +1,13 @@
-//! Toolbar, ruler and the stacked lanes of the timeline.
-
+use super::state::LaneAddMenu;
+use super::{
+    SegmentRef, add_keystroke, add_track, clip_view, crossfade_marks, lane, lane_action, paint,
+    segment_view, tile_label, toggle_lock, toggle_mute,
+};
+use crate::theme::{
+    Palette, blur_color, camera_focus_color, caption_color, keys_color, palette, zoom_color,
+};
+use crate::ui::{self, ElExt, Size, hrow, spacer, v_divider};
+use crate::{app::App, icons};
 use ezdit_editor::timeline_math::{
     LABEL_WIDTH as LANE_LABEL_WIDTH, RULER_HEIGHT, TIMELINE_TOOLBAR_HEIGHT,
 };
@@ -7,65 +15,43 @@ use ezdit_editor::{TrackLayout, TrackLayoutRow, build_ticks, clip_intersects_ran
 use ezdit_model::TrackKind;
 use rune::tok::TextStyle;
 use rune::{El, col, el, row, text};
-
-use crate::app::App;
-use crate::icons;
-use crate::theme::{Palette, palette};
-use crate::ui::{self, Size};
-
-use super::state::LaneAddMenu;
-use super::{
-    SegmentRef, add_keystroke, add_track, clip_view, crossfade_marks, keystroke_title, lane,
-    lane_action, paint, segment_view, tile_label, toggle_lock, toggle_mute, zoom_ref, zoom_title,
-};
-
-/// The timeline toolbar.
-///
-/// Transport (Play/Pause, timecode, Fit/Fill) lives in the preview's single transport bar;
-/// this row only carries editing and zoom tools so the two bars never repeat each other.
 pub(super) fn toolbar(app: &App) -> El {
     let p = palette();
     let can_split = super::can_split(app);
     let can_delete = super::can_delete(app);
-    row()
+    hrow(5.0)
         .key("timeline/toolbar")
         .w_full()
         .h(TIMELINE_TOOLBAR_HEIGHT as f32)
         .px(8.0)
-        .gap(5.0)
-        .items_center()
         .border_sides([0.0, 0.0, 1.0, 0.0], p.line)
         .child(
-            ui::icon_button(
+            tool_button(
                 &icons::Scissors,
                 "Split at playhead",
-                Size::Sm,
-                |s: &mut App| super::split_at_playhead(s),
+                "timeline/toolbar/split",
+                super::split_at_playhead,
             )
-            .key("timeline/toolbar/split")
             .disabled(!can_split)
             .opacity(if can_split { 1.0 } else { 0.35 }),
         )
         .child(
-            ui::icon_button(
+            tool_button(
                 &icons::Trash,
                 "Delete selection",
-                Size::Sm,
-                |s: &mut App| super::delete_selected(s),
+                "timeline/toolbar/delete",
+                super::delete_selected,
             )
-            .key("timeline/toolbar/delete")
             .disabled(!can_delete)
             .opacity(if can_delete { 1.0 } else { 0.35 }),
         )
-        .child(snap_toggle(app))
-        .child(el().grow(1.0))
-        .child(
-            ui::icon_button(&icons::ZoomOut, "Zoom out", Size::Sm, |s: &mut App| {
-                let duration = s.store.project().duration();
-                s.timeline.zoom_by(0.7, None, duration)
-            })
-            .key("timeline/toolbar/zoom-out"),
-        )
+        .children([snap_toggle(app), el().grow(1.0)])
+        .child(tool_button(
+            &icons::ZoomOut,
+            "Zoom out",
+            "timeline/toolbar/zoom-out",
+            |s: &mut App| s.timeline.zoom_by(0.7, None, s.store.project().duration()),
+        ))
         .child(
             ui::slider(
                 "timeline/zoom-slider",
@@ -73,67 +59,65 @@ pub(super) fn toolbar(app: &App) -> El {
                 0.0,
                 1.0,
                 |s: &mut App, value| {
-                    let duration = s.store.project().duration();
-                    s.timeline
-                        .zoom_fraction_to(f64::from(value), None, duration)
+                    s.timeline.zoom_fraction_to(
+                        f64::from(value),
+                        None,
+                        s.store.project().duration(),
+                    )
                 },
             )
             .w(92.0),
         )
-        .child(
-            ui::icon_button(&icons::ZoomIn, "Zoom in", Size::Sm, |s: &mut App| {
-                let duration = s.store.project().duration();
-                s.timeline.zoom_by(1.4, None, duration)
-            })
-            .key("timeline/toolbar/zoom-in"),
-        )
-        .child(
-            ui::icon_button(&icons::Maximize, "Fit timeline", Size::Sm, |s: &mut App| {
-                let duration = s.store.project().duration();
-                s.timeline.fit(duration)
-            })
-            .key("timeline/toolbar/fit"),
-        )
+        .child(tool_button(
+            &icons::ZoomIn,
+            "Zoom in",
+            "timeline/toolbar/zoom-in",
+            |s: &mut App| s.timeline.zoom_by(1.4, None, s.store.project().duration()),
+        ))
+        .child(tool_button(
+            &icons::Maximize,
+            "Fit timeline",
+            "timeline/toolbar/fit",
+            |s: &mut App| s.timeline.fit(s.store.project().duration()),
+        ))
         .child(divider(p))
-        .child(
-            ui::icon_button(
-                &icons::PanelBottom,
-                "Collapse timeline",
-                Size::Sm,
-                |s: &mut App| s.toggle_timeline(),
-            )
-            .key("timeline/toolbar/collapse"),
-        )
+        .child(tool_button(
+            &icons::PanelBottom,
+            "Collapse timeline",
+            "timeline/toolbar/collapse",
+            |s: &mut App| s.toggle_timeline(),
+        ))
 }
-
 fn snap_toggle(app: &App) -> El {
     let p = palette();
     let on = app.timeline.snapping;
-    el().key("timeline/toolbar/snap")
-        .role("switch")
-        .label("Magnetic snapping")
+    let fill = if on {
+        p.steel_soft
+    } else {
+        rune::Color::default()
+    };
+    el().irow("timeline/toolbar/snap", "switch", "Magnetic snapping", 24.0)
         .help("Snap clips and blocks to edges, the playhead and the grid")
         .checked(on)
-        .focusable(true)
-        .size(24.0, 24.0)
+        .w(24.0)
         .radius(6.0)
-        .items_center()
-        .justify_center()
-        .fill(if on {
-            p.steel_soft
-        } else {
-            rune::Color::default()
-        })
+        .centered()
+        .fill(fill)
         .hover_fill(p.raised)
         .on_press(|s: &mut App| s.timeline.snapping = !s.timeline.snapping)
         .child(rune::icon(&icons::Crosshair, 13.0).color(if on { p.steel } else { p.faint }))
 }
-
 fn divider(p: &Palette) -> El {
-    el().w(1.0).h(16.0).fill(p.line).mx(2.0)
+    v_divider(16.0, p.line).mx(2.0)
 }
-
-/// The ruler: custom tick painting, labels and the live playhead flag.
+fn tool_button(
+    glyph: &'static rune::text::Icon,
+    label: &'static str,
+    key: &'static str,
+    action: impl Fn(&mut App) + 'static,
+) -> El {
+    ui::icon_button(glyph, label, Size::Sm, action).key(key)
+}
 pub(super) fn ruler(app: &App) -> El {
     let p = palette();
     let project = app.store.project();
@@ -151,7 +135,6 @@ pub(super) fn ruler(app: &App) -> El {
     .absolute(0.0, 0.0)
     .w_full()
     .h_full();
-
     let mut labels = Vec::new();
     let right = if app.timeline.viewport_width > 0.0 {
         f64::from(app.timeline.viewport_width) - LANE_LABEL_WIDTH - 20.0
@@ -172,7 +155,6 @@ pub(super) fn ruler(app: &App) -> El {
             );
         }
     }
-
     row()
         .key("timeline/ruler")
         .w_full()
@@ -215,22 +197,20 @@ pub(super) fn ruler(app: &App) -> El {
                 ),
         )
 }
-
-/// The effects lane with zoom and blur blocks.
 pub(super) fn effects_lane(app: &App, layout: &TrackLayout, scroll_top: f64) -> El {
     let p = palette();
     let height = layout.effects_height;
     let top = layout.effects_top - scroll_top;
-    let label = row()
+    let label = hrow(6.0)
         .grow(1.0)
         .min_w(0.0)
-        .items_center()
-        .gap(6.0)
         .child(rune::icon(&icons::Sparkles, 12.0).color(p.accent_blur))
         .child(tile_label("EFFECTS"))
         .child(el().size(6.0, 6.0).radius(3.0).fill(p.accent_zoom))
-        .child(el().size(6.0, 6.0).radius(3.0).fill(p.accent_blur))
-        .child(el().grow(1.0))
+        .children([
+            el().size(6.0, 6.0).radius(3.0).fill(p.accent_blur),
+            spacer(),
+        ])
         .child(
             lane_action(
                 "Add effect at playhead",
@@ -243,50 +223,20 @@ pub(super) fn effects_lane(app: &App, layout: &TrackLayout, scroll_top: f64) -> 
     let mut blocks = Vec::new();
     if !layout.effects_collapsed {
         let range = app.timeline.visible_range();
-        if let Some(zooms) = app.store.project().zooms.as_deref() {
-            for zoom in zooms {
-                if !clip_intersects_range(zoom.start, zoom.end - zoom.start, range) {
-                    continue;
-                }
-                blocks.push(segment_view(
-                    app,
-                    &zoom_ref(zoom),
-                    zoom.start,
-                    zoom.end,
-                    zoom_title(zoom),
-                    crate::theme::zoom_color(),
-                    height,
-                ));
-            }
-        }
-        if let Some(blurs) = app.store.project().blurs.as_deref() {
-            for block in blurs {
-                if !clip_intersects_range(block.start, block.duration, range) {
-                    continue;
-                }
-                blocks.push(segment_view(
-                    app,
-                    &SegmentRef::Blur(block.id.clone()),
-                    block.start,
-                    block.start + block.duration,
-                    "Blur".to_owned(),
-                    crate::theme::blur_color(),
-                    height,
-                ));
-            }
-        }
-        for segment in &app.store.project().camera_focus {
-            if !clip_intersects_range(segment.start, segment.end - segment.start, range) {
+        let project = app.store.project();
+        for (start, end, target, title) in super::effect_blocks(project) {
+            if !clip_intersects_range(start, end - start, range) {
                 continue;
             }
+            let colors = match &target {
+                SegmentRef::Zoom(_) => zoom_color(),
+                SegmentRef::Blur(_) => blur_color(),
+                SegmentRef::CameraFocus(_) => camera_focus_color(),
+                SegmentRef::Caption(_) => caption_color(),
+                SegmentRef::Keystroke(_) => keys_color(),
+            };
             blocks.push(segment_view(
-                app,
-                &SegmentRef::CameraFocus(segment.id.clone()),
-                segment.start,
-                segment.end,
-                "Camera Fullscreen".to_owned(),
-                crate::theme::camera_focus_color(),
-                height,
+                app, &target, start, end, title, colors, height,
             ));
         }
     }
@@ -299,8 +249,6 @@ pub(super) fn effects_lane(app: &App, layout: &TrackLayout, scroll_top: f64) -> 
         blocks,
     )
 }
-
-/// A strip between track groups (VIDEO / AUDIO) with an add-track action.
 pub(super) fn strip_lane(
     app: &App,
     key: &'static str,
@@ -313,14 +261,14 @@ pub(super) fn strip_lane(
         TrackKind::Video => crate::theme::video_track_color(0).1,
         TrackKind::Audio => crate::theme::audio_track_color(0).1,
     };
-    let label = row()
+    let label = hrow(6.0)
         .grow(1.0)
         .min_w(0.0)
-        .items_center()
-        .gap(6.0)
-        .child(el().size(4.0, 12.0).radius(2.0).fill(strip_tone))
-        .child(tile_label(title))
-        .child(el().grow(1.0))
+        .children([
+            el().size(4.0, 12.0).radius(2.0).fill(strip_tone),
+            tile_label(title),
+            spacer(),
+        ])
         .child(lane_action(
             match kind {
                 TrackKind::Video => "Add video track",
@@ -332,8 +280,6 @@ pub(super) fn strip_lane(
         ));
     lane(app, key.to_owned(), top, height, label, Vec::new())
 }
-
-/// The label column for a track: glyph, name and the mute/lock switches.
 fn track_header(
     track_id: ezdit_model::TrackId,
     (glyph, tone): (&'static rune::text::Icon, rune::Color),
@@ -344,66 +290,60 @@ fn track_header(
     on_lock: impl Fn(&mut App) + 'static,
 ) -> El {
     let p = palette();
-    row()
+    hrow(6.0)
         .grow(1.0)
         .min_w(0.0)
-        .items_center()
-        .gap(6.0)
         .child(el().size(4.0, 16.0).radius(2.0).fill(tone))
         .child(rune::icon(glyph, 12.0).color(tone))
         .child(
             text(name.to_owned())
                 .font(TextStyle::new(10.5, 500.0))
                 .color(if locked { p.ghost } else { p.muted })
-                .grow(1.0)
-                .min_w(0.0)
-                .truncate(),
+                .trunc_grow(),
         )
-        .child(el().grow(1.0))
-        .child(
-            el().key(format!("timeline/track/{}/mute", track_id))
-                .role("switch")
-                .label(format!("Mute {name}"))
-                .checked(muted)
-                .focusable(true)
-                .size(17.0, 15.0)
-                .radius(3.0)
-                .items_center()
-                .justify_center()
-                .fill(if muted {
-                    p.warning_soft
-                } else {
-                    rune::Color::default()
-                })
-                .hover_fill(p.raised)
-                .on_press(move |s: &mut App| on_mute(s))
-                .child(
-                    text("M")
-                        .font(TextStyle::new(8.5, 600.0).mono())
-                        .color(if muted { p.warning } else { p.ghost }),
-                ),
-        )
-        .child(
-            el().key(format!("timeline/track/{}/lock", track_id))
-                .role("switch")
-                .label(format!("Lock {name}"))
-                .checked(locked)
-                .focusable(true)
-                .size(17.0, 15.0)
-                .radius(3.0)
-                .items_center()
-                .justify_center()
-                .hover_fill(p.raised)
-                .on_press(move |s: &mut App| on_lock(s))
-                .child(rune::icon(&icons::Lock, 10.0).color(if locked {
-                    p.steel
-                } else {
-                    p.ghost
-                })),
-        )
+        .child(spacer())
+        .child(header_switch(
+            format!("timeline/track/{track_id}/mute"),
+            format!("Mute {name}"),
+            muted,
+            if muted {
+                p.warning_soft
+            } else {
+                rune::Color::default()
+            },
+            text("M")
+                .font(TextStyle::new(8.5, 600.0).mono())
+                .color(if muted { p.warning } else { p.ghost }),
+            on_mute,
+        ))
+        .child(header_switch(
+            format!("timeline/track/{track_id}/lock"),
+            format!("Lock {name}"),
+            locked,
+            rune::Color::default(),
+            rune::icon(&icons::Lock, 10.0).color(if locked { p.steel } else { p.ghost }),
+            on_lock,
+        ))
 }
-
-/// One track: header with mute/lock, clip lane and crossfade seams.
+fn header_switch(
+    key: String,
+    label: String,
+    checked: bool,
+    fill: rune::Color,
+    content: El,
+    on_press: impl Fn(&mut App) + 'static,
+) -> El {
+    let p = palette();
+    el().irow(key, "switch", label, 15.0)
+        .checked(checked)
+        .w(17.0)
+        .radius(3.0)
+        .centered()
+        .fill(fill)
+        .hover_fill(p.raised)
+        .on_press(move |s: &mut App| on_press(s))
+        .child(content)
+}
 pub(super) fn track_lane(app: &App, row_layout: &TrackLayoutRow, scroll_top: f64) -> El {
     let p = palette();
     let Some(track) = app
@@ -425,30 +365,25 @@ pub(super) fn track_lane(app: &App, row_layout: &TrackLayoutRow, scroll_top: f64
         TrackKind::Video if track.name.eq_ignore_ascii_case("webcam") => &icons::Video,
         TrackKind::Video => &icons::Monitor,
     };
-    let tone = super::track_colors(app.store.project(), track).1;
+    let colors = super::track_colors(app.store.project(), track);
+    let tone = colors.1;
+    let (mute_id, lock_id) = (track.id.clone(), track.id.clone());
     let label = track_header(
         track.id.clone(),
         (glyph, tone),
         &track.name,
         track.muted,
         track.locked,
-        {
-            let id = track.id.clone();
-            move |s: &mut App| toggle_mute(s, &id)
-        },
-        {
-            let id = track.id.clone();
-            move |s: &mut App| toggle_lock(s, &id)
-        },
+        move |s: &mut App| toggle_mute(s, &mute_id),
+        move |s: &mut App| toggle_lock(s, &lock_id),
     );
-
     let range = app.timeline.visible_range();
     let mut blocks = Vec::new();
     for clip in &track.clips {
         if !clip_intersects_range(clip.start, clip.duration, range) {
             continue;
         }
-        blocks.push(clip_view(app, track, clip, height));
+        blocks.push(clip_view(app, track, clip, height, colors));
     }
     blocks.extend(crossfade_marks(app, track, height));
     if app.timeline.pending_drop_track() == Some(&track.id) {
@@ -460,7 +395,6 @@ pub(super) fn track_lane(app: &App, row_layout: &TrackLayoutRow, scroll_top: f64
                 .border(1.0, p.steel),
         );
     }
-
     lane(
         app,
         format!("timeline/track/{}", track.id),
@@ -470,8 +404,6 @@ pub(super) fn track_lane(app: &App, row_layout: &TrackLayoutRow, scroll_top: f64
         blocks,
     )
 }
-
-/// The unified SFX lane: clicks and typing sounds share one clean row of solid blocks.
 pub(super) fn sfx_lane(app: &App, row_layout: &TrackLayoutRow, scroll_top: f64) -> El {
     let Some(primary) = app
         .store
@@ -484,20 +416,14 @@ pub(super) fn sfx_lane(app: &App, row_layout: &TrackLayoutRow, scroll_top: f64) 
     };
     let top = row_layout.top - scroll_top;
     let height = row_layout.height;
-    let muted = app
-        .store
-        .project()
+    let project = app.store.project();
+    let sfx_tracks: Vec<&ezdit_model::Track> = project
         .tracks
         .iter()
         .filter(|track| super::geometry::is_sfx_track(track))
-        .all(|track| track.muted);
-    let locked = app
-        .store
-        .project()
-        .tracks
-        .iter()
-        .filter(|track| super::geometry::is_sfx_track(track))
-        .all(|track| track.locked);
+        .collect();
+    let muted = sfx_tracks.iter().all(|track| track.muted);
+    let locked = sfx_tracks.iter().all(|track| track.locked);
     let label = track_header(
         primary.id.clone(),
         (&icons::Volume, palette().accent_sfx),
@@ -509,18 +435,13 @@ pub(super) fn sfx_lane(app: &App, row_layout: &TrackLayoutRow, scroll_top: f64) 
     );
     let range = app.timeline.visible_range();
     let mut blocks = Vec::new();
-    for track in app
-        .store
-        .project()
-        .tracks
-        .iter()
-        .filter(|track| super::geometry::is_sfx_track(track))
-    {
+    for track in sfx_tracks {
+        let colors = super::track_colors(project, track);
         for clip in &track.clips {
             if !clip_intersects_range(clip.start, clip.duration, range) {
                 continue;
             }
-            blocks.push(clip_view(app, track, clip, height));
+            blocks.push(clip_view(app, track, clip, height, colors));
         }
     }
     lane(
@@ -532,24 +453,21 @@ pub(super) fn sfx_lane(app: &App, row_layout: &TrackLayoutRow, scroll_top: f64) 
         blocks,
     )
 }
-
-/// The unified TEXT lane: captions (sky-cyan) and keystrokes (gold) share one lane,
-/// packed into sub-rows so overlapping blocks never obscure each other.
 pub(super) fn text_lane(app: &App, layout: &TrackLayout, scroll_top: f64) -> El {
     let p = palette();
     let project = app.store.project();
     let height = super::text_lane_height_for(project, layout);
     let top = layout.captions_top - scroll_top;
-    let label = row()
+    let label = hrow(6.0)
         .grow(1.0)
         .min_w(0.0)
-        .items_center()
-        .gap(6.0)
         .child(rune::icon(&icons::Captions, 12.0).color(p.accent_caption))
         .child(tile_label("TEXT"))
         .child(el().size(6.0, 6.0).radius(3.0).fill(p.accent_caption))
-        .child(el().size(6.0, 6.0).radius(3.0).fill(p.accent_keys))
-        .child(el().grow(1.0))
+        .children([
+            el().size(6.0, 6.0).radius(3.0).fill(p.accent_keys),
+            spacer(),
+        ])
         .child(
             lane_action(
                 "Add text at playhead",
@@ -561,45 +479,22 @@ pub(super) fn text_lane(app: &App, layout: &TrackLayout, scroll_top: f64) -> El 
         );
     let mut blocks = Vec::new();
     if !layout.captions_collapsed {
-        let spans = super::text_spans(project);
-        let (rows, row_count) = super::geometry::pack_text_rows(&spans);
         let range = app.timeline.visible_range();
-        for (index, caption) in project.captions.iter().enumerate() {
-            if !clip_intersects_range(caption.start, caption.end - caption.start, range) {
+        let (text_blocks, row_count) = super::text_blocks(project);
+        for (start, end, target, title, row) in text_blocks {
+            if !clip_intersects_range(start, end - start, range) {
                 continue;
             }
-            let rect = super::geometry::text_pill_rect(rows[index], row_count, height);
+            let colors = match &target {
+                SegmentRef::Caption(_) => caption_color(),
+                SegmentRef::Keystroke(_) => keys_color(),
+                SegmentRef::Zoom(_) => zoom_color(),
+                SegmentRef::Blur(_) => blur_color(),
+                SegmentRef::CameraFocus(_) => camera_focus_color(),
+            };
+            let rect = super::geometry::text_pill_rect(row, row_count, height);
             blocks.push(super::segment_view_at(
-                app,
-                &SegmentRef::Caption(caption.id.clone()),
-                caption.start,
-                caption.end,
-                caption.text.clone(),
-                crate::theme::caption_color(),
-                rect,
-            ));
-        }
-        let keystroke_offset = project.captions.len();
-        for (index, chip) in project
-            .keystrokes
-            .as_deref()
-            .unwrap_or_default()
-            .iter()
-            .enumerate()
-        {
-            if !clip_intersects_range(chip.start, chip.end - chip.start, range) {
-                continue;
-            }
-            let rect =
-                super::geometry::text_pill_rect(rows[keystroke_offset + index], row_count, height);
-            blocks.push(super::segment_view_at(
-                app,
-                &SegmentRef::Keystroke(chip.id.clone()),
-                chip.start,
-                chip.end,
-                keystroke_title(chip),
-                crate::theme::keys_color(),
-                rect,
+                app, &target, start, end, title, colors, rect,
             ));
         }
     }
@@ -612,94 +507,72 @@ pub(super) fn text_lane(app: &App, layout: &TrackLayout, scroll_top: f64) -> El 
         blocks,
     )
 }
-
-/// Anchored picker popover for the Effects and Captions `+` buttons.
 pub(super) fn add_menu_popover(app: &App) -> Option<El> {
+    type AddRow = (
+        &'static str,
+        &'static rune::text::Icon,
+        &'static str,
+        &'static str,
+        fn(&mut App),
+    );
     let menu = app.timeline.add_menu?;
-    let (anchor, content) = match menu {
+    let (anchor, rows): (&str, &[AddRow]) = match menu {
         LaneAddMenu::Effects => (
             "timeline/lane/effects/add",
-            col()
-                .gap(2.0)
-                .child(ui::menu_row(
-                    "timeline/add-menu/zoom".to_owned(),
-                    &icons::ZoomIn,
-                    "Add Zoom",
-                    "1.25×",
-                    "",
-                    false,
-                    |s: &mut App| {
-                        s.timeline.add_menu = None;
-                        super::add_zoom(s);
-                    },
-                ))
-                .child(ui::menu_row(
-                    "timeline/add-menu/blur".to_owned(),
-                    &icons::Eye,
-                    "Add Blur",
-                    "",
-                    "",
-                    false,
-                    |s: &mut App| {
-                        s.timeline.add_menu = None;
-                        super::add_blur(s);
-                    },
-                ))
-                .child(ui::menu_row(
-                    "timeline/add-menu/camera-focus".to_owned(),
+            &[
+                ("zoom", &icons::ZoomIn, "Add Zoom", "1.25×", super::add_zoom),
+                ("blur", &icons::Eye, "Add Blur", "", super::add_blur),
+                (
+                    "camera-focus",
                     &icons::Maximize,
                     "Add Camera Fullscreen",
                     "4.0s",
-                    "",
-                    false,
-                    |s: &mut App| {
-                        s.timeline.add_menu = None;
-                        super::add_camera_focus(s);
-                    },
-                )),
+                    super::add_camera_focus,
+                ),
+            ],
         ),
         LaneAddMenu::Text => (
             "timeline/lane/text/add",
-            col()
-                .gap(2.0)
-                .child(ui::menu_row(
-                    "timeline/add-menu/caption".to_owned(),
+            &[
+                (
+                    "caption",
                     &icons::Captions,
                     "Add caption",
                     "",
-                    "",
-                    false,
-                    |s: &mut App| {
-                        s.timeline.add_menu = None;
-                        super::add_caption(s);
-                    },
-                ))
-                .child(ui::menu_row(
-                    "timeline/add-menu/keystroke".to_owned(),
+                    super::add_caption,
+                ),
+                (
+                    "keystroke",
                     &icons::Keyboard,
                     "Add keystroke",
                     "",
-                    "",
-                    false,
-                    |s: &mut App| {
-                        s.timeline.add_menu = None;
-                        add_keystroke(s);
-                    },
-                ))
-                .child(ui::menu_row(
-                    "timeline/add-menu/generate-captions".to_owned(),
+                    add_keystroke,
+                ),
+                (
+                    "generate-captions",
                     &icons::Sparkles,
                     "Generate captions",
                     "Whisper",
-                    "",
-                    false,
-                    |s: &mut App| {
-                        s.timeline.add_menu = None;
-                        s.open_captions_dialog();
-                    },
-                )),
+                    |s: &mut App| s.open_captions_dialog(),
+                ),
+            ],
         ),
     };
+    let mut content = col().gap(2.0);
+    for &(slug, icon, label, hint, action) in rows {
+        content = content.child(ui::menu_row(
+            format!("timeline/add-menu/{slug}"),
+            icon,
+            label,
+            hint,
+            "",
+            false,
+            move |s: &mut App| {
+                s.timeline.add_menu = None;
+                action(s);
+            },
+        ));
+    }
     ui::popover(
         anchor,
         true,

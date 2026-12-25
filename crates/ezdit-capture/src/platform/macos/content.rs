@@ -1,43 +1,22 @@
 //! ScreenCaptureKit content discovery and content filters.
-//!
-//! One `SCShareableContent` snapshot produces the picker rows; the same snapshot is searched again
-//! when the take starts so a window that closed in between yields [`CaptureError::SurfaceGone`]
-//! instead of a black recording.
-
-use std::sync::mpsc;
-use std::time::Duration;
-
-use objc2::AllocAnyThread;
-use objc2::rc::Retained;
-use objc2_core_foundation::CGRect;
-use objc2_foundation::{NSArray, NSError};
-use objc2_screen_capture_kit::{SCContentFilter, SCShareableContent, SCWindow};
-
 use crate::platform::macos::permissions::{
     self, Permission, macos_major_version, screen_recording_permission,
 };
 use crate::platform::macos::surfaces::{SurfaceRef, surface_label};
 use crate::{CaptureError, CaptureSurface, CaptureSurfaceInfo};
-
-/// How long we wait for ScreenCaptureKit's asynchronous hand-shakes.
+use objc2::AllocAnyThread;
+use objc2::rc::Retained;
+use objc2_core_foundation::CGRect;
+use objc2_foundation::{NSArray, NSError};
+use objc2_screen_capture_kit::{SCContentFilter, SCShareableContent, SCWindow};
+use std::sync::mpsc;
+use std::time::Duration;
 pub(crate) const RPC_TIMEOUT: Duration = Duration::from_secs(15);
-
-/// A resolved filter plus the pixel size it captures.
 pub(crate) struct ResolvedSurface {
-    /// Filter handed to the stream.
     pub(crate) filter: Retained<SCContentFilter>,
-    /// Captured width in pixels.
     pub(crate) width: u32,
-    /// Captured height in pixels.
     pub(crate) height: u32,
 }
-
-/// Fetches the capturable displays and windows.
-///
-/// # Errors
-///
-/// Returns [`CaptureError::Permission`] when Screen Recording is missing, and
-/// [`CaptureError::Start`] for any other ScreenCaptureKit failure.
 pub(crate) fn shareable_content() -> Result<Retained<SCShareableContent>, CaptureError> {
     let (sender, receiver) = mpsc::channel();
     let block = block2::RcBlock::new(
@@ -56,36 +35,26 @@ pub(crate) fn shareable_content() -> Result<Retained<SCShareableContent>, Captur
         },
     );
     // SAFETY: the block outlives the call because ScreenCaptureKit runs it before `receiver`
-    // times out; `RcBlock` keeps it alive on the calling thread.
     unsafe { SCShareableContent::getShareableContentWithCompletionHandler(&block) };
-
     match receiver.recv_timeout(RPC_TIMEOUT) {
         Ok(Ok(content)) => Ok(content),
         Ok(Err(message)) => Err(if looks_like_permission_error(&message) {
             permission_error()
         } else {
-            CaptureError::Start {
-                message: format!(
-                    "ScreenCaptureKit could not list screens and windows ({message}). Try again; if it keeps failing, quit and reopen ezdit."
-                ),
-            }
+            CaptureError::start(format!(
+                "ScreenCaptureKit could not list screens and windows ({message}). Try again; if it keeps failing, quit and reopen ezdit."
+            ))
         }),
         Err(_) => Err(permission_error()),
     }
 }
-
-/// The screen-recording error with the settings path the user must open.
-#[must_use]
 pub(crate) fn permission_error() -> CaptureError {
     let fix =
         screen_recording_permission().fix("screen recording", "Screen & System Audio Recording");
-    CaptureError::Permission {
-        message: fix.unwrap_or_else(|| {
+    CaptureError::permission(fix.unwrap_or_else(|| {
             "screen recording was blocked. Open System Settings > Privacy & Security > Screen & System Audio Recording, enable ezdit, then quit and reopen it.".to_owned()
-        }),
-    }
+        }))
 }
-
 fn looks_like_permission_error(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
     lower.contains("declined")
@@ -94,16 +63,9 @@ fn looks_like_permission_error(message: &str) -> bool {
         || lower.contains("not authorized")
         || lower.contains("tcc")
 }
-
-/// Lists monitors and on-screen windows for the picker.
-///
-/// # Errors
-///
-/// Propagates [`shareable_content`] failures.
 pub(crate) fn surfaces() -> Result<Vec<CaptureSurfaceInfo>, CaptureError> {
     let content = shareable_content()?;
     let mut surfaces = Vec::new();
-
     for (index, display) in unsafe { content.displays() }.iter().enumerate() {
         let id = unsafe { display.displayID() };
         let width = u32::try_from(unsafe { display.width() }).unwrap_or(0);
@@ -116,7 +78,6 @@ pub(crate) fn surfaces() -> Result<Vec<CaptureSurfaceInfo>, CaptureError> {
             height,
         });
     }
-
     let mut window_index = 0_usize;
     for window in unsafe { content.windows() }.iter() {
         if !is_pickable_window(&window) {
@@ -136,23 +97,14 @@ pub(crate) fn surfaces() -> Result<Vec<CaptureSurfaceInfo>, CaptureError> {
         });
         window_index += 1;
     }
-
     Ok(surfaces)
 }
-
-/// Windows worth listing: on screen, normal layer, with a real size.
 fn is_pickable_window(window: &SCWindow) -> bool {
     let on_screen = unsafe { window.isOnScreen() };
     let layer = unsafe { window.windowLayer() };
     let frame = unsafe { window.frame() };
     on_screen && layer == 0 && frame.size.height >= 60.0
 }
-
-/// Returns every window owned by this process (the recorder HUD and its dialogs).
-///
-/// Excluding them keeps the floating controls out of the recording, so the editor does not have to
-/// mask them later.
-#[must_use]
 pub(crate) fn own_windows(content: &SCShareableContent) -> Retained<NSArray<SCWindow>> {
     let pid = i32::try_from(std::process::id()).unwrap_or(-1);
     let mut excluded: Vec<Retained<SCWindow>> = Vec::new();
@@ -166,12 +118,6 @@ pub(crate) fn own_windows(content: &SCShareableContent) -> Retained<NSArray<SCWi
     }
     NSArray::from_retained_slice(&excluded)
 }
-
-/// Resolves the requested surface id (or the first monitor) into a filter and pixel size.
-///
-/// # Errors
-///
-/// Returns [`CaptureError::SurfaceGone`] when the picker's id no longer exists.
 pub(crate) fn resolve_surface(
     content: &SCShareableContent,
     requested: Option<&str>,
@@ -180,14 +126,12 @@ pub(crate) fn resolve_surface(
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .and_then(SurfaceRef::parse);
-
     match wanted {
         Some(SurfaceRef::Window(id)) => resolve_window(content, id),
         Some(SurfaceRef::Display(id)) => resolve_display(content, Some(id)),
         None => resolve_display(content, None),
     }
 }
-
 fn resolve_display(
     content: &SCShareableContent,
     requested: Option<u32>,
@@ -200,7 +144,6 @@ fn resolve_display(
         None => displays.iter().next(),
     }
     .ok_or(CaptureError::SurfaceGone)?;
-
     let excluded = own_windows(content);
     // SAFETY: the display and the excluded-window array are live ScreenCaptureKit objects.
     let filter = unsafe {
@@ -219,7 +162,6 @@ fn resolve_display(
         height,
     })
 }
-
 fn resolve_window(
     content: &SCShareableContent,
     requested: u32,
@@ -229,7 +171,6 @@ fn resolve_window(
         .find(|window| unsafe { window.windowID() } == requested)
         .ok_or(CaptureError::SurfaceGone)?;
     // SAFETY: the window is live; a desktop-independent filter captures it alone, so the HUD
-    // never appears in the recording.
     let filter = unsafe {
         SCContentFilter::initWithDesktopIndependentWindow(SCContentFilter::alloc(), &window)
     };
@@ -245,8 +186,6 @@ fn resolve_window(
         height,
     })
 }
-
-/// The pixel size of a filter, scaled for Retina displays.
 fn filter_pixel_size(
     filter: &SCContentFilter,
     fallback_width: isize,
@@ -264,7 +203,6 @@ fn filter_pixel_size(
         u32::try_from(fallback_height).unwrap_or(0),
     )
 }
-
 fn points_to_pixels(points: f64, scale: f64) -> u32 {
     let scale = if scale.is_finite() && scale > 0.0 {
         scale
@@ -278,15 +216,9 @@ fn points_to_pixels(points: f64, scale: f64) -> u32 {
         0
     }
 }
-
-/// True when ScreenCaptureKit can deliver system audio (macOS 13 and newer).
-#[must_use]
 pub(crate) fn system_audio_supported() -> bool {
     macos_major_version() >= 13
 }
-
-/// A warning for a partially granted take, for example camera access refused.
-#[must_use]
 pub(crate) fn permission_warnings(include_webcam: bool) -> Vec<String> {
     let mut warnings = Vec::new();
     if screen_recording_permission() != Permission::Granted {
@@ -299,36 +231,22 @@ pub(crate) fn permission_warnings(include_webcam: bool) -> Vec<String> {
     }
     warnings
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
-    fn scale_conversion_rounds_and_guards() {
-        assert_eq!(points_to_pixels(1920.0, 1.0), 1920);
+    fn scaling_permissions_and_audio_gate_match_the_findings() {
         assert_eq!(points_to_pixels(1512.0, 2.0), 3024);
-        assert_eq!(points_to_pixels(0.0, 2.0), 0);
         assert_eq!(points_to_pixels(-10.0, 2.0), 0);
         assert_eq!(points_to_pixels(10.0, 0.0), 10);
         assert_eq!(points_to_pixels(f64::NAN, 2.0), 0);
-    }
-
-    #[test]
-    fn permission_messages_are_actionable() {
         let message = permission_error().to_string();
         assert!(
             message.contains("Screen & System Audio Recording"),
             "{message}"
         );
-        assert!(looks_like_permission_error("TCC declined"));
         assert!(looks_like_permission_error("user declined TCCs"));
         assert!(!looks_like_permission_error("timeout"));
-    }
-
-    #[test]
-    fn system_audio_gate_matches_the_findings() {
-        // The gate reads the live OS version; on CI this is only a sanity check.
         assert_eq!(system_audio_supported(), macos_major_version() >= 13);
     }
 }

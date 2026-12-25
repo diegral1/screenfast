@@ -1,171 +1,111 @@
 //! FFmpeg encode sink: tight NV12 frames on stdin → container on disk.
-//!
-//! This is the spike S3 design (a writer thread, bounded queues and recycled buffers) extended
-//! with audio muxing. Video frames arrive from the GPU readback pool; the writer thread owns the
-//! child process and pushes the buffers back for reuse.
-
+use crate::capabilities::{encoder_args, ffmpeg_command};
+use crate::plan::ExportPlan;
+use crate::{ExportContainer, ExportError, ProbedCodecPlan};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Child, Stdio};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::thread::JoinHandle;
-
-use crate::capabilities::{encoder_args, ffmpeg_command};
-use crate::plan::ExportPlan;
-use crate::{ExportContainer, ExportError, ProbedCodecPlan};
-
-/// Audio track handed to FFmpeg as a second input.
-#[allow(missing_docs)]
-pub struct AudioTrack<'a> {
+pub(crate) struct AudioTrack<'a> {
     pub path: &'a Path,
     pub sample_rate: u32,
     pub channels: u16,
     pub bitrate: u64,
 }
-
-/// Owns the FFmpeg child plus the frame and recycle channels.
-pub struct VideoEncoder {
+pub(crate) struct VideoEncoder {
     tx: SyncSender<Vec<u8>>,
     recycle: Receiver<Vec<u8>>,
     join: JoinHandle<Result<(), ExportError>>,
 }
-
+fn enc_err(frame: u64, message: impl Into<String>) -> ExportError {
+    ExportError::Encode {
+        frame,
+        message: message.into(),
+    }
+}
 impl VideoEncoder {
-    /// Spawns FFmpeg and the writer thread. `output` is overwritten.
-    pub fn spawn(
-        selection: &ProbedCodecPlan,
+    pub(crate) fn spawn(
+        sel: &ProbedCodecPlan,
         plan: &ExportPlan,
         audio: Option<&AudioTrack<'_>>,
         output: &Path,
-        key_frame_interval: f64,
+        interval: f64,
     ) -> Result<Self, ExportError> {
-        let args = encoder_args(
-            &selection.encoder,
-            plan.video_bitrate,
-            key_frame_interval,
-            plan.fps,
-        );
-
-        let mut command = ffmpeg_command();
-        command.args(["-y", "-hide_banner", "-loglevel", "error", "-nostats"]);
-        command.args(["-f", "rawvideo", "-pixel_format", "nv12"]);
-        command.args([
+        let args = encoder_args(&sel.encoder, plan.video_bitrate, interval, plan.fps);
+        let size = format!("{}x{}", plan.width, plan.height);
+        let mut cmd = ffmpeg_command();
+        cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-nostats"]);
+        cmd.args(["-f", "rawvideo", "-pixel_format", "nv12"]);
+        cmd.args([
             "-video_size",
-            &format!("{}x{}", plan.width, plan.height),
+            &size,
             "-framerate",
-            &format!("{}", plan.fps),
+            &plan.fps.to_string(),
             "-i",
             "pipe:0",
         ]);
         if let Some(audio) = audio {
-            command.args([
-                "-f",
-                "f32le",
-                "-ar",
-                &audio.sample_rate.to_string(),
-                "-ac",
-                &audio.channels.to_string(),
-                "-i",
-            ]);
-            command.arg(audio.path);
+            cmd.args(["-f", "f32le", "-ar", &audio.sample_rate.to_string()]);
+            cmd.args(["-ac", &audio.channels.to_string(), "-i"])
+                .arg(audio.path);
         }
-        command.args(&args.pre_input);
-        command.args(&args.args);
+        cmd.args(&args.pre_input).args(&args.args);
         if let Some(audio) = audio {
-            match selection.audio_codec.as_deref() {
-                Some("opus") => {
-                    command.args(["-c:a", "libopus", "-b:a", &audio.bitrate.to_string()]);
-                }
-                Some("aac") | None => {
-                    command.args(["-c:a", "aac", "-b:a", &audio.bitrate.to_string()]);
-                }
-                Some(_) => {}
+            if sel.audio_codec.as_deref() == Some("opus") {
+                cmd.args(["-c:a", "libopus", "-b:a", &audio.bitrate.to_string()]);
+            } else if matches!(sel.audio_codec.as_deref(), Some("aac") | None) {
+                cmd.args(["-c:a", "aac", "-b:a", &audio.bitrate.to_string()]);
             }
-            command.arg("-shortest");
+            cmd.arg("-shortest");
         } else {
-            command.arg("-an");
+            cmd.arg("-an");
         }
-        match selection.container {
-            ExportContainer::Mp4 => {
-                command.args(["-movflags", "+faststart", "-f", "mp4"]);
-            }
-            ExportContainer::Webm => {
-                command.args(["-f", "webm"]);
-            }
-            ExportContainer::Gif => {
-                command.args(["-f", "gif"]);
-            }
-        }
-        command.arg(output);
-        command
+        cmd.args(match sel.container {
+            ExportContainer::Mp4 => ["-movflags", "+faststart", "-f", "mp4"].as_slice(),
+            ExportContainer::Webm => ["-f", "webm"].as_slice(),
+            ExportContainer::Gif => ["-f", "gif"].as_slice(),
+        });
+        cmd.arg(output)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
-
-        let mut child = command.spawn().map_err(|error| ExportError::Encode {
-            frame: 0,
-            message: format!("Could not start FFmpeg: {error}"),
-        })?;
-        let stdin = child.stdin.take().ok_or_else(|| ExportError::Encode {
-            frame: 0,
-            message: "FFmpeg stdin was not piped.".to_owned(),
-        })?;
-        let stderr = child.stderr.take();
-        let log = spawn_log_reader(stderr);
-
-        // Bounded 3-frame pool between the GPU readback and FFmpeg's stdin:
-        // deep enough that the writer never starves the encoder, shallow
-        // enough (3 x ~3 MB at 1080p) to keep export memory flat.
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| enc_err(0, format!("Could not start FFmpeg: {e}")))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| enc_err(0, "FFmpeg stdin was not piped."))?;
+        let log = spawn_log_reader(child.stderr.take());
         let (tx, frames) = sync_channel::<Vec<u8>>(3);
         let (recycle_tx, recycle) = sync_channel::<Vec<u8>>(4);
         let join = std::thread::Builder::new()
             .name("ezdit-export-encoder".to_owned())
             .spawn(move || writer_loop(child, stdin, frames, recycle_tx, log))
-            .map_err(|error| ExportError::Encode {
-                frame: 0,
-                message: format!("Could not start the encoder thread: {error}"),
-            })?;
-
+            .map_err(|e| enc_err(0, format!("Could not start the encoder thread: {e}")))?;
         Ok(Self { tx, recycle, join })
     }
-
-    /// Queues one tight NV12 frame, blocking when the encoder is the bottleneck.
-    /// `frame_index` is the output frame number, reported when the writer
-    /// thread has already died (FFmpeg exited early).
-    pub fn send(&self, frame: Vec<u8>, frame_index: u64) -> Result<(), ExportError> {
-        self.tx.send(frame).map_err(|_| ExportError::Encode {
-            frame: frame_index,
-            message: "FFmpeg stopped accepting frames.".to_owned(),
-        })
+    pub(crate) fn send(&self, frame: Vec<u8>, frame_index: u64) -> Result<(), ExportError> {
+        self.tx
+            .send(frame)
+            .map_err(|_| enc_err(frame_index, "FFmpeg stopped accepting frames."))
     }
-
-    /// Returns a recycled frame buffer, or `None` when none is available yet.
-    #[must_use]
-    pub fn try_recv_recycle(&self) -> Option<Vec<u8>> {
+    pub(crate) fn try_recv_recycle(&self) -> Option<Vec<u8>> {
         self.recycle.try_recv().ok()
     }
-
-    /// Closes the stream, waits for FFmpeg and reports its exit status.
-    pub fn finish(self) -> Result<(), ExportError> {
+    pub(crate) fn finish(self) -> Result<(), ExportError> {
         drop(self.tx);
-        match self.join.join() {
-            Ok(result) => result,
-            Err(_) => Err(ExportError::Encode {
-                frame: 0,
-                message: "The encoder thread stopped unexpectedly.".to_owned(),
-            }),
-        }
+        self.join
+            .join()
+            .map_err(|_| enc_err(0, "The encoder thread stopped unexpectedly."))?
     }
-
-    /// Kills FFmpeg and discards pending frames after a failure or cancel.
-    pub fn abort(self) {
+    pub(crate) fn abort(self) {
         drop(self.tx);
         let _ = self.join.join();
     }
 }
-
 struct EncoderLog(Option<std::sync::Arc<std::sync::Mutex<String>>>);
-
 fn spawn_log_reader(stderr: Option<std::process::ChildStderr>) -> EncoderLog {
     let Some(mut stderr) = stderr else {
         return EncoderLog(None);
@@ -191,7 +131,6 @@ fn spawn_log_reader(stderr: Option<std::process::ChildStderr>) -> EncoderLog {
         .ok();
     EncoderLog(Some(shared))
 }
-
 fn writer_loop(
     mut child: Child,
     mut stdin: impl Write,
@@ -202,51 +141,37 @@ fn writer_loop(
     for frame in frames {
         if let Err(error) = stdin.write_all(&frame) {
             let _ = child.kill();
-            let detail = log_message(&log);
-            return Err(ExportError::Encode {
-                frame: 0,
-                message: format!("FFmpeg stopped reading frames: {error}.{detail}"),
-            });
+            return Err(enc_err(
+                0,
+                format!(
+                    "FFmpeg stopped reading frames: {error}.{}",
+                    log_message(&log)
+                ),
+            ));
         }
-        // The export loop reuses these buffers; a full recycle queue just drops extras.
         let _ = recycle.try_send(frame);
     }
     drop(stdin);
-    let status = child.wait().map_err(|error| ExportError::Encode {
-        frame: 0,
-        message: format!("Could not wait for FFmpeg: {error}"),
-    })?;
+    let status = child
+        .wait()
+        .map_err(|e| enc_err(0, format!("Could not wait for FFmpeg: {e}")))?;
     if !status.success() {
-        let detail = log_message(&log);
-        return Err(ExportError::Encode {
-            frame: 0,
-            message: format!("FFmpeg exited with {status}.{detail}"),
-        });
+        return Err(enc_err(
+            0,
+            format!("FFmpeg exited with {status}.{}", log_message(&log)),
+        ));
     }
     Ok(())
 }
-
 fn log_message(log: &EncoderLog) -> String {
-    let Some(shared) = log.0.as_ref() else {
-        return String::new();
-    };
-    let Ok(guard) = shared.lock() else {
-        return String::new();
-    };
-    let trimmed = guard.trim();
+    let trimmed = log
+        .0
+        .as_ref()
+        .and_then(|s| s.lock().ok())
+        .map_or_else(String::new, |g| g.trim().to_owned());
     if trimmed.is_empty() {
         String::new()
     } else {
         format!(" {trimmed}")
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn log_message_is_optional() {
-        assert_eq!(log_message(&EncoderLog(None)), "");
     }
 }

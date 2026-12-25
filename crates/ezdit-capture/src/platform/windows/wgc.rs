@@ -1,19 +1,6 @@
 //! Windows Graphics Capture source for monitors and windows.
-//!
-//! WGC hands us a D3D11 texture on the GPU; we copy it into a staging texture, map it once and
-//! hand the CPU a tightly packed RGBA buffer. A production recorder can later share the texture
-//! with the hardware encoder, but the readback is what makes the 60 fps session work with the
-//! portable encoder seam.
-//!
-//! The frame pool is created free-threaded so the capture loop owns it outright; no UI dispatcher
-//! or message loop is required. The cursor is disabled in the capture because the editor draws its
-//! own cursor from telemetry.
-//!
-//! WinRT on a worker thread needs an explicit apartment: `run` initialises the
-//! capture thread with `RoInitialize(RO_INIT_MULTITHREADED)`, and the system
-//! picker runs on its own STA thread (see [`pick_item_blocking`]).
-
-use super::protocol::{CaptureTarget, bgra_to_rgba};
+use super::protocol::CaptureTarget;
+use crate::platform::pixel::swap_rb_in_place;
 use crate::{CaptureError, CapturedFrame};
 use windows::Foundation::AsyncStatus;
 use windows::Graphics::Capture::{
@@ -47,29 +34,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
     TranslateMessage, UnregisterClassW, WINDOW_EX_STYLE, WM_QUIT, WNDCLASSW, WS_OVERLAPPED,
 };
 use windows::core::{Interface, PCWSTR};
-
-/// A one-pixel readback of the captured surface, in RGBA8.
 pub(crate) struct Frame {
-    /// QPC timestamp in seconds.
     pub pts_secs: f64,
-    /// Frame width in pixels.
     pub width: u32,
-    /// Frame height in pixels.
     pub height: u32,
-    /// `width * height * 4` bytes of RGBA8.
     pub rgba: Vec<u8>,
 }
-
-/// What the capture loop should record: an explicit monitor/window target, or
-/// the item the user picked in the system picker dialog.
 pub(crate) enum CaptureSource {
-    /// Resolve a `display:<index>` / `window:<hex>` id via interop.
     Target(CaptureTarget),
-    /// The `GraphicsCaptureItem` returned by `GraphicsCapturePicker`.
     Item(GraphicsCaptureItem),
 }
-
-/// An open capture session for one monitor or window.
 pub(crate) struct ScreenCapture {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
@@ -78,9 +52,7 @@ pub(crate) struct ScreenCapture {
     staging: Option<ID3D11Texture2D>,
     staging_size: (u32, u32),
 }
-
 impl ScreenCapture {
-    /// Opens a WGC session for the selected target.
     pub(crate) fn open(source: CaptureSource) -> Result<Self, CaptureError> {
         let device = create_device()?;
         // SAFETY: `device` is a live D3D11 device.
@@ -96,7 +68,6 @@ impl ScreenCapture {
         let direct3d: IDirect3DDevice = inspectable
             .cast()
             .map_err(|error| win("cast(IDirect3DDevice)", error))?;
-
         let item = match source {
             CaptureSource::Target(target) => capture_item(target)?,
             CaptureSource::Item(item) => item,
@@ -117,8 +88,6 @@ impl ScreenCapture {
         let session = pool
             .CreateCaptureSession(&item)
             .map_err(|error| win("CreateCaptureSession", error))?;
-        // We render our own cursor from telemetry, so the system cursor must stay out of the
-        // picture. The border is cosmetic and Windows 11 only; a failure is not fatal.
         if let Err(error) = session.SetIsCursorCaptureEnabled(false) {
             tracing::debug!("WGC cursor setting is not available: {error}");
         }
@@ -138,11 +107,6 @@ impl ScreenCapture {
             staging_size: (0, 0),
         })
     }
-
-    /// Pulls the next frame when WGC has one ready.
-    ///
-    /// WGC reports "no frame yet" as an error from `TryGetNextFrame`; the caller polls us, so that
-    /// case is `Ok(None)`.
     pub(crate) fn try_next_frame(&mut self) -> Result<Option<Frame>, CaptureError> {
         let frame = match self.pool.TryGetNextFrame() {
             Ok(frame) => frame,
@@ -163,7 +127,6 @@ impl ScreenCapture {
             .cast()
             .map_err(|error| win("cast(IDirect3DDxgiInterfaceAccess)", error))?;
         // SAFETY: WGC frame surfaces expose their backing `ID3D11Texture2D` through
-        // `IDirect3DDxgiInterfaceAccess::GetInterface`.
         let texture: ID3D11Texture2D = unsafe { access.GetInterface() }.map_err(|error| {
             win(
                 "IDirect3DDxgiInterfaceAccess::GetInterface(ID3D11Texture2D)",
@@ -174,7 +137,6 @@ impl ScreenCapture {
         let _ = frame.Close();
         readback.map(Some)
     }
-
     fn read_back(
         &mut self,
         texture: &ID3D11Texture2D,
@@ -228,7 +190,7 @@ impl ScreenCapture {
         }
         // SAFETY: unmapping the resource that was just mapped; the result is a no-op.
         unsafe { self.context.Unmap(staging, 0) };
-        bgra_to_rgba(&mut rgba);
+        swap_rb_in_place(&mut rgba);
         Ok(Frame {
             pts_secs,
             width,
@@ -237,22 +199,12 @@ impl ScreenCapture {
         })
     }
 }
-
 impl Drop for ScreenCapture {
     fn drop(&mut self) {
         let _ = self.session.Close();
         let _ = self.pool.Close();
     }
 }
-
-/// Resolves an explicit target with the Win32 interop factory.
-///
-/// `DisplayServices::FindAll()` / `TryCreateFromDisplayId` need packaged-app
-/// activation (`CLASS_NOT_REGISTERED` unpackaged), so monitors come from
-/// `EnumDisplayMonitors` and are turned into capture items through
-/// `IGraphicsCaptureItemInterop::CreateForMonitor` / `CreateForWindow`, which
-/// work in every unpackaged Win32 process. Must run on a thread that has
-/// called `RoInitialize` (the `ezdit-wgc` thread does, in [`run`]).
 fn capture_item(target: CaptureTarget) -> Result<GraphicsCaptureItem, CaptureError> {
     let interop = capture_interop()?;
     match target {
@@ -265,7 +217,6 @@ fn capture_item(target: CaptureTarget) -> Result<GraphicsCaptureItem, CaptureErr
                 ))
             })?;
             // SAFETY: `monitor` came from EnumDisplayMonitors on this call and
-            // is still attached; the factory returns a live capture item.
             let item: GraphicsCaptureItem = unsafe { interop.CreateForMonitor(monitor) }
                 .map_err(|error| win("IGraphicsCaptureItemInterop::CreateForMonitor", error))?;
             Ok(item)
@@ -273,35 +224,26 @@ fn capture_item(target: CaptureTarget) -> Result<GraphicsCaptureItem, CaptureErr
         CaptureTarget::Window(handle) => {
             let hwnd = HWND(handle as *mut core::ffi::c_void);
             // SAFETY: `handle` is the HWND encoded in the `window:<hex>` id;
-            // CreateForWindow fails cleanly if it no longer names a window.
             let item: GraphicsCaptureItem = unsafe { interop.CreateForWindow(hwnd) }
                 .map_err(|error| win("IGraphicsCaptureItemInterop::CreateForWindow", error))?;
             Ok(item)
         }
     }
 }
-
 fn capture_interop() -> Result<IGraphicsCaptureItemInterop, CaptureError> {
     windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
         .map_err(|error| win("factory<GraphicsCaptureItem>", error))
 }
-
-/// Creates a D3D11 device, falling back to the WARP software rasterizer when
-/// there is no usable GPU (VMs without passthrough report no hardware device).
 fn create_device() -> Result<ID3D11Device, CaptureError> {
     match try_create_device(D3D_DRIVER_TYPE_HARDWARE) {
         Ok(device) => Ok(device),
         Err(error) => {
-            tracing::warn!(
-                %error,
-                "hardware D3D11 device unavailable; falling back to the WARP software rasterizer"
-            );
+            tracing::warn!( %error, "hardware D3D11 device unavailable; falling back to the WARP software rasterizer" );
             try_create_device(D3D_DRIVER_TYPE_WARP)
                 .map_err(|warp_error| win("D3D11CreateDevice(WARP)", warp_error))
         }
     }
 }
-
 fn try_create_device(driver_type: D3D_DRIVER_TYPE) -> Result<ID3D11Device, windows::core::Error> {
     let mut device: Option<ID3D11Device> = None;
     let mut context: Option<ID3D11DeviceContext> = None;
@@ -321,7 +263,6 @@ fn try_create_device(driver_type: D3D_DRIVER_TYPE) -> Result<ID3D11Device, windo
     }?;
     device.ok_or_else(windows::core::Error::empty)
 }
-
 fn staging_desc(width: u32, height: u32) -> D3D11_TEXTURE2D_DESC {
     D3D11_TEXTURE2D_DESC {
         Width: width,
@@ -339,21 +280,16 @@ fn staging_desc(width: u32, height: u32) -> D3D11_TEXTURE2D_DESC {
         MiscFlags: 0,
     }
 }
-
-/// Captures frames until the stop flag is raised.
 pub(crate) fn run(
     source: CaptureSource,
     frame_rate: f64,
     origin_qpc: f64,
-    sink: crate::platform_windows::SharedSink,
+    sink: crate::platform::common::SharedSink,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ready: std::sync::mpsc::Sender<Result<(), CaptureError>>,
 ) {
     use std::sync::atomic::Ordering;
     use std::time::Duration;
-
-    // Without an apartment, every WinRT call below fails with
-    // CO_E_NOTINITIALIZED. Hold the guard for the whole capture lifetime.
     let _runtime = match RoGuard::init(RO_INIT_MULTITHREADED) {
         Ok(guard) => guard,
         Err(error) => {
@@ -382,7 +318,7 @@ pub(crate) fn run(
                     continue;
                 }
                 last_sent = frame.pts_secs;
-                crate::platform_windows::deliver(
+                crate::platform::common::deliver(
                     &sink,
                     CapturedFrame {
                         timestamp: (frame.pts_secs - origin_qpc).max(0.0),
@@ -402,25 +338,15 @@ pub(crate) fn run(
     }
     tracing::info!("WGC capture stopped ({skipped} frames paced out)");
 }
-
-// ---------------------------------------------------------------------------
-// System picker (`GraphicsCapturePicker`) on a dedicated STA thread
-// ---------------------------------------------------------------------------
-
-/// RAII guard for `RoInitialize` / `RoUninitialize` on the current thread.
 struct RoGuard {
     owns: bool,
 }
-
 impl RoGuard {
     fn init(apartment: RO_INIT_TYPE) -> Result<Self, CaptureError> {
         // SAFETY: RoInitialize takes no pointer arguments; the caller keeps
-        // the guard alive for exactly the period the thread uses WinRT.
         match unsafe { RoInitialize(apartment) } {
             Ok(()) => Ok(Self { owns: true }),
             Err(error) if error.code() == RPC_E_CHANGED_MODE => {
-                // The thread already runs in the other apartment model; COM
-                // is usable, but this guard must not uninitialise it.
                 tracing::warn!(
                     %error,
                     "Windows runtime already initialised in a different apartment mode"
@@ -433,24 +359,14 @@ impl RoGuard {
         }
     }
 }
-
 impl Drop for RoGuard {
     fn drop(&mut self) {
         if self.owns {
             // SAFETY: this thread initialised the runtime in `init` and has
-            // not uninitialised it since.
             unsafe { RoUninitialize() };
         }
     }
 }
-
-/// Shows the native Windows screen/window picker and returns the chosen item.
-///
-/// Runs entirely on a spawned STA thread with its own message pump, so the
-/// caller's thread (and the UI) are never blocked by the dialog's pumping,
-/// and the dialog itself stays responsive because its thread dispatches
-/// messages while waiting. Returns [`CaptureError::Cancelled`] when the user
-/// dismisses the dialog.
 pub(crate) fn pick_item_blocking() -> Result<GraphicsCaptureItem, CaptureError> {
     let (result_tx, result_rx) = std::sync::mpsc::channel();
     let picker_thread = std::thread::Builder::new()
@@ -473,7 +389,6 @@ pub(crate) fn pick_item_blocking() -> Result<GraphicsCaptureItem, CaptureError> 
     let _ = picker_thread.join();
     result
 }
-
 fn pick_item_on_picker_thread() -> Result<GraphicsCaptureItem, CaptureError> {
     let _runtime = RoGuard::init(RO_INIT_SINGLETHREADED)?;
     let picker =
@@ -481,12 +396,7 @@ fn pick_item_on_picker_thread() -> Result<GraphicsCaptureItem, CaptureError> {
     let initialize_with_window: IInitializeWithWindow = picker
         .cast()
         .map_err(|error| win("GraphicsCapturePicker::cast(IInitializeWithWindow)", error))?;
-
-    // The picker dialog needs an owner window on this thread. Prefer the
-    // application's foreground window; fall back to a hidden helper window
-    // owned by this thread when nothing is in the foreground.
     // SAFETY: GetForegroundWindow only reads a handle; it is used solely as
-    // the picker owner, never dereferenced.
     let foreground = unsafe { GetForegroundWindow() };
     let mut helper_window: Option<HelperWindow> = None;
     let owner = if foreground.is_invalid() {
@@ -498,24 +408,16 @@ fn pick_item_on_picker_thread() -> Result<GraphicsCaptureItem, CaptureError> {
         foreground
     };
     // SAFETY: `owner` is a live HWND for the whole pick (the helper window is
-    // destroyed only after `helper_window` drops below, after the wait).
     unsafe { initialize_with_window.Initialize(owner) }
         .map_err(|error| win("IInitializeWithWindow::Initialize", error))?;
-
     let operation = picker
         .PickSingleItemAsync()
         .map_err(|error| win("GraphicsCapturePicker::PickSingleItemAsync", error))?;
-
-    // Pump this thread's messages until the operation completes: the dialog
-    // is a real window on this thread and the async completion is marshalled
-    // through the STA, so starving the queue would freeze the dialog.
     let picked = loop {
         pump_thread_messages();
         match operation.Status() {
             Ok(AsyncStatus::Completed) => {
                 break match operation.GetResults() {
-                    // A dismissed dialog completes with a null item, which
-                    // the bindings surface as an empty error.
                     Ok(item) => Ok(item),
                     Err(error) => {
                         tracing::debug!(%error, "capture picker returned no item (user cancelled)");
@@ -540,22 +442,17 @@ fn pick_item_on_picker_thread() -> Result<GraphicsCaptureItem, CaptureError> {
             Err(error) => break Err(win("IAsyncOperation::Status", error)),
         }
         // SAFETY: QS_ALLINPUT waits on this thread's queue with no handles;
-        // it wakes early for input/completion messages, then we re-poll.
         unsafe {
             MsgWaitForMultipleObjects(None, false, 50, QS_ALLINPUT);
         }
     };
-    // Destroy the helper window (if any) on this thread before uninitialising.
     drop(helper_window);
     picked
 }
-
-/// Dispatches every message currently queued on this thread.
 fn pump_thread_messages() {
     loop {
         let mut message = MSG::default();
         // SAFETY: `message` is a valid out-parameter; `None` reads this
-        // thread's own queue, removing each message for dispatch below.
         let has_message = unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) };
         if !has_message.as_bool() || message.message == WM_QUIT {
             break;
@@ -567,20 +464,15 @@ fn pump_thread_messages() {
         }
     }
 }
-
-/// A hidden top-level window owned by the picker thread, used as the picker
-/// dialog's owner when the app has no foreground window.
 struct HelperWindow {
     hwnd: HWND,
     registered_class: bool,
     instance: HINSTANCE,
 }
-
 impl HelperWindow {
     fn create() -> Result<Self, CaptureError> {
         let class_name = helper_class_name();
         // SAFETY: a null module name asks for the current module, whose handle
-        // is then only used as the window-class instance.
         let module = unsafe { GetModuleHandleW(PCWSTR::null()) }
             .map_err(|error| win("GetModuleHandleW", error))?;
         let instance = HINSTANCE(module.0);
@@ -594,12 +486,9 @@ impl HelperWindow {
         let atom = unsafe { RegisterClassW(&window_class) };
         let registered_class = atom != 0;
         if !registered_class {
-            // Most likely ERROR_CLASS_ALREADY_EXISTS from an earlier pick in
-            // this process; CreateWindowExW below is the real test.
             tracing::debug!("picker helper window class was already registered");
         }
         // SAFETY: all handles are optional/owned here, the style constants are
-        // valid, and the (invisible, unshown) window needs no parent or menu.
         let hwnd = unsafe {
             CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
@@ -624,7 +513,6 @@ impl HelperWindow {
         })
     }
 }
-
 impl Drop for HelperWindow {
     fn drop(&mut self) {
         if !self.hwnd.is_invalid() {
@@ -637,11 +525,9 @@ impl Drop for HelperWindow {
         }
     }
 }
-
 fn helper_class_name() -> PCWSTR {
     windows::core::w!("ScreenFastCapturePickerWindow")
 }
-
 unsafe extern "system" fn picker_window_proc(
     hwnd: HWND,
     message: u32,
@@ -649,17 +535,12 @@ unsafe extern "system" fn picker_window_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     // SAFETY: forwarding unhandled messages to the default procedure is the
-    // documented contract for a window procedure.
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }
-
 fn win(call: &'static str, error: windows::core::Error) -> CaptureError {
     tracing::debug!(call, %error, "Windows call failed");
     start(format!("the capture API failed in {call}: {error}"))
 }
-
 fn start(message: impl Into<String>) -> CaptureError {
-    CaptureError::Start {
-        message: message.into(),
-    }
+    CaptureError::start(message.into())
 }

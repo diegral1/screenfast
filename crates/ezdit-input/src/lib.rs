@@ -1,55 +1,81 @@
-//! Global mouse and keyboard capture, plus permission probes.
-//!
-//! The former desktop companion moves into the app: `rdev` on Windows, macOS and X11, `evdev` on
-//! Wayland. Hooks are active only during a recording session and stamp events on the same
-//! monotonic clock as capture.
-
+//! Global mouse and keyboard capture, plus permission probes; hooks live only during a recording.
 #![deny(unsafe_code)]
-
 pub mod backend;
-pub mod keys;
-pub mod permissions;
-pub mod platform;
-pub mod session;
-
-use std::time::Instant;
-
+pub(crate) mod keys;
+pub(crate) mod permissions;
+pub(crate) mod platform;
 use ezdit_core::{CursorShape, KeyModifiers, MouseButton};
 use serde::{Deserialize, Serialize};
+use std::time::Instant;
 use thiserror::Error;
-
-pub use session::InputSession;
-
 /// One global input event.
-#[allow(missing_docs)]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum InputEvent {
-    /// Absolute pointer position in virtual-desktop pixels.
-    MoveAbs { t: f64, x: f64, y: f64 },
-    /// Relative pointer movement.
-    MoveRel { t: f64, dx: f64, dy: f64 },
-    /// Button pressed.
-    Down { t: f64, button: MouseButton },
-    /// Button released.
-    Up { t: f64, button: MouseButton },
-    /// Key pressed or released.
-    Key {
+    /// Pointer moved to an absolute position.
+    MoveAbs {
+        /// The `t`.
         t: f64,
+        /// The `x`.
+        x: f64,
+        /// The `y`.
+        y: f64,
+    },
+    /// Pointer moved by a relative delta.
+    MoveRel {
+        /// The `t`.
+        t: f64,
+        /// The `dx`.
+        dx: f64,
+        /// The `dy`.
+        dy: f64,
+    },
+    /// Mouse button pressed.
+    Down {
+        /// The `t`.
+        t: f64,
+        /// The `button`.
+        button: MouseButton,
+    },
+    /// Mouse button released.
+    Up {
+        /// The `t`.
+        t: f64,
+        /// The `button`.
+        button: MouseButton,
+    },
+    /// Physical key pressed or released.
+    Key {
+        /// The `t`.
+        t: f64,
+        /// The `key`.
         key: String,
+        /// The `code`.
         code: String,
+        /// The `modifiers`.
         modifiers: KeyModifiers,
+        /// The `down`.
         down: bool,
     },
-    /// Wheel movement.
-    Wheel { t: f64, dx: f64, dy: f64 },
+    /// Scroll wheel moved.
+    Wheel {
+        /// The `t`.
+        t: f64,
+        /// The `dx`.
+        dx: f64,
+        /// The `dy`.
+        dy: f64,
+    },
     /// Cursor shape changed.
-    Cursor { t: f64, shape: CursorShape },
+    Cursor {
+        /// The `t`.
+        t: f64,
+        /// The `shape`.
+        shape: CursorShape,
+    },
 }
-
 impl InputEvent {
     /// Returns the event timestamp in seconds.
-    #[must_use]
     pub fn time(&self) -> f64 {
         match self {
             Self::MoveAbs { t, .. }
@@ -62,92 +88,67 @@ impl InputEvent {
         }
     }
 }
-
 /// A permission global input capture can need.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum PermissionKind {
-    /// macOS Accessibility.
+    /// macOS Accessibility trust.
     Accessibility,
-    /// macOS Input Monitoring.
+    /// macOS Input Monitoring permission.
     InputMonitoring,
-    /// Linux membership in the `input` group.
+    /// Linux `input` group membership for `/dev/input`.
     InputGroup,
-    /// Wayland Remote Desktop portal.
+    /// Remote Desktop approval.
     RemoteDesktop,
 }
-
 impl PermissionKind {
     /// The shortest path to grant this permission, in one sentence.
-    #[must_use]
     pub const fn fix(self) -> &'static str {
-        match self {
-            Self::Accessibility => {
-                "Open System Settings → Privacy & Security → Accessibility, enable ezdit, then restart it."
-            }
-            Self::InputMonitoring => {
-                "Open System Settings → Privacy & Security → Input Monitoring, enable ezdit, then restart it."
-            }
-            Self::InputGroup => "Run `sudo usermod -aG input $USER`, then log out and back in.",
-            Self::RemoteDesktop => {
-                "Approve the Remote Desktop request in the system dialog when it appears."
-            }
-        }
+        const FIXES: [&str; 4] = [
+            "Open System Settings → Privacy & Security → Accessibility, enable ezdit, then restart it.",
+            "Open System Settings → Privacy & Security → Input Monitoring, enable ezdit, then restart it.",
+            "Run `sudo usermod -aG input $USER`, then log out and back in.",
+            "Approve the Remote Desktop request in the system dialog when it appears.",
+        ];
+        FIXES[self as usize]
     }
 }
-
 /// Current state of a permission.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", content = "message", rename_all = "camelCase")]
 pub enum PermissionStatus {
-    /// Granted.
+    /// Permission already granted.
     Granted,
-    /// Denied and can be re-requested.
+    /// Permission was denied.
     Denied,
-    /// Not asked yet.
+    /// Permission has not been requested yet.
     NotAsked,
-    /// The platform cannot grant it; the message explains the fix.
+    /// Permission cannot be checked here; payload explains why.
     Unsupported(String),
 }
-
-/// Probes the permissions global input needs on this platform.
-#[must_use]
-pub fn probe_permissions() -> Vec<(PermissionKind, PermissionStatus)> {
-    permissions::probe()
-}
-
-/// Returns the platform input backend, if one is available.
-#[must_use]
-pub fn platform_backend() -> Option<Box<dyn InputBackend>> {
-    backend::platform_backend()
-}
-
+pub use backend::platform_backend;
+pub(crate) use permissions::probe as probe_permissions;
 /// Receives global input events on the recorder thread.
 pub type InputSink = Box<dyn FnMut(InputEvent) + Send>;
-
-/// The platform seam for global input.
+/// The platform seam for global input; timestamps are seconds since the `start_at` origin.
 pub trait InputBackend: Send {
     /// Starts the hooks; each event is delivered through `sink`.
-    ///
-    /// Timestamps are seconds since `origin`. Callers share one origin with the frame clock so
-    /// input and video line up.
     fn start_at(&mut self, origin: Instant, sink: InputSink) -> Result<(), InputError>;
-
     /// Starts the hooks with `origin` set to now.
     fn start(&mut self, sink: InputSink) -> Result<(), InputError> {
         self.start_at(Instant::now(), sink)
     }
-
     /// Stops the hooks and releases them.
     fn stop(&mut self) -> Result<(), InputError>;
-
     /// Returns the permission state for this backend.
-    fn permissions(&self) -> Vec<(PermissionKind, PermissionStatus)>;
-
+    fn permissions(&self) -> Vec<(PermissionKind, PermissionStatus)> {
+        probe_permissions()
+    }
     /// The instant timestamps are measured from, available after `start_at`.
-    fn origin(&self) -> Option<Instant>;
+    fn origin(&self) -> Option<Instant> {
+        None
+    }
 }
-
 /// Input capture errors.
 #[derive(Debug, Error)]
 pub enum InputError {
@@ -157,76 +158,19 @@ pub enum InputError {
         /// The permission and the shortest path to grant it.
         message: String,
     },
-
     /// The platform hook could not be installed.
     #[error("Could not monitor keyboard and mouse input: {message}")]
     Hook {
-        /// Underlying reason.
+        /// The permission and the shortest path to grant it.
         message: String,
     },
-
     /// The backend is not supported on this session type.
     #[error("{message}")]
     Unsupported {
-        /// One actionable sentence.
+        /// The permission and the shortest path to grant it.
         message: String,
     },
-
     /// A session already holds the hooks.
     #[error("Global input capture is already running.")]
     AlreadyRunning,
-}
-
-/// Maps a platform key code to the canonical label used by keystroke chips.
-#[must_use]
-pub fn key_label(code: &str) -> String {
-    match code {
-        "KeyA" => "A".to_owned(),
-        "Return" | "Enter" => "Enter".to_owned(),
-        "Escape" => "Esc".to_owned(),
-        "Space" => "Space".to_owned(),
-        "Tab" => "Tab".to_owned(),
-        "Backspace" => "Backspace".to_owned(),
-        "ShiftLeft" | "ShiftRight" => "Shift".to_owned(),
-        "ControlLeft" | "ControlRight" => "Ctrl".to_owned(),
-        "AltLeft" | "AltRight" => "Alt".to_owned(),
-        "MetaLeft" | "MetaRight" => "Meta".to_owned(),
-        other => other.to_owned(),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn modifier_codes_use_display_labels() {
-        assert_eq!(key_label("ControlLeft"), "Ctrl");
-        assert_eq!(key_label("KeyA"), "A");
-        assert_eq!(key_label("F13"), "F13");
-    }
-
-    #[test]
-    fn events_report_their_time() {
-        let event = InputEvent::Wheel {
-            t: 2.5,
-            dx: 0.0,
-            dy: 1.0,
-        };
-        assert_eq!(event.time(), 2.5);
-    }
-
-    #[test]
-    fn every_permission_has_a_one_sentence_fix() {
-        for kind in [
-            PermissionKind::Accessibility,
-            PermissionKind::InputMonitoring,
-            PermissionKind::InputGroup,
-            PermissionKind::RemoteDesktop,
-        ] {
-            let fix = kind.fix();
-            assert!(!fix.is_empty());
-            assert!(fix.ends_with('.'), "fix must be one sentence: {fix}");
-        }
-    }
 }

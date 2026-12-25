@@ -1,48 +1,47 @@
-//! Keystroke cards: general overlay style and the selected chip's editor.
-
-use ezdit_model::{KeystrokeChip, KeystrokePosition, KeystrokeStylePatch};
-use rune::edit::TextEdit;
-use rune::tok::TextStyle;
-use rune::{El, col, el, row};
-
 use super::super::pure;
 use super::super::{Host, Section, widgets};
-
-/// Accessible names for the global 9-point grid, in [`KeystrokePosition::ALL9`] order.
-const ANCHOR_LABELS: [&str; 9] = [
-    "Top left",
-    "Top centre",
-    "Top right",
-    "Middle left",
-    "Centre",
-    "Middle right",
-    "Bottom left",
-    "Bottom centre",
-    "Bottom right",
-];
-
-fn active_keystroke<S: Host>(state: &S) -> Option<KeystrokeChip> {
+use crate::ui::section_label;
+use ezdit_model::{KeystrokeChip, KeystrokePosition, KeystrokeStylePatch};
+use rune::{El, edit::TextEdit};
+fn pct_handler<S: Host>(
+    label: &'static str,
+    apply: fn(&mut KeystrokeStylePatch, f64),
+) -> impl Fn(&mut S, f64) + 'static {
+    move |s, value| {
+        let mut patch = KeystrokeStylePatch::default();
+        apply(&mut patch, value);
+        s.edit_keystroke_style(label, patch);
+    }
+}
+fn raw_handler<S: Host>(
+    label: &'static str,
+    apply: fn(&mut KeystrokeStylePatch, f64),
+) -> impl Fn(&mut S, f32) + 'static {
+    move |s, value| {
+        let mut patch = KeystrokeStylePatch::default();
+        apply(&mut patch, f64::from(value));
+        s.edit_keystroke_style(label, patch);
+    }
+}
+fn active_keystroke<S: Host>(state: &S) -> Option<&KeystrokeChip> {
     let blocks = state.project().keystrokes.as_deref().unwrap_or_default();
     let selected = state.ui().selected_keystroke.as_ref();
     blocks
         .iter()
         .find(|block| selected == Some(&block.id))
         .or_else(|| blocks.first())
-        .cloned()
 }
-
 fn edit_keystroke_text<S: Host>(state: &mut S) -> &mut TextEdit {
-    if let Some(active) = active_keystroke(state)
-        && state.ui().keystroke_edit_id.as_ref() != Some(&active.id)
+    if let Some((id, text)) = active_keystroke(state).map(|c| (c.id.clone(), c.text.clone()))
+        && state.ui().keystroke_edit_id.as_ref() != Some(&id)
     {
-        state.ui_mut().keystroke_edit = TextEdit::new(&active.text);
-        state.ui_mut().keystroke_edit_id = Some(active.id);
+        state.ui_mut().keystroke_edit = TextEdit::new(&text);
+        state.ui_mut().keystroke_edit_id = Some(id);
     }
     &mut state.ui_mut().keystroke_edit
 }
-
 fn commit_keystroke_text<S: Host>(state: &mut S) {
-    let Some(active) = active_keystroke(state) else {
+    let Some(active) = active_keystroke(state).cloned() else {
         return;
     };
     let text = state.ui().keystroke_edit.text.clone();
@@ -56,7 +55,6 @@ fn commit_keystroke_text<S: Host>(state: &mut S) {
     }
     state.set_keystrokes("Edit keystroke", next);
 }
-
 fn add_keystroke<S: Host>(state: &mut S) {
     let playhead = state.playhead();
     let block = pure::create_keystroke(playhead);
@@ -69,9 +67,7 @@ fn add_keystroke<S: Host>(state: &mut S) {
     state.ui_mut().keystroke_edit = TextEdit::new(&text);
     state.ui_mut().keystroke_edit_id = Some(id);
 }
-
-/// Builds the general keystroke overlay card.
-pub fn general<S: Host>(state: &S, _clip: Option<&ezdit_model::Clip>) -> El {
+pub(crate) fn general<S: Host>(state: &S) -> El {
     let style = state
         .project()
         .keystroke_style
@@ -79,8 +75,7 @@ pub fn general<S: Host>(state: &S, _clip: Option<&ezdit_model::Clip>) -> El {
         .unwrap_or_else(pure::default_keystroke_style);
     let blocks = state.project().keystrokes.as_deref().unwrap_or_default();
     let badge = (!blocks.is_empty()).then(|| blocks.len().to_string());
-
-    let toggle = crate::ui::toggle("Keystroke overlay", style.enabled, |s: &mut S, on| {
+    let toggle = widgets::toggle_row("Keystroke overlay", style.enabled, |s: &mut S, on| {
         s.edit_keystroke_style(
             "Keystroke overlay",
             KeystrokeStylePatch {
@@ -89,11 +84,10 @@ pub fn general<S: Host>(state: &S, _clip: Option<&ezdit_model::Clip>) -> El {
             },
         );
     });
-    // Picking a cell moves ALL chips there and clears drag overrides (one undo).
     let positions = widgets::position_grid(
         state,
         "keys/anchor",
-        &ANCHOR_LABELS,
+        &widgets::ANCHOR_LABELS,
         Some(style.position.index9()),
         |s: &mut S, index| {
             let position = KeystrokePosition::ALL9
@@ -112,34 +106,16 @@ pub fn general<S: Host>(state: &S, _clip: Option<&ezdit_model::Clip>) -> El {
         64.0,
         "px",
         false,
-        |s: &mut S, value| {
-            s.edit_keystroke_style(
-                "Keystroke size",
-                KeystrokeStylePatch {
-                    size: Some(value as f64),
-                    ..Default::default()
-                },
-            );
-        },
+        raw_handler("Keystroke size", |p, v| p.size = Some(v)),
     );
-    let opacity = widgets::slider(
+    let opacity = widgets::pct_slider(
         state,
         "keys/opacity",
         "Opacity",
-        (style.opacity * 100.0) as f32,
-        20.0,
-        100.0,
-        "%",
+        style.opacity,
+        0.2..1.0,
         false,
-        |s: &mut S, value| {
-            s.edit_keystroke_style(
-                "Keystroke opacity",
-                KeystrokeStylePatch {
-                    opacity: Some(value as f64 / 100.0),
-                    ..Default::default()
-                },
-            );
-        },
+        pct_handler("Keystroke opacity", |p, v| p.opacity = Some(v)),
     );
     let margin = widgets::slider(
         state,
@@ -150,45 +126,43 @@ pub fn general<S: Host>(state: &S, _clip: Option<&ezdit_model::Clip>) -> El {
         ezdit_model::MAX_EDGE_MARGIN as f32,
         "px",
         false,
-        |s: &mut S, value| {
-            s.edit_keystroke_style(
-                "Keystroke space from border",
-                KeystrokeStylePatch {
-                    margin: Some((value as f64).clamp(0.0, ezdit_model::MAX_EDGE_MARGIN)),
-                    ..Default::default()
-                },
-            );
-        },
+        raw_handler("Keystroke space from border", |p, v| {
+            p.margin = Some(v.clamp(0.0, ezdit_model::MAX_EDGE_MARGIN))
+        }),
     );
-
     widgets::section(state, Section::Keys, badge, None, move || {
-        col()
-            .w_full()
-            .gap(8.0)
-            .child(toggle)
-            .child(crate::ui::section_label("POSITION — ALL KEYSTROKES"))
-            .child(positions)
-            .child(size)
-            .child(opacity)
-            .child(margin)
-            .child(widgets::action(
-                state,
-                "Add block at playhead",
-                crate::ui::Variant::Secondary,
-                add_keystroke::<S>,
-            ))
-            .child(widgets::note(
-                "Chips render in preview and export as a subtle overlay over the recording. \
-                 Select one on the timeline to edit its text.",
-            ))
+        widgets::stack(
+            8.0,
+            vec![
+                toggle,
+                section_label("POSITION — ALL KEYSTROKES"),
+                positions,
+                size,
+                opacity,
+                margin,
+                widgets::action(
+                    state,
+                    "Add block at playhead",
+                    crate::ui::Variant::Secondary,
+                    add_keystroke::<S>,
+                ),
+                widgets::note(
+                    "Chips render in preview and export as a subtle overlay over the recording. Select one on the timeline to edit its text.",
+                ),
+            ],
+        )
     })
 }
-
-/// Builds the contextual card for one keystroke chip.
-pub fn item<S: Host>(state: &S, chip: &KeystrokeChip, _clip: Option<&ezdit_model::Clip>) -> El {
-    let p = crate::theme::palette();
+pub(crate) fn item<S: Host>(state: &S, chip: &KeystrokeChip) -> El {
     let fps = state.project().canvas.fps;
-    let active = active_keystroke(state).unwrap_or_else(|| chip.clone());
+    let owned;
+    let active = match active_keystroke(state) {
+        Some(active) => active,
+        None => {
+            owned = chip.clone();
+            &owned
+        }
+    };
     let synced = state.ui().keystroke_edit_id.as_ref() == Some(&active.id);
     let fallback_edit;
     let draft = if synced {
@@ -197,44 +171,14 @@ pub fn item<S: Host>(state: &S, chip: &KeystrokeChip, _clip: Option<&ezdit_model
         fallback_edit = TextEdit::new(&active.text);
         &fallback_edit
     };
-    let changed = draft.text != active.text;
-
-    let text_row = row()
-        .w_full()
-        .gap(6.0)
-        .items_center()
-        .child(
-            el().grow(1.0)
-                .min_w(0.0)
-                .h(28.0)
-                .px(7.0)
-                .radius(5.0)
-                .fill(p.field)
-                .border(1.0, p.line)
-                .items_center()
-                .child(
-                    rune::text_input(draft, TextStyle::new(11.0, 460.0).mono())
-                        .key("keys/text")
-                        .label("Keystroke text")
-                        .grow(1.0)
-                        .single_line()
-                        .placeholder("Key or shortcut", p.ghost)
-                        .on_edit(edit_keystroke_text::<S>)
-                        .on_submit(|s: &mut S, _| commit_keystroke_text(s)),
-                ),
-        )
-        .child(
-            crate::ui::button(
-                "Apply",
-                crate::ui::Variant::Secondary,
-                crate::ui::Size::Sm,
-                |s: &mut S| commit_keystroke_text(s),
-            )
-            .key("keys/apply")
-            .disabled(!changed)
-            .opacity(if changed { 1.0 } else { 0.45 }),
-        );
-
+    let text_row = widgets::text_row::<S>(
+        draft,
+        ("keys/text", "Keystroke text", "Key or shortcut"),
+        true,
+        draft.text != active.text,
+        edit_keystroke_text::<S>,
+        commit_keystroke_text::<S>,
+    );
     let remove_id = active.id.clone();
     let remove = move |s: &mut S| {
         let mut next = s.project().keystrokes.clone().unwrap_or_default();
@@ -244,27 +188,28 @@ pub fn item<S: Host>(state: &S, chip: &KeystrokeChip, _clip: Option<&ezdit_model
         s.set_keystrokes("Delete keystroke", next);
         s.ui_mut().close_context();
     };
-
     widgets::section(
         state,
         Section::Keys,
         Some(crate::shell::timecode(active.start, fps)),
         None,
         move || {
-            col()
-                .w_full()
-                .gap(8.0)
-                .child(crate::ui::section_label("KEY / SHORTCUT"))
-                .child(text_row)
-                .child(widgets::note(
-                    "Drag this chip on the timeline to move it and its edges to retime it.",
-                ))
-                .child(widgets::action(
-                    state,
-                    "Delete keystroke",
-                    crate::ui::Variant::Danger,
-                    remove,
-                ))
+            widgets::stack(
+                8.0,
+                vec![
+                    section_label("KEY / SHORTCUT"),
+                    text_row,
+                    widgets::note(
+                        "Drag this chip on the timeline to move it and its edges to retime it.",
+                    ),
+                    widgets::action(
+                        state,
+                        "Delete keystroke",
+                        crate::ui::Variant::Danger,
+                        remove,
+                    ),
+                ],
+            )
         },
     )
 }

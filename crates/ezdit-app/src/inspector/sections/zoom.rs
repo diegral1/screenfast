@@ -1,64 +1,44 @@
-//! Zoom card: the effect new zoom segments inherit, plus adding a segment.
-
-use ezdit_model::{ZoomEffect, ZoomSegment};
-use rune::{El, col};
-
-use super::super::{Host, Section, widgets};
-
-/// The only effects offered in the picker, in tab order: `EFFECTS` labels
-/// must stay aligned with this list by index.
-///
-/// `Dynamic3d` and `Dolly` are deliberately absent: the variants stay in
-/// `ezdit-model` so older projects still deserialize (and render), but new
-/// segments can no longer select them. A legacy default therefore shows the
-/// first tab selected until the user picks one of these four.
-const PICKER_EFFECTS: &[ZoomEffect] = &[
+use super::super::{ContextPanel, Host, Section, pure, widgets};
+use crate::ui::section_label;
+use ezdit_model::ZoomEffect;
+use rune::El;
+pub(super) const PICKER_EFFECTS: &[ZoomEffect] = &[
     ZoomEffect::Classic,
     ZoomEffect::Tilt3d,
     ZoomEffect::Float,
     ZoomEffect::Lens,
 ];
-
-const EFFECTS: &[(&str, &str)] = &[
+pub(super) const EFFECTS: &[(&str, &str)] = &[
+    ("inherit", "Inherit"),
     ("classic", "Classic"),
     ("tilt-3d", "3D"),
     ("float", "Float"),
     ("lens", "Lens"),
 ];
-
-const _: () = assert!(EFFECTS.len() == PICKER_EFFECTS.len());
-
-/// Builds the general zoom card.
-pub fn general<S: Host>(state: &S) -> El {
+const _: () = assert!(EFFECTS.len() == PICKER_EFFECTS.len() + 1);
+pub(crate) fn general<S: Host>(state: &S) -> El {
     let playhead = state.playhead();
-    let segments: Vec<ZoomSegment> = state.project().zooms.clone().unwrap_or_default();
     let effect_index = PICKER_EFFECTS
         .iter()
         .position(|effect| *effect == state.project().zoom_effect())
         .unwrap_or(0);
-
-    let add_segment = {
-        let segments = segments.clone();
-        move |s: &mut S| {
-            let segment = super::super::pure::create_zoom_segment(
-                playhead,
-                super::super::pure::ZOOM_DEFAULT_DURATION,
-                super::super::pure::ZOOM_DEFAULT_SCALE,
-            );
-            let selected = segment.id.clone();
-            let mut next = segments.clone();
-            next.push(segment);
-            s.set_zooms("Add zoom segment", next);
-            s.ui_mut().selected_zoom = Some(selected.clone());
-            s.ui_mut()
-                .open_context(super::super::ContextPanel::Zoom(selected));
-        }
+    let add_segment = move |s: &mut S| {
+        let segment = pure::create_zoom_segment(
+            playhead,
+            pure::ZOOM_DEFAULT_DURATION,
+            pure::ZOOM_DEFAULT_SCALE,
+        );
+        let selected = segment.id.clone();
+        let mut next = s.project().zooms.clone().unwrap_or_default();
+        next.push(segment);
+        s.set_zooms("Add zoom segment", next);
+        s.ui_mut().selected_zoom = Some(selected.clone());
+        s.ui_mut().open_context(ContextPanel::Zoom(selected));
     };
-
     let effect_tabs = widgets::tabs(
         state,
         "zoom/default-effect",
-        EFFECTS,
+        &EFFECTS[1..],
         effect_index,
         |s, index| {
             let effect = PICKER_EFFECTS[index.min(PICKER_EFFECTS.len() - 1)];
@@ -68,23 +48,22 @@ pub fn general<S: Host>(state: &S) -> El {
             });
         },
     );
-
     widgets::section(state, Section::Zoom, None, None, move || {
-        col()
-            .w_full()
-            .gap(8.0)
-            .child(crate::ui::section_label("ZOOM EFFECT"))
-            .child(effect_tabs)
-            .child(widgets::action(
-                state,
-                "Add segment here",
-                crate::ui::Variant::Secondary,
-                add_segment,
-            ))
-            .child(widgets::note(
-                "The effect new zoom segments inherit. Select a segment on the timeline to \
-                 override its zoom effect — 3D orbits, Float sways handheld and Lens warps \
-                 optically. All ease back to flat at 1×.",
-            ))
+        widgets::stack(
+            8.0,
+            vec![
+                section_label("ZOOM EFFECT"),
+                effect_tabs,
+                widgets::action(
+                    state,
+                    "Add segment here",
+                    crate::ui::Variant::Secondary,
+                    add_segment,
+                ),
+                widgets::note(
+                    "The effect new zoom segments inherit. Select a segment on the timeline to override its zoom effect — 3D orbits, Float sways handheld and Lens warps optically. All ease back to flat at 1×.",
+                ),
+            ],
+        )
     })
 }

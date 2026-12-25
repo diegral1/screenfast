@@ -1,45 +1,38 @@
-//! Pure geometry for direct manipulation in the preview.
-//!
-//! Coordinates are project pixels (1920x1080 by default) unless a viewport conversion is done
-//! by the caller. Nothing here touches the DOM or the GPU.
-
+//! Pure geometry for direct manipulation in the preview (project pixels).
+use crate::util::{clamp, finite};
 use ezdit_core::{Point, Rect, Size};
-use ezdit_model::{Clip, Project, TrackKind, Transform, ZoomFocusMode, ZoomSegment};
+use ezdit_model::{
+    Clip, Project, TrackKind, Transform, ZOOM_EDGE_OVERSCAN_DEFAULT, ZoomFocus, ZoomFocusMode,
+    ZoomSegment,
+};
 use serde::{Deserialize, Serialize};
-
 const DEG: f64 = std::f64::consts::PI / 180.0;
-/// Values below this are treated as floating-point noise.
 const EPSILON: f64 = 1e-4;
-/// Smallest effective (rendered) edge length during a free resize.
-pub const MIN_SIZE: f64 = 32.0;
-/// Minimum zoom factor.
-pub const MIN_ZOOM: f64 = 1.0;
-/// Maximum zoom factor.
-pub const MAX_ZOOM: f64 = 4.0;
+pub(crate) const MIN_SIZE: f64 = 32.0;
+pub(crate) const MIN_ZOOM: f64 = 1.0;
+pub(crate) const MAX_ZOOM: f64 = 4.0;
 /// Default inset for webcam bubble presets.
 pub const BUBBLE_MARGIN: f64 = 48.0;
-
-/// One of the eight resize handles.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// One of the eight resize handles.
 pub enum ResizeHandle {
-    /// North-west.
+    /// North-west handle.
     Nw,
-    /// North.
+    /// North handle.
     N,
-    /// North-east.
+    /// North-east handle.
     Ne,
-    /// East.
+    /// East handle.
     E,
-    /// South-east.
+    /// South-east handle.
     Se,
-    /// South.
+    /// South handle.
     S,
-    /// South-west.
+    /// South-west handle.
     Sw,
-    /// West.
+    /// West handle.
     W,
 }
-
 /// Handles in clockwise order.
 pub const RESIZE_HANDLES: [ResizeHandle; 8] = [
     ResizeHandle::Nw,
@@ -51,96 +44,101 @@ pub const RESIZE_HANDLES: [ResizeHandle; 8] = [
     ResizeHandle::Sw,
     ResizeHandle::W,
 ];
-
-/// A clip the overlay can hit-test and draw.
-#[allow(missing_docs)]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+/// A clip the overlay can hit-test and draw.
 pub struct SelectableClip {
+    /// Clip identifier.
     pub id: String,
+    /// Current transform in project pixels.
     pub transform: Transform,
 }
-
-/// Options for [`resize_transform`].
-#[allow(missing_docs)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
+/// Options for [`resize_transform`].
 pub struct ResizeOptions {
+    /// Keep the aspect ratio while resizing.
     pub keep_aspect: bool,
+    /// Resize symmetrically from the centre.
     pub from_center: bool,
+    /// Minimum edge length override, when set.
     pub min_size: Option<f64>,
 }
-
-/// Options for [`rotate_transform`].
-#[allow(missing_docs)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
+/// Options for [`rotate_transform`].
 pub struct RotateOptions {
+    /// Snap rotation to discrete steps.
     pub snap: bool,
+    /// Snap step in degrees, when set.
     pub snap_step: Option<f64>,
 }
-
-/// A snap guide to draw.
-#[allow(missing_docs)]
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+/// A snap guide to draw.
 pub struct SnapGuide {
+    /// Axis the guide runs along.
     pub axis: SnapAxis,
+    /// Guide position on that axis.
     pub position: f64,
 }
-
-/// Guide axis.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+/// Guide axis.
 pub enum SnapAxis {
-    /// Vertical line.
+    /// Guide along the X axis.
     X,
-    /// Horizontal line.
+    /// Guide along the Y axis.
     Y,
 }
-
-/// Snapping constraints.
-#[allow(missing_docs)]
 #[derive(Clone, Debug, PartialEq)]
+/// Snapping constraints.
 pub struct SnapOptions {
+    /// Canvas bounds to snap inside.
     pub canvas: Size,
+    /// Rects whose edges attract the drag.
     pub targets: Vec<Rect>,
+    /// Optional safe-area rect to snap to.
     pub safe_area: Option<Rect>,
+    /// Snap distance threshold in pixels.
     pub threshold: f64,
 }
-
 /// Snap correction plus guides to draw.
-#[allow(missing_docs)]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SnapOutcome {
+    /// The `dx`.
     pub dx: f64,
+    /// The `dy`.
     pub dy: f64,
+    /// The `guides`.
     pub guides: Vec<SnapGuide>,
 }
-
-/// Resize plus the guides it produced.
-#[allow(missing_docs)]
 #[derive(Clone, Debug, PartialEq)]
+/// Resize plus the guides it produced.
 pub struct SnappedResize {
+    /// Resized transform after snapping.
     pub transform: Transform,
+    /// Guides produced by the snap.
     pub guides: Vec<SnapGuide>,
 }
-
-/// The preview camera, serialised with the same field names as the TS renderer.
-#[allow(missing_docs)]
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+/// The preview camera, serialised with the same field names as the TS renderer.
 pub struct Camera {
+    /// Zoom scale (1.0 = fit).
     pub scale: f64,
+    /// Centre x in project pixels.
     pub center_x: f64,
+    /// Centre y in project pixels.
     pub center_y: f64,
+    /// Inertia velocity on x.
     pub velocity_x: f64,
+    /// Inertia velocity on y.
     pub velocity_y: f64,
+    /// Inertia velocity on scale.
     pub velocity_scale: f64,
 }
-
 impl Camera {
     /// Neutral 1× camera centred on the canvas.
-    #[must_use]
     pub fn centered(width: f64, height: f64) -> Self {
         Self {
             scale: 1.0,
@@ -152,227 +150,175 @@ impl Camera {
         }
     }
 }
-
-/// Corner used by webcam bubble presets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Corner used by webcam bubble presets.
 pub enum BubbleCorner {
-    /// Top-left.
+    /// North-west corner.
     Nw,
-    /// Top-right.
+    /// North-east corner.
     Ne,
-    /// Bottom-left.
+    /// South-west corner.
     Sw,
-    /// Bottom-right.
+    /// South-east corner.
     Se,
 }
-
-/// Bubble corners in a stable order.
-pub const BUBBLE_CORNERS: [BubbleCorner; 4] = [
+pub(crate) const BUBBLE_CORNERS: [BubbleCorner; 4] = [
     BubbleCorner::Nw,
     BubbleCorner::Ne,
     BubbleCorner::Sw,
     BubbleCorner::Se,
 ];
-
-fn clamp(value: f64, min: f64, max: f64) -> f64 {
-    value.max(min).min(max)
-}
-
-fn finite(value: f64, fallback: f64) -> f64 {
-    if value.is_finite() { value } else { fallback }
-}
-
-fn safe_scale(transform: &Transform) -> f64 {
-    if transform.scale.is_finite() && transform.scale > 0.0 {
-        transform.scale
+fn safe_scale(t: &Transform) -> f64 {
+    if t.scale.is_finite() && t.scale > 0.0 {
+        t.scale
     } else {
         1.0
     }
 }
-
+fn is_finite_rect(r: Rect) -> bool {
+    r.x.is_finite() && r.y.is_finite() && r.width.is_finite() && r.height.is_finite()
+}
 /// The transform's centre point.
-#[must_use]
-pub fn clip_center(transform: &Transform) -> Point {
-    Point::new(
-        transform.x + transform.width / 2.0,
-        transform.y + transform.height / 2.0,
-    )
+pub fn clip_center(t: &Transform) -> Point {
+    Point::new(t.x + t.width / 2.0, t.y + t.height / 2.0)
 }
-
 /// Rendered rectangle before rotation.
-#[must_use]
-pub fn effective_rect(transform: &Transform) -> Rect {
-    let center = clip_center(transform);
-    let scale = safe_scale(transform);
-    let width = transform.width * scale;
-    let height = transform.height * scale;
-    Rect::new(
-        center.x - width / 2.0,
-        center.y - height / 2.0,
-        width,
-        height,
-    )
+pub fn effective_rect(t: &Transform) -> Rect {
+    let c = clip_center(t);
+    let (w, h) = (t.width * safe_scale(t), t.height * safe_scale(t));
+    Rect::new(c.x - w / 2.0, c.y - h / 2.0, w, h)
 }
-
 /// Corners in world space: top-left, top-right, bottom-right, bottom-left.
-#[must_use]
-pub fn clip_corners(transform: &Transform) -> [Point; 4] {
-    let center = clip_center(transform);
-    let rect = effective_rect(transform);
-    let half_width = rect.width / 2.0;
-    let half_height = rect.height / 2.0;
-    let rad = transform.rotation * DEG;
-    let cos = rad.cos();
-    let sin = rad.sin();
-    let corner =
-        |x: f64, y: f64| Point::new(center.x + x * cos - y * sin, center.y + x * sin + y * cos);
+pub fn clip_corners(t: &Transform) -> [Point; 4] {
+    let c = clip_center(t);
+    let r = effective_rect(t);
+    let (hw, hh, rad) = (r.width / 2.0, r.height / 2.0, t.rotation * DEG);
+    let (cos, sin) = (rad.cos(), rad.sin());
+    let corner = |x: f64, y: f64| Point::new(c.x + x * cos - y * sin, c.y + x * sin + y * cos);
     [
-        corner(-half_width, -half_height),
-        corner(half_width, -half_height),
-        corner(half_width, half_height),
-        corner(-half_width, half_height),
+        corner(-hw, -hh),
+        corner(hw, -hh),
+        corner(hw, hh),
+        corner(-hw, hh),
     ]
 }
-
 /// Axis-aligned bounding box of a rotated, scaled clip.
-#[must_use]
-pub fn bounds_of(transform: &Transform) -> Rect {
-    if transform.rotation == 0.0 {
-        return effective_rect(transform);
+pub fn bounds_of(t: &Transform) -> Rect {
+    if t.rotation == 0.0 {
+        return effective_rect(t);
     }
-    let corners = clip_corners(transform);
-    let mut min_x = f64::INFINITY;
-    let mut min_y = f64::INFINITY;
-    let mut max_x = f64::NEG_INFINITY;
-    let mut max_y = f64::NEG_INFINITY;
-    for corner in corners {
-        min_x = min_x.min(corner.x);
-        min_y = min_y.min(corner.y);
-        max_x = max_x.max(corner.x);
-        max_y = max_y.max(corner.y);
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    );
+    for c in clip_corners(t) {
+        min_x = min_x.min(c.x);
+        min_y = min_y.min(c.y);
+        max_x = max_x.max(c.x);
+        max_y = max_y.max(c.y);
     }
     Rect::new(min_x, min_y, max_x - min_x, max_y - min_y)
 }
-
 /// Union of every transform's bounds, or `None` for an empty slice.
-#[must_use]
 pub fn union_bounds(transforms: &[Transform]) -> Option<Rect> {
-    let mut min_x = f64::INFINITY;
-    let mut min_y = f64::INFINITY;
-    let mut max_x = f64::NEG_INFINITY;
-    let mut max_y = f64::NEG_INFINITY;
-    for transform in transforms {
-        let bounds = bounds_of(transform);
-        min_x = min_x.min(bounds.x);
-        min_y = min_y.min(bounds.y);
-        max_x = max_x.max(bounds.x + bounds.width);
-        max_y = max_y.max(bounds.y + bounds.height);
-    }
-    if !min_x.is_finite() {
-        return None;
-    }
-    Some(Rect::new(min_x, min_y, max_x - min_x, max_y - min_y))
+    transforms.iter().map(bounds_of).reduce(|a, b| {
+        let (min_x, min_y) = (a.x.min(b.x), a.y.min(b.y));
+        Rect::new(
+            min_x,
+            min_y,
+            (a.x + a.width).max(b.x + b.width) - min_x,
+            (a.y + a.height).max(b.y + b.height) - min_y,
+        )
+    })
 }
-
 /// Hit test against a rotated clip.
-#[must_use]
-pub fn point_in_clip(transform: &Transform, point: Point) -> bool {
-    let center = clip_center(transform);
-    let rad = -transform.rotation * DEG;
-    let cos = rad.cos();
-    let sin = rad.sin();
-    let dx = point.x - center.x;
-    let dy = point.y - center.y;
-    let local_x = dx * cos - dy * sin;
-    let local_y = dx * sin + dy * cos;
-    let rect = effective_rect(transform);
-    local_x.abs() <= rect.width / 2.0 && local_y.abs() <= rect.height / 2.0
+pub fn point_in_clip(t: &Transform, point: Point) -> bool {
+    let c = clip_center(t);
+    let rad = -t.rotation * DEG;
+    let dx = point.x - c.x;
+    let dy = point.y - c.y;
+    let (lx, ly) = (
+        dx * rad.cos() - dy * rad.sin(),
+        dx * rad.sin() + dy * rad.cos(),
+    );
+    let r = effective_rect(t);
+    lx.abs() <= r.width / 2.0 && ly.abs() <= r.height / 2.0
 }
-
 /// First clip under the point. Callers pass clips in top-most-first order.
-#[must_use]
 pub fn hit_test_clips(clips: &[SelectableClip], point: Point) -> Option<&SelectableClip> {
-    clips
-        .iter()
-        .find(|clip| point_in_clip(&clip.transform, point))
+    clips.iter().find(|c| point_in_clip(&c.transform, point))
 }
-
 fn normalize_rotation(rotation: f64) -> f64 {
-    let wrapped = ((rotation + 180.0) % 360.0 + 360.0) % 360.0;
-    wrapped - 180.0
+    ((rotation + 180.0) % 360.0 + 360.0) % 360.0 - 180.0
 }
-
 /// Drops NaN/Infinity and clamps a transform into renderable values.
-#[must_use]
-pub fn sanitize_transform(transform: &Transform) -> Transform {
-    Transform {
-        x: finite(transform.x, 0.0),
-        y: finite(transform.y, 0.0),
-        width: finite(transform.width, 1.0).max(1.0),
-        height: finite(transform.height, 1.0).max(1.0),
-        scale: finite(transform.scale, 1.0).max(0.01),
-        rotation: normalize_rotation(finite(transform.rotation, 0.0)),
-        opacity: clamp(finite(transform.opacity, 1.0), 0.0, 1.0),
-        radius: finite(transform.radius, 0.0).max(0.0),
-    }
+pub fn sanitize_transform(t: &Transform) -> Transform {
+    let mut t = *t;
+    t.x = finite(t.x, 0.0);
+    t.y = finite(t.y, 0.0);
+    t.width = finite(t.width, 1.0).max(1.0);
+    t.height = finite(t.height, 1.0).max(1.0);
+    t.scale = finite(t.scale, 1.0).max(0.01);
+    t.rotation = normalize_rotation(finite(t.rotation, 0.0));
+    t.opacity = clamp(finite(t.opacity, 1.0), 0.0, 1.0);
+    t.radius = finite(t.radius, 0.0).max(0.0);
+    t
 }
-
 /// Translates while ignoring non-finite deltas.
-#[must_use]
-pub fn translate_transform(transform: &Transform, dx: f64, dy: f64) -> Transform {
-    Transform {
-        x: finite(transform.x, 0.0) + finite(dx, 0.0),
-        y: finite(transform.y, 0.0) + finite(dy, 0.0),
-        ..*transform
-    }
+pub fn translate_transform(t: &Transform, dx: f64, dy: f64) -> Transform {
+    let mut t = *t;
+    t.x = finite(t.x, 0.0) + finite(dx, 0.0);
+    t.y = finite(t.y, 0.0) + finite(dy, 0.0);
+    t
 }
-
 /// Keeps a moved clip reachable by limiting how far its centre may leave the canvas.
-#[must_use]
-pub fn clamp_transform_to_canvas(transform: &Transform, canvas: Size, overshoot: f64) -> Transform {
-    let safe = sanitize_transform(transform);
-    let limit_x = finite(overshoot, 0.2).max(0.0) * safe.width * safe.scale;
-    let limit_y = finite(overshoot, 0.2).max(0.0) * safe.height * safe.scale;
-    let center = clip_center(&safe);
-    Transform {
-        x: safe.x + clamp(center.x, -limit_x, canvas.width + limit_x) - center.x,
-        y: safe.y + clamp(center.y, -limit_y, canvas.height + limit_y) - center.y,
-        ..safe
-    }
+pub fn clamp_transform_to_canvas(t: &Transform, canvas: Size, overshoot: f64) -> Transform {
+    let mut safe = sanitize_transform(t);
+    let o = finite(overshoot, 0.2).max(0.0);
+    let c = clip_center(&safe);
+    safe.x += clamp(
+        c.x,
+        -o * safe.width * safe.scale,
+        canvas.width + o * safe.width * safe.scale,
+    ) - c.x;
+    safe.y += clamp(
+        c.y,
+        -o * safe.height * safe.scale,
+        canvas.height + o * safe.height * safe.scale,
+    ) - c.y;
+    safe
 }
-
 /// Correction that keeps a group's bounding box reachable.
-#[must_use]
 pub fn clamp_bounds_to_canvas(bounds: Rect, canvas: Size, overshoot: f64) -> Point {
     if !is_finite_rect(bounds) {
         return Point::new(0.0, 0.0);
     }
-    let limit_x = finite(overshoot, 0.2).max(0.0) * bounds.width;
-    let limit_y = finite(overshoot, 0.2).max(0.0) * bounds.height;
-    let center_x = bounds.x + bounds.width / 2.0;
-    let center_y = bounds.y + bounds.height / 2.0;
+    let o = finite(overshoot, 0.2).max(0.0);
+    let (cx, cy) = (
+        bounds.x + bounds.width / 2.0,
+        bounds.y + bounds.height / 2.0,
+    );
     Point::new(
-        clamp(center_x, -limit_x, canvas.width + limit_x) - center_x,
-        clamp(center_y, -limit_y, canvas.height + limit_y) - center_y,
+        clamp(cx, -o * bounds.width, canvas.width + o * bounds.width) - cx,
+        clamp(cy, -o * bounds.height, canvas.height + o * bounds.height) - cy,
     )
 }
-
-fn handle_axes(handle: ResizeHandle) -> (f64, f64) {
-    let sx = match handle {
-        ResizeHandle::E | ResizeHandle::Ne | ResizeHandle::Se => 1.0,
-        ResizeHandle::W | ResizeHandle::Nw | ResizeHandle::Sw => -1.0,
-        ResizeHandle::N | ResizeHandle::S => 0.0,
-    };
-    let sy = match handle {
-        ResizeHandle::S | ResizeHandle::Se | ResizeHandle::Sw => 1.0,
-        ResizeHandle::N | ResizeHandle::Ne | ResizeHandle::Nw => -1.0,
-        ResizeHandle::E | ResizeHandle::W => 0.0,
-    };
-    (sx, sy)
+fn handle_axes(h: ResizeHandle) -> (f64, f64) {
+    use ResizeHandle::*;
+    match h {
+        N => (0.0, -1.0),
+        S => (0.0, 1.0),
+        E => (1.0, 0.0),
+        W => (-1.0, 0.0),
+        Ne => (1.0, -1.0),
+        Nw => (-1.0, -1.0),
+        Se => (1.0, 1.0),
+        Sw => (-1.0, 1.0),
+    }
 }
-
 /// Resizes from one of eight handles. `delta` is pointer movement in world pixels.
-#[must_use]
 pub fn resize_transform(
     original: &Transform,
     handle: ResizeHandle,
@@ -381,79 +327,64 @@ pub fn resize_transform(
 ) -> Transform {
     let scale = safe_scale(original);
     let rad = original.rotation * DEG;
-    let ux = rad.cos();
-    let uy = rad.sin();
-    let vx = -rad.sin();
-    let vy = rad.cos();
+    let (ux, uy, vx, vy) = (rad.cos(), rad.sin(), -rad.sin(), rad.cos());
     let du = delta.x * ux + delta.y * uy;
     let dv = delta.x * vx + delta.y * vy;
-
     let (sx, sy) = handle_axes(handle);
     let min = options.min_size.unwrap_or(MIN_SIZE);
     let factor = if options.from_center { 2.0 } else { 1.0 };
-    let base_width = (original.width * scale).max(1.0);
-    let base_height = (original.height * scale).max(1.0);
-    let mut width = base_width + sx * du * factor;
-    let mut height = base_height + sy * dv * factor;
+    let (bw, bh) = (
+        (original.width * scale).max(1.0),
+        (original.height * scale).max(1.0),
+    );
+    let (mut width, mut height) = (bw + sx * du * factor, bh + sy * dv * factor);
     if sx == 0.0 {
-        width = base_width;
+        width = bw;
     }
     if sy == 0.0 {
-        height = base_height;
+        height = bh;
     }
-
-    let ratio = base_height / base_width;
     if options.keep_aspect {
         if sx != 0.0 && sy != 0.0 {
-            let kx = width / base_width;
-            let ky = height / base_height;
+            let (kx, ky) = (width / bw, height / bh);
             let k = if (kx - 1.0).abs() >= (ky - 1.0).abs() {
                 kx
             } else {
                 ky
             };
-            width = base_width * k;
-            height = base_height * k;
+            width = bw * k;
+            height = bh * k;
         } else if sx != 0.0 {
-            height = width * ratio;
+            height = width * (bh / bw);
         } else if sy != 0.0 {
-            width = height / ratio;
+            width = height / (bh / bw);
         }
-        let k = (width / base_width)
-            .max(height / base_height)
-            .max(min / base_width)
-            .max(min / base_height)
+        let k = (width / bw)
+            .max(height / bh)
+            .max(min / bw)
+            .max(min / bh)
             .max(0.01);
-        width = base_width * k;
-        height = base_height * k;
+        width = bw * k;
+        height = bh * k;
     } else {
         width = width.max(min);
         height = height.max(min);
     }
-
-    let shift_u = if options.from_center {
-        0.0
+    let (su, sv) = if options.from_center {
+        (0.0, 0.0)
     } else {
-        sx * (width - base_width) / 2.0
+        (sx * (width - bw) / 2.0, sy * (height - bh) / 2.0)
     };
-    let shift_v = if options.from_center {
-        0.0
-    } else {
-        sy * (height - base_height) / 2.0
-    };
-    let center = clip_center(original);
-    let center_x = center.x + shift_u * ux + shift_v * vx;
-    let center_y = center.y + shift_u * uy + shift_v * vy;
-
+    let c = clip_center(original);
+    let (cx, cy) = (c.x + su * ux + sv * vx, c.y + su * uy + sv * vy);
     sanitize_transform(&Transform {
-        x: center_x - width / 2.0 / scale,
-        y: center_y - height / 2.0 / scale,
+        x: cx - width / 2.0 / scale,
+        y: cy - height / 2.0 / scale,
         width: width / scale,
         height: height / scale,
         ..*original
     })
 }
-
 fn moving_probe(bounds: Rect, handle: ResizeHandle) -> Rect {
     let (sx, sy) = handle_axes(handle);
     let x = if sx > 0.0 {
@@ -472,9 +403,7 @@ fn moving_probe(bounds: Rect, handle: ResizeHandle) -> Rect {
     };
     Rect::new(x, y, 0.0, 0.0)
 }
-
 /// Resizes and snaps the moving edge/corner to canvas or neighbour guides.
-#[must_use]
 pub fn resize_transform_snapped(
     original: &Transform,
     handle: ResizeHandle,
@@ -491,8 +420,10 @@ pub fn resize_transform_snapped(
     };
     let (sx, sy) = handle_axes(handle);
     let result = snap_bounds(moving_probe(bounds_of(&draft), handle), snap);
-    let dx = if sx == 0.0 { 0.0 } else { result.dx };
-    let dy = if sy == 0.0 { 0.0 } else { result.dy };
+    let (dx, dy) = (
+        if sx == 0.0 { 0.0 } else { result.dx },
+        if sy == 0.0 { 0.0 } else { result.dy },
+    );
     if dx == 0.0 && dy == 0.0 {
         return SnappedResize {
             transform: draft,
@@ -509,31 +440,26 @@ pub fn resize_transform_snapped(
         guides: result
             .guides
             .into_iter()
-            .filter(|guide| match guide.axis {
+            .filter(|g| match g.axis {
                 SnapAxis::X => sx != 0.0 && dx != 0.0,
                 SnapAxis::Y => sy != 0.0 && dy != 0.0,
             })
             .collect(),
     }
 }
-
 /// Angle from `center` to `point`, in degrees.
-#[must_use]
 pub fn pointer_angle(center: Point, point: Point) -> f64 {
     (point.y - center.y).atan2(point.x - center.x) / DEG
 }
-
 /// Rotation follows the pointer around the clip centre; Shift snaps to 15° by default.
-#[must_use]
 pub fn rotate_transform(
     original: &Transform,
     start: Point,
     current: Point,
     options: RotateOptions,
 ) -> Transform {
-    let center = clip_center(original);
-    let delta = pointer_angle(center, current) - pointer_angle(center, start);
-    let mut rotation = original.rotation + delta;
+    let c = clip_center(original);
+    let mut rotation = original.rotation + pointer_angle(c, current) - pointer_angle(c, start);
     if options.snap {
         let step = options.snap_step.unwrap_or(15.0);
         rotation = (rotation / step).round() * step;
@@ -543,29 +469,20 @@ pub fn rotate_transform(
         ..*original
     })
 }
-
-fn is_finite_rect(rect: Rect) -> bool {
-    rect.x.is_finite() && rect.y.is_finite() && rect.width.is_finite() && rect.height.is_finite()
+fn edges(start: f64, len: f64) -> [f64; 3] {
+    [start, start + len / 2.0, start + len]
 }
-
-fn nearest_delta(values: &[f64], targets: &[f64], threshold: f64) -> Option<(f64, f64)> {
-    let mut best: Option<(f64, f64)> = None;
-    for &value in values {
-        for &target in targets {
-            let delta = target - value;
-            if delta.abs() > threshold {
-                continue;
-            }
-            if best.is_none_or(|(best_delta, _)| delta.abs() < best_delta.abs()) {
-                best = Some((delta, target));
+fn nearest(values: &[f64; 3], start: f64, len: f64, threshold: f64, best: &mut Option<(f64, f64)>) {
+    for &v in values {
+        for &t in &edges(start, len) {
+            let d = t - v;
+            if d.abs() <= threshold && best.is_none_or(|(bd, _)| d.abs() < bd.abs()) {
+                *best = Some((d, t));
             }
         }
     }
-    best
 }
-
-/// Snaps a moving box to canvas edges/centres and to other clips'.
-#[must_use]
+/// Snaps a moving box to canvas edges/centres and to other clips' (stack values, no Vec churn).
 pub fn snap_bounds(bounds: Rect, options: &SnapOptions) -> SnapOutcome {
     if !is_finite_rect(bounds) {
         return SnapOutcome {
@@ -574,67 +491,32 @@ pub fn snap_bounds(bounds: Rect, options: &SnapOptions) -> SnapOutcome {
             guides: Vec::new(),
         };
     }
-    let xs = [
-        bounds.x,
-        bounds.x + bounds.width / 2.0,
-        bounds.x + bounds.width,
-    ];
-    let ys = [
-        bounds.y,
-        bounds.y + bounds.height / 2.0,
-        bounds.y + bounds.height,
-    ];
-    let mut target_xs = vec![0.0, options.canvas.width / 2.0, options.canvas.width];
-    let mut target_ys = vec![0.0, options.canvas.height / 2.0, options.canvas.height];
-    if let Some(safe_area) = options.safe_area.filter(|rect| is_finite_rect(*rect)) {
-        target_xs.extend([
-            safe_area.x,
-            safe_area.x + safe_area.width / 2.0,
-            safe_area.x + safe_area.width,
-        ]);
-        target_ys.extend([
-            safe_area.y,
-            safe_area.y + safe_area.height / 2.0,
-            safe_area.y + safe_area.height,
-        ]);
+    let xs = edges(bounds.x, bounds.width);
+    let ys = edges(bounds.y, bounds.height);
+    let (mut bx, mut by) = (None, None);
+    nearest(&xs, 0.0, options.canvas.width, options.threshold, &mut bx);
+    nearest(&ys, 0.0, options.canvas.height, options.threshold, &mut by);
+    if let Some(s) = options.safe_area.filter(|r| is_finite_rect(*r)) {
+        nearest(&xs, s.x, s.width, options.threshold, &mut bx);
+        nearest(&ys, s.y, s.height, options.threshold, &mut by);
     }
-    for target in &options.targets {
-        target_xs.extend([
-            target.x,
-            target.x + target.width / 2.0,
-            target.x + target.width,
-        ]);
-        target_ys.extend([
-            target.y,
-            target.y + target.height / 2.0,
-            target.y + target.height,
-        ]);
+    for t in &options.targets {
+        nearest(&xs, t.x, t.width, options.threshold, &mut bx);
+        nearest(&ys, t.y, t.height, options.threshold, &mut by);
     }
-
-    let x = nearest_delta(&xs, &target_xs, options.threshold);
-    let y = nearest_delta(&ys, &target_ys, options.threshold);
     let mut guides = Vec::new();
-    if let Some((_, line)) = x {
-        guides.push(SnapGuide {
-            axis: SnapAxis::X,
-            position: line,
-        });
-    }
-    if let Some((_, line)) = y {
-        guides.push(SnapGuide {
-            axis: SnapAxis::Y,
-            position: line,
-        });
+    for (best, axis) in [(bx, SnapAxis::X), (by, SnapAxis::Y)] {
+        if let Some((_, position)) = best {
+            guides.push(SnapGuide { axis, position });
+        }
     }
     SnapOutcome {
-        dx: x.map_or(0.0, |(delta, _)| delta),
-        dy: y.map_or(0.0, |(delta, _)| delta),
+        dx: bx.map_or(0.0, |(d, _)| d),
+        dy: by.map_or(0.0, |(d, _)| d),
         guides,
     }
 }
-
 /// Rectangle spanned by two points.
-#[must_use]
 pub fn rect_from_points(a: Point, b: Point) -> Rect {
     Rect::new(
         a.x.min(b.x),
@@ -643,9 +525,7 @@ pub fn rect_from_points(a: Point, b: Point) -> Rect {
         (a.y - b.y).abs(),
     )
 }
-
 /// The four corners of a rectangle.
-#[must_use]
 pub fn rect_corners(rect: Rect) -> [Point; 4] {
     [
         Point::new(rect.x, rect.y),
@@ -654,51 +534,35 @@ pub fn rect_corners(rect: Rect) -> [Point; 4] {
         Point::new(rect.x, rect.y + rect.height),
     ]
 }
-
-fn polygon_axes(polygon: &[Point]) -> Vec<Point> {
-    let mut axes = Vec::with_capacity(polygon.len());
-    for index in 0..polygon.len() {
-        let current = polygon[index];
-        let next = polygon[(index + 1) % polygon.len()];
-        let edge_x = next.x - current.x;
-        let edge_y = next.y - current.y;
-        let length = edge_x.hypot(edge_y);
-        if length < 1e-6 {
+fn separated(a: &[Point], b: &[Point]) -> bool {
+    for i in 0..a.len() {
+        let (c, n) = (a[i], a[(i + 1) % a.len()]);
+        let (ex, ey) = (n.x - c.x, n.y - c.y);
+        let len = ex.hypot(ey);
+        if len < 1e-6 {
             continue;
         }
-        axes.push(Point::new(-edge_y / length, edge_x / length));
-    }
-    axes
-}
-
-fn project_polygon(polygon: &[Point], axis: Point) -> (f64, f64) {
-    let mut min = f64::INFINITY;
-    let mut max = f64::NEG_INFINITY;
-    for point in polygon {
-        let value = point.x * axis.x + point.y * axis.y;
-        min = min.min(value);
-        max = max.max(value);
-    }
-    (min, max)
-}
-
-/// Separating-axis test for two convex polygons.
-#[must_use]
-pub fn polygons_intersect(a: &[Point], b: &[Point]) -> bool {
-    let mut axes = polygon_axes(a);
-    axes.extend(polygon_axes(b));
-    for axis in axes {
-        let (min_a, max_a) = project_polygon(a, axis);
-        let (min_b, max_b) = project_polygon(b, axis);
-        if max_a < min_b || max_b < min_a {
-            return false;
+        let (ax, ay) = (-ey / len, ex / len);
+        let proj = |p: &[Point]| {
+            p.iter()
+                .map(|pt| pt.x * ax + pt.y * ay)
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| {
+                    (lo.min(v), hi.max(v))
+                })
+        };
+        let (alo, ahi) = proj(a);
+        let (blo, bhi) = proj(b);
+        if ahi < blo || bhi < alo {
+            return true;
         }
     }
-    true
+    false
 }
-
+/// Separating-axis test for two convex polygons (allocation-free: axes computed on the fly).
+pub fn polygons_intersect(a: &[Point], b: &[Point]) -> bool {
+    !separated(a, b) && !separated(b, a)
+}
 /// Clip ids whose rotated footprint overlaps the marquee.
-#[must_use]
 pub fn marquee_selection(clips: &[SelectableClip], marquee: Rect) -> Vec<String> {
     if marquee.width < 0.5 && marquee.height < 0.5 {
         return Vec::new();
@@ -706,418 +570,314 @@ pub fn marquee_selection(clips: &[SelectableClip], marquee: Rect) -> Vec<String>
     let frame = rect_corners(marquee);
     clips
         .iter()
-        .filter(|clip| polygons_intersect(&clip_corners(&clip.transform), &frame))
-        .map(|clip| clip.id.clone())
+        .filter(|c| polygons_intersect(&clip_corners(&c.transform), &frame))
+        .map(|c| c.id.clone())
         .collect()
 }
-
 /// Visible, editable video clips at `time`, top-most first.
-#[must_use]
 pub fn visible_clips(project: &Project, time: f64) -> Vec<Clip> {
-    let mut clips = Vec::new();
-    for track in &project.tracks {
-        if track.kind != TrackKind::Video || track.locked || track.muted {
-            continue;
-        }
-        for clip in &track.clips {
-            if time >= clip.start && time < clip.start + clip.duration {
-                clips.push(clip.clone());
-            }
-        }
-    }
-    clips
+    project
+        .tracks
+        .iter()
+        .filter(|t| t.kind == TrackKind::Video && !t.locked && !t.muted)
+        .flat_map(|t| &t.clips)
+        .filter(|c| time >= c.start && time < c.start + c.duration)
+        .cloned()
+        .collect()
 }
-
 fn clamp_scale(scale: f64) -> f64 {
     clamp(scale, MIN_ZOOM, MAX_ZOOM)
 }
-
 /// Reads `project.zooms` defensively and normalises the editable fields.
-#[must_use]
 pub fn read_zooms(project: &Project) -> Vec<ZoomSegment> {
     project
         .zooms
         .as_deref()
         .unwrap_or_default()
         .iter()
-        .map(|zoom| ZoomSegment {
-            scale: clamp_scale(finite(zoom.scale, 1.0)),
-            focus: ezdit_model::ZoomFocus {
-                mode: zoom.focus.mode,
-                x: clamp(finite(zoom.focus.x, 0.5), 0.0, 1.0),
-                y: clamp(finite(zoom.focus.y, 0.5), 0.0, 1.0),
-            },
-            ..zoom.clone()
+        .map(|z| ZoomSegment {
+            scale: clamp_scale(finite(z.scale, 1.0)),
+            focus: read_focus(&z.focus),
+            ..z.clone()
         })
         .collect()
 }
-
 fn sample_keyframes(frames: &[ezdit_model::Keyframe], time: f64) -> Option<f64> {
-    let first = frames.first()?;
-    let mut previous = first;
-    for frame in frames {
-        if frame.time == time {
-            return Some(frame.value);
-        }
-        if frame.time > time {
-            let span = frame.time - previous.time;
-            if span <= 0.0 {
-                return Some(frame.value);
-            }
-            let progress = (time - previous.time) / span;
-            return Some(previous.value + (frame.value - previous.value) * progress);
-        }
-        previous = frame;
+    let index = frames.iter().position(|f| f.time >= time)?;
+    let f = &frames[index];
+    if f.time == time || index == 0 {
+        return Some(f.value);
     }
-    Some(previous.value)
+    let prev = &frames[index - 1];
+    let span = f.time - prev.time;
+    Some(if span <= 0.0 {
+        f.value
+    } else {
+        prev.value + (f.value - prev.value) * (time - prev.time) / span
+    })
 }
-
-/// The camera the compositor renders with at `time`: zoom segments win, otherwise the
-/// top-most active clip with transform keyframes.
-#[must_use]
+/// The camera at `time`: zoom segments win, otherwise the top active clip's transform keyframes.
 pub fn preview_camera(project: &Project, time: f64) -> Camera {
-    let width = project.canvas.width.max(1) as f64;
-    let height = project.canvas.height.max(1) as f64;
-    let zooms = read_zooms(project);
-    if let Some(zoom) = zooms
+    let (w, h) = (
+        project.canvas.width.max(1) as f64,
+        project.canvas.height.max(1) as f64,
+    );
+    if let Some(z) = project
+        .zooms
+        .as_deref()
+        .unwrap_or_default()
         .iter()
-        .find(|zoom| time >= zoom.start && time < zoom.end)
+        .find(|z| time >= z.start && time < z.end)
     {
+        let f = read_focus(&z.focus);
         return Camera {
-            scale: clamp_scale(zoom.scale),
-            center_x: zoom.focus.x * width,
-            center_y: zoom.focus.y * height,
+            scale: clamp_scale(finite(z.scale, 1.0)),
+            center_x: f.x * w,
+            center_y: f.y * h,
             velocity_x: 0.0,
             velocity_y: 0.0,
             velocity_scale: 0.0,
         };
     }
-    let camera_clip = project.tracks.iter().find_map(|track| {
-        if track.kind != TrackKind::Video || track.muted {
-            return None;
+    let has_kf = |c: &Clip| {
+        [&c.keyframes.scale, &c.keyframes.x, &c.keyframes.y]
+            .iter()
+            .any(|k| k.as_deref().is_some_and(|f| !f.is_empty()))
+    };
+    let clip = project
+        .tracks
+        .iter()
+        .filter(|t| t.kind == TrackKind::Video && !t.muted)
+        .find_map(|t| {
+            t.clips
+                .iter()
+                .find(|c| time >= c.start && time < c.start + c.duration && has_kf(c))
+        });
+    let mut camera = Camera::centered(w, h);
+    if let Some(c) = clip {
+        if let Some(f) = c.keyframes.scale.as_deref() {
+            camera.scale = clamp_scale(sample_keyframes(f, time).unwrap_or(1.0));
         }
-        track.clips.iter().find(|clip| {
-            time >= clip.start
-                && time < clip.start + clip.duration
-                && (!clip
-                    .keyframes
-                    .scale
-                    .as_deref()
-                    .unwrap_or_default()
-                    .is_empty()
-                    || !clip.keyframes.x.as_deref().unwrap_or_default().is_empty()
-                    || !clip.keyframes.y.as_deref().unwrap_or_default().is_empty())
-        })
-    });
-    let mut camera = Camera::centered(width, height);
-    if let Some(clip) = camera_clip {
-        if let Some(frames) = clip.keyframes.scale.as_deref() {
-            camera.scale = clamp_scale(sample_keyframes(frames, time).unwrap_or(1.0));
+        if let Some(f) = c.keyframes.x.as_deref() {
+            camera.center_x = sample_keyframes(f, time).unwrap_or(w / 2.0);
         }
-        if let Some(frames) = clip.keyframes.x.as_deref() {
-            camera.center_x = sample_keyframes(frames, time).unwrap_or(width / 2.0);
-        }
-        if let Some(frames) = clip.keyframes.y.as_deref() {
-            camera.center_y = sample_keyframes(frames, time).unwrap_or(height / 2.0);
+        if let Some(f) = c.keyframes.y.as_deref() {
+            camera.center_y = sample_keyframes(f, time).unwrap_or(h / 2.0);
         }
     }
     camera
 }
-
-fn camera_scale(camera: &Camera) -> f64 {
-    finite(camera.scale, 1.0).max(1e-4)
+fn camera_scale(c: &Camera) -> f64 {
+    finite(c.scale, 1.0).max(1e-4)
 }
-
 /// Project pixels → camera-space pixels.
-#[must_use]
 pub fn project_point_to_camera(point: Point, camera: &Camera, canvas: Size) -> Point {
-    let scale = camera_scale(camera);
+    let s = camera_scale(camera);
     Point::new(
-        canvas.width.max(1.0) / 2.0 + (point.x - camera.center_x) * scale,
-        canvas.height.max(1.0) / 2.0 + (point.y - camera.center_y) * scale,
+        canvas.width.max(1.0) / 2.0 + (point.x - camera.center_x) * s,
+        canvas.height.max(1.0) / 2.0 + (point.y - camera.center_y) * s,
     )
 }
-
 /// Camera-space pixels → project pixels.
-#[must_use]
 pub fn camera_point_to_project(point: Point, camera: &Camera, canvas: Size) -> Point {
-    let scale = camera_scale(camera);
+    let s = camera_scale(camera);
     Point::new(
-        finite(camera.center_x, 0.0) + (point.x - canvas.width.max(1.0) / 2.0) / scale,
-        finite(camera.center_y, 0.0) + (point.y - canvas.height.max(1.0) / 2.0) / scale,
+        finite(camera.center_x, 0.0) + (point.x - canvas.width.max(1.0) / 2.0) / s,
+        finite(camera.center_y, 0.0) + (point.y - canvas.height.max(1.0) / 2.0) / s,
     )
 }
-
 /// Transforms a project rectangle into camera space.
-#[must_use]
 pub fn camera_rect(rect: Rect, camera: &Camera, canvas: Size) -> Rect {
-    let scale = camera_scale(camera);
-    let center = project_point_to_camera(
+    let s = camera_scale(camera);
+    let c = project_point_to_camera(
         Point::new(rect.x + rect.width / 2.0, rect.y + rect.height / 2.0),
         camera,
         canvas,
     );
     Rect::new(
-        center.x - rect.width * scale / 2.0,
-        center.y - rect.height * scale / 2.0,
-        rect.width * scale,
-        rect.height * scale,
+        c.x - rect.width * s / 2.0,
+        c.y - rect.height * s / 2.0,
+        rect.width * s,
+        rect.height * s,
     )
 }
-
-/// Reads a zoom focus, clamping normalized coordinates.
-#[must_use]
-pub fn read_focus(focus: &ezdit_model::ZoomFocus) -> ezdit_model::ZoomFocus {
-    ezdit_model::ZoomFocus {
+pub(crate) fn read_focus(focus: &ZoomFocus) -> ZoomFocus {
+    ZoomFocus {
         mode: focus.mode,
         x: clamp(finite(focus.x, 0.5), 0.0, 1.0),
         y: clamp(finite(focus.y, 0.5), 0.0, 1.0),
     }
 }
-
 /// The active zoom block at `time`, if any.
-#[must_use]
 pub fn active_zoom(zooms: &[ZoomSegment], time: f64) -> Option<ZoomSegment> {
     zooms
         .iter()
-        .find(|zoom| time >= zoom.start && time < zoom.end)
+        .find(|z| time >= z.start && time < z.end)
         .cloned()
 }
-
 /// World rectangle that the zoomed camera shows.
-#[must_use]
 pub fn zoomed_area(zoom: &ZoomSegment, canvas: Size) -> Rect {
-    let width = canvas.width.max(1.0);
-    let height = canvas.height.max(1.0);
-    let scale = finite(zoom.scale, 1.0).max(MIN_ZOOM);
-    let area_width = width / scale;
-    let area_height = height / scale;
+    let (w, h) = (canvas.width.max(1.0), canvas.height.max(1.0));
+    let s = finite(zoom.scale, 1.0).max(MIN_ZOOM);
     Rect::new(
-        zoom.focus.x * width - area_width / 2.0,
-        zoom.focus.y * height - area_height / 2.0,
-        area_width,
-        area_height,
+        zoom.focus.x * w - w / s / 2.0,
+        zoom.focus.y * h - h / s / 2.0,
+        w / s,
+        h / s,
     )
 }
-
 /// Keeps the framed area inside the canvas.
-#[must_use]
 pub fn clamp_zoom_focus(focus: Point, scale: f64, canvas: Size) -> Point {
-    let width = canvas.width.max(1.0);
-    let height = canvas.height.max(1.0);
-    let factor = finite(scale, 1.0).max(MIN_ZOOM);
-    let half_width = width / factor / 2.0;
-    let half_height = height / factor / 2.0;
-    let min_x = half_width / width;
-    let min_y = half_height / height;
-    Point::new(
-        clamp(finite(focus.x, 0.5), min_x, 1.0 - min_x),
-        clamp(finite(focus.y, 0.5), min_y, 1.0 - min_y),
-    )
+    clamp_zoom_focus_with_overscan(focus, scale, canvas, ZOOM_EDGE_OVERSCAN_DEFAULT)
 }
-
+/// Keeps the framed area inside the canvas with bounded edge overscan.
+///
+/// `edge_overscan == 0` reproduces the legacy `[0.5/scale, 1-0.5/scale]` clamp exactly.
+pub fn clamp_zoom_focus_with_overscan(
+    focus: Point,
+    scale: f64,
+    _canvas: Size,
+    edge_overscan: f64,
+) -> Point {
+    let f = finite(scale, 1.0).max(MIN_ZOOM);
+    let overscan = if edge_overscan.is_finite() {
+        clamp(edge_overscan, 0.0, 0.5)
+    } else {
+        0.0
+    };
+    let margin = (0.5 - overscan) / f;
+    let axis = |value: f64| {
+        let min = margin;
+        let max = 1.0 - margin;
+        if min > max {
+            0.5
+        } else {
+            clamp(finite(value, 0.5), min, max)
+        }
+    };
+    Point::new(axis(focus.x), axis(focus.y))
+}
 /// Points the camera at a world position, switching the segment to `fixed` focus.
-#[must_use]
 pub fn set_zoom_focus(zoom: &ZoomSegment, focus: Point, canvas: Size) -> ZoomSegment {
-    let point = clamp_zoom_focus(focus, zoom.scale, canvas);
+    let p = clamp_zoom_focus(focus, zoom.scale, canvas);
     if zoom.focus.mode == ZoomFocusMode::Fixed
-        && (zoom.focus.x - point.x).abs() < EPSILON
-        && (zoom.focus.y - point.y).abs() < EPSILON
+        && (zoom.focus.x - p.x).abs() < EPSILON
+        && (zoom.focus.y - p.y).abs() < EPSILON
     {
         return zoom.clone();
     }
     ZoomSegment {
-        focus: ezdit_model::ZoomFocus {
+        focus: ZoomFocus {
             mode: ZoomFocusMode::Fixed,
-            x: point.x,
-            y: point.y,
+            x: p.x,
+            y: p.y,
         },
         ..zoom.clone()
     }
 }
-
 /// Sets the zoom factor, keeping the framed area inside the canvas.
-#[must_use]
 pub fn set_zoom_scale(zoom: &ZoomSegment, scale: f64, canvas: Size) -> ZoomSegment {
     let next = clamp(finite(scale, zoom.scale), MIN_ZOOM, MAX_ZOOM);
-    let point = clamp_zoom_focus(Point::new(zoom.focus.x, zoom.focus.y), next, canvas);
-    if (zoom.scale - next).abs() < EPSILON && point.x == zoom.focus.x && point.y == zoom.focus.y {
+    let p = clamp_zoom_focus(Point::new(zoom.focus.x, zoom.focus.y), next, canvas);
+    if (zoom.scale - next).abs() < EPSILON && p.x == zoom.focus.x && p.y == zoom.focus.y {
         return zoom.clone();
     }
     ZoomSegment {
         scale: next,
-        focus: ezdit_model::ZoomFocus {
-            x: point.x,
-            y: point.y,
+        focus: ZoomFocus {
+            x: p.x,
+            y: p.y,
             ..zoom.focus
         },
         ..zoom.clone()
     }
 }
-
-fn js_to_fixed(value: f64, digits: usize) -> f64 {
-    let factor = 10_f64.powi(digits as i32);
-    (value * factor).round() / factor
-}
-
 /// Wheel over the zoom rectangle: up (negative delta) zooms in, clamped to 1×–4×.
-#[must_use]
 pub fn zoom_scale_from_wheel(scale: f64, delta_y: f64) -> f64 {
     let next = finite(scale, 1.0) * (-finite(delta_y, 0.0) * 0.0015).exp();
-    clamp(js_to_fixed(next, 2), MIN_ZOOM, MAX_ZOOM)
+    clamp((next * 100.0).round() / 100.0, MIN_ZOOM, MAX_ZOOM)
 }
-
-fn same_zoom(a: &ZoomSegment, b: &ZoomSegment) -> bool {
-    (a.start - b.start).abs() < EPSILON
-        && (a.end - b.end).abs() < EPSILON
-        && (a.scale - b.scale).abs() < EPSILON
-        && a.focus.mode == b.focus.mode
-        && (a.focus.x - b.focus.x).abs() < EPSILON
-        && (a.focus.y - b.focus.y).abs() < EPSILON
-}
-
-/// Replaces one zoom block's editable fields, keeping auto-edit data and returning the input
-/// unchanged when nothing moved.
-#[must_use]
-pub fn replace_zoom(project: &Project, next: &ZoomSegment) -> Project {
-    let zooms = read_zooms(project);
-    let Some(index) = zooms.iter().position(|zoom| zoom.id == next.id) else {
-        return project.clone();
-    };
-    let current = &zooms[index];
-    let normalized = ZoomSegment {
-        scale: clamp(finite(next.scale, current.scale), MIN_ZOOM, MAX_ZOOM),
-        focus: ezdit_model::ZoomFocus {
-            mode: if next.focus.mode == ZoomFocusMode::Auto {
-                ZoomFocusMode::Auto
-            } else {
-                ZoomFocusMode::Fixed
-            },
-            x: clamp(finite(next.focus.x, current.focus.x), 0.0, 1.0),
-            y: clamp(finite(next.focus.y, current.focus.y), 0.0, 1.0),
-        },
-        ..next.clone()
-    };
-    if same_zoom(current, &normalized) {
-        return project.clone();
-    }
-    let mut result = project.clone();
-    result.zooms = Some(
-        zooms
-            .into_iter()
-            .enumerate()
-            .map(|(position, zoom)| {
-                if position == index {
-                    normalized.clone()
-                } else {
-                    zoom
-                }
-            })
-            .collect(),
-    );
-    result.updated_at = crate::util::now_iso8601();
-    result
-}
-
 /// Rectangle for a webcam bubble corner preset.
-#[must_use]
 pub fn bubble_preset(canvas: Size, size: Size, corner: BubbleCorner, margin: f64) -> Rect {
     let x = match corner {
         BubbleCorner::Nw | BubbleCorner::Sw => margin,
-        BubbleCorner::Ne | BubbleCorner::Se => canvas.width - size.width - margin,
+        _ => canvas.width - size.width - margin,
     };
     let y = match corner {
         BubbleCorner::Nw | BubbleCorner::Ne => margin,
-        BubbleCorner::Sw | BubbleCorner::Se => canvas.height - size.height - margin,
+        _ => canvas.height - size.height - margin,
     };
     Rect::new(x, y, size.width, size.height)
 }
-
 /// A bubble corner snap.
-#[allow(missing_docs)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BubbleSnap {
+    /// The `dx`.
     pub dx: f64,
+    /// The `dy`.
     pub dy: f64,
+    /// The `corner`.
     pub corner: BubbleCorner,
 }
-
 /// Snaps a dragged bubble to the nearest inset corner when it gets close.
-#[must_use]
 pub fn snap_bubble_corner(
     bounds: Rect,
     canvas: Size,
     threshold: f64,
     margin: f64,
 ) -> Option<BubbleSnap> {
-    let mut best: Option<BubbleSnap> = None;
-    for corner in BUBBLE_CORNERS {
-        let preset = bubble_preset(
-            canvas,
-            Size::new(bounds.width, bounds.height),
-            corner,
-            margin,
-        );
-        let dx = preset.x - bounds.x;
-        let dy = preset.y - bounds.y;
-        if dx.abs() > threshold || dy.abs() > threshold {
-            continue;
-        }
-        let distance = dx.abs() + dy.abs();
-        let best_distance = best.map_or(f64::INFINITY, |snap| snap.dx.abs() + snap.dy.abs());
-        if distance < best_distance {
-            best = Some(BubbleSnap { dx, dy, corner });
-        }
-    }
-    best
+    BUBBLE_CORNERS
+        .iter()
+        .filter_map(|&corner| {
+            let p = bubble_preset(
+                canvas,
+                Size::new(bounds.width, bounds.height),
+                corner,
+                margin,
+            );
+            let (dx, dy) = (p.x - bounds.x, p.y - bounds.y);
+            (dx.abs() <= threshold && dy.abs() <= threshold)
+                .then_some((dx.abs() + dy.abs(), BubbleSnap { dx, dy, corner }))
+        })
+        .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
+        .map(|(_, s)| s)
 }
-
 /// Moves a bubble to a corner preset, keeping its current size and rotation.
-#[must_use]
-pub fn place_bubble(
-    transform: &Transform,
-    canvas: Size,
-    corner: BubbleCorner,
-    margin: f64,
-) -> Transform {
-    let rect = effective_rect(transform);
-    let preset = bubble_preset(canvas, Size::new(rect.width, rect.height), corner, margin);
-    Transform {
-        x: preset.x + preset.width / 2.0 - transform.width / 2.0,
-        y: preset.y + preset.height / 2.0 - transform.height / 2.0,
-        ..*transform
-    }
+pub fn place_bubble(t: &Transform, canvas: Size, corner: BubbleCorner, margin: f64) -> Transform {
+    let r = effective_rect(t);
+    let p = bubble_preset(canvas, Size::new(r.width, r.height), corner, margin);
+    let mut t = *t;
+    t.x = p.x + p.width / 2.0 - t.width / 2.0;
+    t.y = p.y + p.height / 2.0 - t.height / 2.0;
+    t
 }
-
 /// Quick-resize a bubble around its centre.
-#[must_use]
-pub fn resize_bubble(transform: &Transform, factor: f64) -> Transform {
-    let scale = safe_scale(transform);
-    let center = clip_center(transform);
-    let rect = effective_rect(transform);
-    let width = (rect.width * factor).max(MIN_SIZE);
-    let height = (rect.height * factor).max(MIN_SIZE);
-    Transform {
-        x: center.x - width / 2.0 / scale,
-        y: center.y - height / 2.0 / scale,
-        width: width / scale,
-        height: height / scale,
-        ..*transform
-    }
+pub fn resize_bubble(t: &Transform, factor: f64) -> Transform {
+    let s = safe_scale(t);
+    let c = clip_center(t);
+    let r = effective_rect(t);
+    let (w, h) = (
+        (r.width * factor).max(MIN_SIZE),
+        (r.height * factor).max(MIN_SIZE),
+    );
+    let mut t = *t;
+    t.x = c.x - w / 2.0 / s;
+    t.y = c.y - h / 2.0 / s;
+    t.width = w / s;
+    t.height = h / s;
+    t
 }
-
 /// Builds the padded content rectangle for a canvas.
-#[must_use]
 pub fn content_rect(canvas: Size, padding: f64) -> Rect {
-    let width = finite(canvas.width, 1.0).max(1.0);
-    let height = finite(canvas.height, 1.0).max(1.0);
-    let factor = 1.0 - (clamp(finite(padding, 0.0), 0.0, 100.0) / 100.0) * 0.4;
-    let inner_width = (width * factor).max(1.0);
-    let inner_height = (height * factor).max(1.0);
+    let (w, h) = (
+        finite(canvas.width, 1.0).max(1.0),
+        finite(canvas.height, 1.0).max(1.0),
+    );
+    let f = 1.0 - (clamp(finite(padding, 0.0), 0.0, 100.0) / 100.0) * 0.4;
     Rect::new(
-        (width - inner_width) / 2.0,
-        (height - inner_height) / 2.0,
-        inner_width,
-        inner_height,
+        (w - w * f) / 2.0,
+        (h - h * f) / 2.0,
+        (w * f).max(1.0),
+        (h * f).max(1.0),
     )
 }

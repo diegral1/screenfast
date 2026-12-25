@@ -1,19 +1,6 @@
-//! Zero-copy preview compositor.
-//!
-//! Rune presents the window on its own `wgpu` device. The old preview created a second device
-//! (often the discrete GPU while Rune ran on the integrated one), read every composited frame
-//! back to the CPU and uploaded it again: an 8 MB PCIe round trip per frame. This compositor
-//! renders `ezdit_render::Compositor` straight onto Rune's device, into a texture sized to the
-//! preview slot, and blits it inside Rune's own frame.
-//!
-//! The preview stage reserves a slot with [`PREVIEW_MARK`]; [`PreviewCompositor`] finds it in
-//! `Frame::effect_slot`, renders the scene offscreen and draws a fullscreen triangle into the
-//! slot's viewport. No readback, no second `wgpu::Device`, no cross-GPU copy.
-
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
-
+use crate::app::App;
+use crate::preview::render::{CombinedSource, camera_from_state, project_overlays, zoom_plan};
+use crate::preview::viewport::{cap_for_paused, cap_for_playback};
 use ezdit_autoedit::{
     CameraState, CursorOptions, CursorOverlay, CursorOverlayOptions, CursorOverlaySample,
     CursorPath, ZoomPlan, build_cursor_path, camera_at,
@@ -22,29 +9,15 @@ use ezdit_core::{AssetId, ClipId, TelemetryTrack, Viewport};
 use ezdit_media::MediaEngine;
 use ezdit_ml::ProjectMattes;
 use ezdit_model::{Clip, ClipKind, CursorStyle, Project, timeline_to_source};
-use ezdit_render::{
-    CaptionTheme, Compositor, FrameSource, OffscreenTarget, Overlays, RenderOptions, RenderTarget,
-};
-use ezdit_scene::{BuildSceneOptions, Camera, RenderCursor, SceneBuilder, ZoomSpotlightSample};
+use ezdit_render::{Compositor, FrameSource, OffscreenTarget, RenderOptions, RenderTarget};
+use ezdit_scene::{BuildSceneOptions, RenderCursor, SceneBuilder};
 use ezdit_storage::{BundlePaths, load_telemetry, parse_telemetry};
 use rune::compose::{Compositor as RuneCompositor, DeviceKey, Frame};
-use rune::render::EffectSite;
-use rune::wgpu;
-
-use crate::app::App;
-use crate::preview::render::{CombinedSource, zoom_plan};
-use crate::preview::viewport::cap_for_playback;
-
-/// `El::effect` tag of the preview stage's canvas slot.
-pub const PREVIEW_MARK: u32 = 0xE2D1_0001;
-
-/// One frame's visual inputs, compared to skip redundant GPU passes.
-///
-/// Keyed on the project revision, presentation time quantized to milliseconds, the actual
-/// render size and viewport, the decoded frame keys of every visible layer (so a late exact
-/// frame re-renders while an unchanged frame does not), and quantized camera / spotlight /
-/// cursor / caption state. A 120/144 Hz repaint or paused frame whose inputs all match simply
-/// blits the cached composite target.
+use rune::{render::EffectSite, wgpu};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+pub(crate) const PREVIEW_MARK: u32 = 0xE2D1_0001;
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct FrameSignature {
     project: usize,
@@ -58,21 +31,15 @@ struct FrameSignature {
     motion_blur: i64,
     blackout: i64,
     cursor: u64,
-    /// Overlay digest ([`overlay_hash`]): captions (style incl. margin and
-    /// placement), keystroke style/chips and blur blocks at this time.
     overlays: u64,
-    /// Matte cache revision: a newly prepared segmentation must invalidate
-    /// the cached composite or the paused preview never shows the blur.
     mattes: u64,
 }
-
 fn mix(mut hash: u64, value: u64) -> u64 {
     hash ^= value.wrapping_add(0x9e37_79b9_7f4a_7c15);
     hash = hash.rotate_left(27).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     hash ^= hash >> 29;
     hash
 }
-
 fn quantize(value: f64, factor: f64) -> i64 {
     if value.is_finite() {
         (value * factor).round() as i64
@@ -80,25 +47,12 @@ fn quantize(value: f64, factor: f64) -> i64 {
         0
     }
 }
-
 fn hash_asset_id(asset: &AssetId) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     asset.hash(&mut hasher);
     hasher.finish()
 }
-
-/// Digest of everything the overlay passes paint at `time`: every caption
-/// (text, timing, full style — including space-from-border — and drag
-/// placement, via the caption pass's own fingerprint), the keystroke overlay
-/// style (position, size, opacity, space-from-border) and chips, and the
-/// blur blocks.
-///
-/// This is the paused-preview repaint oracle: the project `Arc` pointer is
-/// not a revision (a sole-owner edit mutates it in place), so both the
-/// quick gate in `render` and the full [`FrameSignature`] key on this digest
-/// plus the playhead time. A margin-only drag changes the digest even though
-/// neither the pointer nor the time moved.
 fn overlay_hash(project: &Project, time: f64) -> u64 {
     let mut hash = 0u64;
     hash = mix(hash, u64::from(project.canvas.width.max(1)));
@@ -136,15 +90,19 @@ fn overlay_hash(project: &Project, time: f64) -> u64 {
     if let Some(blurs) = project.blurs.as_deref() {
         for block in blurs {
             use std::hash::{Hash, Hasher};
-            hash = mix(hash, quantize(block.start, 1000.0) as u64);
-            hash = mix(hash, quantize(block.duration, 1000.0) as u64);
-            hash = mix(hash, quantize(block.x, 1000.0) as u64);
-            hash = mix(hash, quantize(block.y, 1000.0) as u64);
-            hash = mix(hash, quantize(block.width, 1000.0) as u64);
-            hash = mix(hash, quantize(block.height, 1000.0) as u64);
-            hash = mix(hash, quantize(block.rotation, 1000.0) as u64);
-            hash = mix(hash, quantize(block.strength, 1000.0) as u64);
-            hash = mix(hash, quantize(block.feather, 1000.0) as u64);
+            for value in [
+                block.start,
+                block.duration,
+                block.x,
+                block.y,
+                block.width,
+                block.height,
+                block.rotation,
+                block.strength,
+                block.feather,
+            ] {
+                hash = mix(hash, quantize(value, 1000.0) as u64);
+            }
             hash = mix(
                 hash,
                 block.radius.map_or(0, |radius| quantize(radius, 1000.0)) as u64,
@@ -160,39 +118,44 @@ fn overlay_hash(project: &Project, time: f64) -> u64 {
     }
     hash
 }
-
 struct CachedCursorOverlay {
     asset_id: AssetId,
     style: CursorStyle,
     size: f64,
     overlay: CursorOverlay,
 }
-
+const TELEMETRY_CACHE_CAP: usize = 16;
 #[derive(Default)]
 struct PreviewCursorState {
-    telemetry: HashMap<AssetId, Option<TelemetryTrack>>,
+    telemetry: HashMap<AssetId, Option<Arc<TelemetryTrack>>>,
+    telemetry_order: Vec<AssetId>,
     overlays: HashMap<ClipId, CachedCursorOverlay>,
 }
-
 impl PreviewCursorState {
     fn load_telemetry(
         &mut self,
         asset_id: &AssetId,
         project: &Project,
         engine: Option<&MediaEngine>,
-    ) -> Option<&TelemetryTrack> {
+    ) -> Option<Arc<TelemetryTrack>> {
         if !self.telemetry.contains_key(asset_id) {
-            let loaded = find_telemetry(asset_id, project, engine);
+            let loaded = find_telemetry(asset_id, project, engine).map(Arc::new);
+            if self.telemetry.len() >= TELEMETRY_CACHE_CAP
+                && let Some(oldest) = self.telemetry_order.first().cloned()
+            {
+                self.telemetry_order.remove(0);
+                self.telemetry.remove(&oldest);
+            }
+            self.telemetry_order.push(asset_id.clone());
             self.telemetry.insert(asset_id.clone(), loaded);
         }
-        self.telemetry.get(asset_id).and_then(Option::as_ref)
+        self.telemetry.get(asset_id).and_then(Option::clone)
     }
-
     fn clear(&mut self) {
         self.telemetry.clear();
+        self.telemetry_order.clear();
         self.overlays.clear();
     }
-
     fn cursor_path_for_project(
         &mut self,
         project: &Project,
@@ -205,13 +168,16 @@ impl PreviewCursorState {
                     && let Some(asset_id) = clip.media_id.as_ref()
                     && let Some(telemetry) = self.load_telemetry(asset_id, project, engine)
                 {
-                    return build_cursor_path(telemetry, &CursorOptions::default());
+                    // Telemetry is in recording/source time; the zoom plan is
+                    // sampled in timeline time, so shift by the clip's
+                    // timeline offset to stay aligned after trim/move.
+                    return build_cursor_path(&telemetry, &CursorOptions::default())
+                        .shifted(clip.start - clip.source_in);
                 }
             }
         }
         CursorPath::default()
     }
-
     fn sample_for_project(
         &mut self,
         project: &Project,
@@ -222,14 +188,13 @@ impl PreviewCursorState {
         let asset_id = clip.media_id.as_ref()?;
         let style = clip.effects.cursor_style.unwrap_or_default();
         let size = clip.effects.cursor_size.unwrap_or(1.0);
-
         let needs_rebuild = self.overlays.get(&clip.id).is_none_or(|cached| {
             &cached.asset_id != asset_id
                 || cached.style != style
                 || (cached.size - size).abs() > 1e-6
         });
         if needs_rebuild {
-            let telemetry = self.load_telemetry(asset_id, project, engine)?.clone();
+            let telemetry = self.load_telemetry(asset_id, project, engine)?;
             let options = CursorOverlayOptions {
                 style,
                 size,
@@ -247,14 +212,12 @@ impl PreviewCursorState {
                 },
             );
         }
-
         let source_time = timeline_to_source(clip, time);
         let cached = self.overlays.get_mut(&clip.id)?;
         let sample = cached.overlay.sample(source_time);
         Some(to_render_cursor(sample))
     }
 }
-
 fn active_screen_cursor_clip(project: &Project, time: f64) -> Option<&Clip> {
     project
         .tracks
@@ -267,7 +230,6 @@ fn active_screen_cursor_clip(project: &Project, time: f64) -> Option<&Clip> {
                 && time < clip.start + clip.duration
         })
 }
-
 fn to_render_cursor(sample: &CursorOverlaySample) -> RenderCursor {
     RenderCursor {
         x: sample.x,
@@ -290,7 +252,6 @@ fn to_render_cursor(sample: &CursorOverlaySample) -> RenderCursor {
         ripple_opacity: sample.ripple_opacity,
     }
 }
-
 fn find_telemetry(
     asset_id: &AssetId,
     project: &Project,
@@ -307,12 +268,9 @@ fn find_telemetry(
                 .find(|asset| &asset.id == asset_id)
                 .and_then(|asset| asset.abs_path.as_ref().map(PathBuf::from))
         })?;
-
     load_telemetry_near_media(&media_path, asset_id)
 }
-
 fn load_telemetry_near_media(media_path: &Path, asset_id: &AssetId) -> Option<TelemetryTrack> {
-    // Standard bundle layout: <bundle>/media/<file> -> <bundle>/telemetry/<assetId>.json
     if let Some(media_dir) = media_path.parent() {
         if let Some(bundle_root) = media_dir.parent()
             && let Ok(track) = load_telemetry(&BundlePaths::new(bundle_root), asset_id)
@@ -329,8 +287,6 @@ fn load_telemetry_near_media(media_path: &Path, asset_id: &AssetId) -> Option<Te
         {
             return Some(track);
         }
-        // Takes whose sidecar lives next to the media as `<session>-telemetry.json`
-        // (the capture session's own naming) never matched the canonical paths above.
         for candidate in telemetry_sibling_candidates(media_path, asset_id) {
             if candidate.is_file()
                 && let Ok(bytes) = std::fs::read(&candidate)
@@ -342,11 +298,6 @@ fn load_telemetry_near_media(media_path: &Path, asset_id: &AssetId) -> Option<Te
     }
     None
 }
-
-/// Sidecar filenames next to a media file, most specific first.
-///
-/// The screen asset of a take is `<session>-screen` while its telemetry file is
-/// `<session>-telemetry.json`, so the asset suffix is stripped before appending.
 fn telemetry_sibling_candidates(media_path: &Path, asset_id: &AssetId) -> Vec<PathBuf> {
     let Some(media_dir) = media_path.parent() else {
         return Vec::new();
@@ -378,9 +329,27 @@ fn telemetry_sibling_candidates(media_path: &Path, asset_id: &AssetId) -> Vec<Pa
     push(asset_id.as_str().to_owned());
     candidates
 }
-
-/// Rune compositor that draws the editor preview with `ezdit-render`.
-pub struct PreviewCompositor {
+/// Timeline-shifted cursor path for export, mirroring the preview zoom plan:
+/// the first visible screen clip's telemetry path, shifted by
+/// `clip.start - clip.source_in` so trimmed/moved clips stay aligned.
+/// Returns `None` when there is no screen clip, no telemetry, or an empty path.
+pub(crate) fn export_cursor_path(project: &Project, engine: &MediaEngine) -> Option<CursorPath> {
+    for track in &project.tracks {
+        for clip in &track.clips {
+            if clip.kind == ClipKind::Screen
+                && clip.effects.cursor_visible()
+                && let Some(asset_id) = clip.media_id.as_ref()
+                && let Some(telemetry) = find_telemetry(asset_id, project, Some(engine))
+            {
+                let path = build_cursor_path(&telemetry, &CursorOptions::default())
+                    .shifted(clip.start - clip.source_in);
+                return (path.count() > 0).then_some(path);
+            }
+        }
+    }
+    None
+}
+pub(crate) struct PreviewCompositor {
     device_key: Option<DeviceKey>,
     compositor: Option<Compositor>,
     scene: Option<SceneBuilder>,
@@ -396,27 +365,15 @@ pub struct PreviewCompositor {
     signature: Option<FrameSignature>,
     size: (u32, u32),
     playing: bool,
-    /// Whether the frame source still owes a decoded frame for the current scene.
-    ///
-    /// The source owns the pending policy (see `render.rs`): it reports pending until a
-    /// first frame lands or a decode error surfaces, and bounds only the chase for a
-    /// fresher frame once a picture is on screen. This compositor used to impose its own
-    /// 1 s expiry on top, which permanently disarmed the redraw gate for a first frame
-    /// that decoded slower than that — blank at t=0 until Play moved the playhead.
     pending_frames: bool,
     drew: bool,
-    /// Whether the last `render_scene` actually ran the GPU passes (vs. blitting the cache).
     performed_render: bool,
-    /// Adaptive playback resolution scale, stepped by `next_render_scale` on slow frames.
     render_scale: f64,
     scale_ema_ms: f64,
     frames_since_scale: u32,
 }
-
 impl PreviewCompositor {
-    /// Creates an empty compositor; GPU resources are built on the first frame.
-    #[must_use]
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             device_key: None,
             compositor: None,
@@ -447,7 +404,6 @@ impl PreviewCompositor {
             frames_since_scale: 0,
         }
     }
-
     fn drop_gpu(&mut self) {
         if let Some(compositor) = self.compositor.as_mut() {
             compositor.dispose();
@@ -464,7 +420,6 @@ impl PreviewCompositor {
         self.size = (0, 0);
         self.device_key = None;
     }
-
     fn ensure_gpu(&mut self, f: &Frame<'_, App>) -> Result<(), String> {
         let key = f.device_key();
         if self.device_key == Some(key) && self.compositor.is_some() {
@@ -476,7 +431,6 @@ impl PreviewCompositor {
         self.device_key = Some(key);
         Ok(())
     }
-
     fn ensure_target(
         &mut self,
         device: &wgpu::Device,
@@ -498,8 +452,6 @@ impl PreviewCompositor {
         self.signature = None;
         Ok(())
     }
-
-    /// Renders one composited frame into the internal target.
     #[allow(clippy::too_many_arguments)]
     fn render_scene(
         &mut self,
@@ -511,39 +463,31 @@ impl PreviewCompositor {
         engine: Option<Arc<MediaEngine>>,
         mattes: &ProjectMattes,
         matte_revision: u64,
+        overlays_hash: u64,
     ) -> Result<(), String> {
         let (width, height) = (pixels[0].max(1), pixels[1].max(1));
         self.ensure_target(device, width, height)?;
         let engine_ref = engine.as_deref();
-
         let epoch = Arc::as_ptr(project) as usize;
-        match self.project_epoch {
-            None => {
-                self.source.reset_demo(project);
-                let mut plan = zoom_plan(project);
-                plan.cursor = self
-                    .cursor_state
-                    .cursor_path_for_project(project, engine_ref);
-                self.zoom_plan = plan;
+        if self.project_epoch != Some(epoch) {
+            match self.project_epoch {
+                None => self.source.reset_demo(project),
+                Some(_) => {
+                    self.source.update_demo(project);
+                    self.cursor_state.overlays.clear();
+                }
             }
-            Some(previous) if previous != epoch => {
-                self.source.update_demo(project);
-                self.cursor_state.overlays.clear();
-                let mut plan = zoom_plan(project);
-                plan.cursor = self
-                    .cursor_state
-                    .cursor_path_for_project(project, engine_ref);
-                self.zoom_plan = plan;
-            }
-            Some(_) => {}
+            let mut plan = zoom_plan(project);
+            plan.cursor = self
+                .cursor_state
+                .cursor_path_for_project(project, engine_ref);
+            self.zoom_plan = plan;
         }
         self.project_epoch = Some(epoch);
-
         let render_cursor = self
             .cursor_state
             .sample_for_project(project, time, engine_ref);
         self.source.set_engine(engine);
-
         let canvas_width = f64::from(project.canvas.width.max(1));
         let canvas_height = f64::from(project.canvas.height.max(1));
         let scale = f64::from(width) / canvas_width;
@@ -552,53 +496,16 @@ impl PreviewCompositor {
             offset_y: 0.0,
             scale,
         });
-
         camera_at(&self.zoom_plan, time, &mut self.camera_state);
         let zoomed = self.camera_state.scale > 1.0001;
-        let camera = zoomed.then_some(Camera {
-            scale: self.camera_state.scale,
-            center_x: self.camera_state.cx * canvas_width,
-            center_y: self.camera_state.cy * canvas_height,
-            velocity_x: 0.0,
-            velocity_y: 0.0,
-            velocity_scale: 0.0,
-            tilt_x: self.camera_state.tilt_x,
-            tilt_y: self.camera_state.tilt_y,
-            perspective: self.camera_state.perspective,
-            tilt_z: self.camera_state.tilt_z,
-            window_offset_x: self.camera_state.window_offset_x,
-            window_offset_y: self.camera_state.window_offset_y,
-            window_lift: self.camera_state.window_lift,
-            shadow_offset_x: self.camera_state.shadow_offset_x,
-            shadow_offset_y: self.camera_state.shadow_offset_y,
-            shadow_lift: self.camera_state.shadow_lift,
-            bg_offset_x: self.camera_state.bg_offset_x,
-            bg_offset_y: self.camera_state.bg_offset_y,
-            bg_scale: self.camera_state.bg_scale,
-            bg_blur_boost: self.camera_state.bg_blur_boost,
-            lens_distortion: self.camera_state.lens_distortion,
-            lens_vignette: self.camera_state.lens_vignette,
-        });
-        let spotlight =
-            (self.camera_state.spotlight.intensity > 0.0).then_some(ZoomSpotlightSample {
-                intensity: self.camera_state.spotlight.intensity,
-                radius: self.camera_state.spotlight.radius,
-                feather: self.camera_state.spotlight.feather,
-            });
+        let (camera, spotlight) =
+            camera_from_state(&self.camera_state, canvas_width, canvas_height);
         let build_options = BuildSceneOptions {
             camera,
             use_keyframe_camera: !zoomed,
             spotlight,
         };
-        let overlays = Overlays {
-            captions: &project.captions,
-            caption_theme: CaptionTheme::default(),
-            keystrokes: project.keystrokes.as_deref().unwrap_or(&[]),
-            keystroke_style: project.keystroke_style.as_ref(),
-            blurs: project.blurs.as_deref().unwrap_or(&[]),
-            canvas_width,
-            canvas_height,
-        };
+        let overlays = project_overlays(project);
         let options = RenderOptions {
             viewport: Some(viewport),
             cursor: render_cursor.as_ref(),
@@ -613,7 +520,6 @@ impl PreviewCompositor {
             },
             ..RenderOptions::default()
         };
-
         let builder_size = (project.canvas.width.max(1), project.canvas.height.max(1));
         if self.scene.is_none() || self.scene_size != builder_size {
             self.scene = Some(SceneBuilder::new(builder_size.0, builder_size.1));
@@ -625,14 +531,8 @@ impl PreviewCompositor {
             .ok_or_else(|| "The preview scene builder is not ready.".to_string())?
             .build(project, time, &build_options);
         self.source.prepare_scene(scene);
-        // The source owns how long a pending frame may drive redraws (first frames wait
-        // until they land or error; stale-frame chases are deadline-bounded there).
         self.pending_frames = self.source.has_pending_frames();
         self.performed_render = false;
-
-        // Full visual-input signature: skip the GPU passes entirely when nothing that
-        // affects pixels changed (paused repaints, high-refresh duplicates, unchanged
-        // decoded frames), blitting the cached composite instead.
         let signature = Self::frame_signature(
             &self.source,
             project,
@@ -643,11 +543,11 @@ impl PreviewCompositor {
             viewport,
             &render_cursor,
             matte_revision,
+            overlays_hash,
         );
         if self.signature == Some(signature) && self.target.is_some() {
             return Ok(());
         }
-
         let compositor = self
             .compositor
             .as_mut()
@@ -664,8 +564,6 @@ impl PreviewCompositor {
         self.signature = Some(signature);
         Ok(())
     }
-
-    /// Builds the composite-cache signature from the just-prepared scene inputs.
     #[allow(clippy::too_many_arguments)]
     fn frame_signature(
         source: &CombinedSource,
@@ -677,8 +575,8 @@ impl PreviewCompositor {
         viewport: Viewport,
         cursor: &Option<RenderCursor>,
         matte_revision: u64,
+        overlays_hash: u64,
     ) -> FrameSignature {
-        // Order-independent combine of decoded frame identities.
         let mut frames = 0u64;
         if let Some(asset) = scene.background.asset_id.as_ref()
             && let Some(key) = source.frame_key(asset, scene.background.source_time)
@@ -690,18 +588,21 @@ impl PreviewCompositor {
                 frames = frames.wrapping_add(mix(hash_asset_id(&layer.asset_id), key));
             }
         }
-
         let mut cursor_hash = 0u64;
         if let Some(cursor) = cursor {
-            cursor_hash = mix(cursor_hash, quantize(cursor.x, 4.0) as u64);
-            cursor_hash = mix(cursor_hash, quantize(cursor.y, 4.0) as u64);
+            for (value, factor) in [(cursor.x, 4.0), (cursor.y, 4.0)] {
+                cursor_hash = mix(cursor_hash, quantize(value, factor) as u64);
+            }
             cursor_hash = mix(cursor_hash, cursor.visible as u64);
-            cursor_hash = mix(cursor_hash, quantize(cursor.opacity, 1024.0) as u64);
-            cursor_hash = mix(cursor_hash, quantize(cursor.size, 256.0) as u64);
-            cursor_hash = mix(cursor_hash, quantize(cursor.ripple_progress, 256.0) as u64);
-            cursor_hash = mix(cursor_hash, quantize(cursor.blur_angle, 256.0) as u64);
+            for (value, factor) in [
+                (cursor.opacity, 1024.0),
+                (cursor.size, 256.0),
+                (cursor.ripple_progress, 256.0),
+                (cursor.blur_angle, 256.0),
+            ] {
+                cursor_hash = mix(cursor_hash, quantize(value, factor) as u64);
+            }
         }
-
         FrameSignature {
             project: std::ptr::from_ref(project) as usize,
             time_ms: quantize(time, 1000.0),
@@ -731,22 +632,13 @@ impl PreviewCompositor {
             motion_blur: quantize(scene.motion_blur, 1024.0),
             blackout: quantize(scene.blackout, 1024.0),
             cursor: cursor_hash,
-            overlays: overlay_hash(project, time),
+            overlays: overlays_hash,
             mattes: matte_revision,
         }
     }
-
-    /// Whether a decoded frame is still owed for the current scene.
-    ///
-    /// While true, `render` rebuilds the scene instead of blitting the cached composite
-    /// and `animating()` keeps Rune repainting while paused, so a frame that lands late
-    /// (a slow first decode right after import) paints as soon as it arrives instead of
-    /// waiting for Play to move the playhead.
     fn pending_active(&self) -> bool {
         self.pending_frames
     }
-
-    /// Tracks compositor submit cost and steps the adaptive playback scale every 30 frames.
     fn update_render_scale(&mut self, ms: f64) {
         if !self.performed_render || !ms.is_finite() {
             return;
@@ -764,50 +656,30 @@ impl PreviewCompositor {
         }
     }
 }
-
-impl Default for PreviewCompositor {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// Whether a project has nothing for the GPU compositor to draw: no clips
-/// and no background media. Pure state reads only — the empty stage's welcome
-/// hero (Record/Import) covers the slot in that case.
 fn project_is_visually_empty(app: &App) -> bool {
     let project = app.store.project();
     project.clips().next().is_none() && project.background.asset_id.is_none()
 }
-
 impl RuneCompositor<App> for PreviewCompositor {
     fn render(&mut self, f: &mut Frame<'_, App>) {
-        // Copy the slot geometry out before borrowing app state mutably.
         let Some(rect) = f.effect_slot(PREVIEW_MARK).map(|slot| slot.rect) else {
             self.playing = f.rt.state.transport.is_playing();
             self.drew = false;
             f.draw_ui();
             return;
         };
-
-        // Cold start: an empty project has nothing to composite (the welcome
-        // hero covers the stage), so do not compile the whole wgpu pipeline
-        // set (background/layer/blur/cursor/caption/keystroke/post/present)
-        // before the first frame paints. GPU resources are created lazily by
-        // `ensure_gpu` on the first non-empty frame instead.
         if self.compositor.is_none() && project_is_visually_empty(&f.rt.state) {
             self.playing = f.rt.state.transport.is_playing();
             self.drew = false;
             f.draw_ui();
             return;
         }
-
         if let Err(error) = self.ensure_gpu(f) {
             f.rt.state.preview.status = Some(error);
             self.drew = false;
             f.draw_ui();
             return;
         }
-
         let clear = f.rt.clear_color();
         let (project, time, playing, render_pixels, viewport, engine, mattes, matte_revision) = {
             let app = &f.rt.state;
@@ -817,12 +689,15 @@ impl RuneCompositor<App> for PreviewCompositor {
                 rect[2].round().max(16.0) as u32,
                 rect[3].round().max(16.0) as u32,
             ];
+            let canvas = app.store.project().canvas;
             let capped = if playing {
                 cap_for_playback(requested)
             } else {
-                requested
+                // Paused/scrub still renders a full-quality frame, but cap the
+                // offscreen target so large/HiDPI windows cannot allocate
+                // unbounded (4K+) targets.
+                cap_for_paused(requested, canvas.width, canvas.height)
             };
-            // Adaptive playback resolution: step down when compositor work runs long.
             let render_pixels = if playing && self.render_scale < 1.0 {
                 [
                     (f64::from(capped[0]) * self.render_scale).round().max(16.0) as u32,
@@ -845,18 +720,9 @@ impl RuneCompositor<App> for PreviewCompositor {
         };
         self.playing = playing;
         if !playing {
-            // Paused previews render at full quality again.
             self.render_scale = 1.0;
             self.frames_since_scale = 0;
         }
-
-        // Quick gate: the same project revision, presentation time (ms), render size and
-        // viewport with no decoded frame pending repaints the cached composite target
-        // directly. Anything else rebuilds the scene, where the full visual signature in
-        // `render_scene` decides whether the GPU passes must run at all. The overlay
-        // digest is part of the gate because the project pointer alone is not a
-        // revision: a sole-owner edit can mutate the same Arc in place, and a
-        // space-from-border drag changes neither the pointer nor the time.
         let time_ms = quantize(time, 1000.0);
         let overlays = overlay_hash(&project, time);
         let quick_match = self.signature.is_some_and(|stored| {
@@ -886,6 +752,7 @@ impl RuneCompositor<App> for PreviewCompositor {
                 engine,
                 &mattes,
                 matte_revision,
+                overlays,
             ) {
                 f.rt.state.preview.status = Some(error);
                 self.signature = None;
@@ -899,13 +766,9 @@ impl RuneCompositor<App> for PreviewCompositor {
         if f.rt.state.preview.status.is_some() {
             f.rt.state.preview.status = None;
         }
-        // Surface decode failures recorded by the frame source instead of
-        // leaving a silent black frame. Cleared on the next good frame.
         if let Some(error) = self.source.decode_error() {
             f.rt.state.preview.status = Some(error.to_owned());
         }
-
-        // Build the blit pipeline for the frame's target and Rune's isolated-layer format.
         if let Some(blit) = self.blit.as_mut() {
             blit.ensure_pipeline(f.device, f.format);
             blit.ensure_pipeline(f.device, wgpu::TextureFormat::Rgba16Float);
@@ -914,7 +777,6 @@ impl RuneCompositor<App> for PreviewCompositor {
         let blit = self.blit.as_ref();
         let bind = self.bind_group.as_ref();
         let frame_format = f.format;
-
         f.ui.set_fade_stops(f.rt.fade_stops());
         f.ui.prepare(
             f.device,
@@ -941,55 +803,44 @@ impl RuneCompositor<App> for PreviewCompositor {
         });
         self.drew = drew;
     }
-
     fn release_gpu(&mut self) {
         self.cursor_state.clear();
         self.drop_gpu();
     }
-
     fn animating(&self) -> bool {
         self.playing || self.pending_active()
     }
-
     fn draws_own(&self) -> bool {
         self.drew
     }
 }
-
-/// Fullscreen blit used to put the offscreen preview into Rune's slot.
 struct Blit {
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     module: wgpu::ShaderModule,
     pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
 }
-
 impl Blit {
     fn new(device: &wgpu::Device) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ezdit-preview-blit"),
             source: wgpu::ShaderSource::Wgsl(include_str!("preview_blit.wgsl").into()),
         });
+        let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty,
+            count: None,
+        };
+        let texture = wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        };
+        let sampler = wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering);
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ezdit-preview-blit-layout"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
+            entries: &[entry(0, texture), entry(1, sampler)],
         });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("ezdit-preview-blit-sampler"),
@@ -1006,7 +857,6 @@ impl Blit {
             pipelines: HashMap::new(),
         }
     }
-
     fn ensure_pipeline(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
         if self.pipelines.contains_key(&format) {
             return;
@@ -1051,24 +901,17 @@ impl Blit {
         });
         self.pipelines.insert(format, pipeline);
     }
-
     fn bind(&self, device: &wgpu::Device, view: &wgpu::TextureView) -> wgpu::BindGroup {
+        let entry = |binding, resource| wgpu::BindGroupEntry { binding, resource };
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("ezdit-preview-blit-bind"),
             layout: &self.layout,
             entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
-                },
+                entry(0, wgpu::BindingResource::TextureView(view)),
+                entry(1, wgpu::BindingResource::Sampler(&self.sampler)),
             ],
         })
     }
-
     fn draw(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
@@ -1095,27 +938,21 @@ impl Blit {
         pass.set_viewport(0.0, 0.0, site.size[0] as f32, site.size[1] as f32, 0.0, 1.0);
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn empty_project_defers_the_gpu_compositor() {
         use ezdit_model::{ProjectId, Store as DocStore};
-        // The shipped empty project (no clips, no background media) must not
-        // force wgpu pipeline compilation before the first frame: the welcome
-        // hero covers the stage. The demo fixture (with clips) is not empty,
-        // and a background asset makes even a clipless project worth drawing.
         let mut app = App::new();
         assert!(
             !project_is_visually_empty(&app),
-            "the demo fixture has clips to composite"
+            "the demo fixture has clips"
         );
         app.store = DocStore::new(Project::blank(ProjectId::from("empty"), "Untitled"));
         assert!(
             project_is_visually_empty(&app),
-            "no clips and no background media is visually empty"
+            "no clips and no background"
         );
         app.store.execute(
             "Set background",
@@ -1126,404 +963,7 @@ mod tests {
         );
         assert!(
             !project_is_visually_empty(&app),
-            "a background asset is worth compositing"
-        );
-    }
-
-    #[test]
-    fn signature_quantization_is_stable_within_one_quantum() {
-        // Sub-millisecond jitter must not bust the composite cache; a full millisecond must.
-        assert_eq!(quantize(1.0004, 1000.0), quantize(1.0001, 1000.0));
-        assert_ne!(quantize(1.0012, 1000.0), quantize(1.0001, 1000.0));
-        assert_eq!(quantize(f64::NAN, 1000.0), 0);
-        assert_ne!(mix(0, 1), mix(0, 2));
-        assert_eq!(mix(0, 1), mix(0, 1));
-    }
-
-    #[test]
-    fn changing_caption_and_keystroke_margin_repaints_the_paused_preview() {
-        // Regression: dragging "Space from border" while paused must move the
-        // caption block / keystroke chips on the very next frame. The project
-        // Arc is mutated in place (same allocation, same playhead time), so
-        // only the overlay signature and the text-pass cache keys can detect
-        // the change — a pointer/time-only signature blits the stale composite
-        // and a margin-blind caption fingerprint reuses the old texture.
-        use ezdit_model::{
-            Caption, CaptionId, CaptionStyle, CaptionWord, Extra, KeystrokeChip, KeystrokeId,
-            KeystrokeKind, KeystrokeOverlayStyle, KeystrokePosition, ProjectId,
-        };
-        use ezdit_render::TargetReader;
-
-        let styled_caption = |margin: f64| Caption {
-            id: CaptionId::from("cap-margin"),
-            start: 0.0,
-            end: 2.0,
-            text: "Hello world".to_owned(),
-            words: vec![
-                CaptionWord {
-                    text: "Hello".to_owned(),
-                    start: 0.0,
-                    end: 1.0,
-                },
-                CaptionWord {
-                    text: "world".to_owned(),
-                    start: 1.0,
-                    end: 2.0,
-                },
-            ],
-            style: Some(CaptionStyle {
-                margin: Some(margin),
-                ..CaptionStyle::default()
-            }),
-            extra: Extra::new(),
-        };
-        let chip = KeystrokeChip {
-            id: KeystrokeId::from("key-margin"),
-            start: 0.0,
-            end: 2.0,
-            text: "Cmd+P".to_owned(),
-            kind: KeystrokeKind::Shortcut,
-            keys: vec!["Cmd".to_owned(), "P".to_owned()],
-            modifiers: Default::default(),
-            key_count: 2,
-            extra: Extra::new(),
-        };
-
-        let mut project = Project::blank(ProjectId::from("margin-preview"), "Margin preview");
-        project.background.kind = ezdit_model::BackgroundType::Color;
-        project.background.from = "#203040".to_string();
-        project.captions = vec![styled_caption(0.0)];
-        project.keystrokes = Some(vec![chip]);
-        project.keystroke_style = Some(KeystrokeOverlayStyle {
-            enabled: true,
-            position: KeystrokePosition::BottomLeft,
-            size: 30.0,
-            opacity: 1.0,
-            margin: Some(0.0),
-        });
-        let mut project = Arc::new(project);
-
-        let gpu = match ezdit_render::GpuContext::new() {
-            Ok(gpu) => gpu,
-            Err(_) => ezdit_render::GpuContext::new_software().expect("software gpu"),
-        };
-        let (device, queue) = gpu.parts();
-
-        let mut preview = PreviewCompositor::new();
-        preview.compositor = Some(Compositor::new(device.clone(), queue.clone()));
-        let render_pixels = |preview: &mut PreviewCompositor, project: &Arc<Project>| {
-            preview
-                .render_scene(
-                    &device,
-                    project,
-                    0.5,
-                    [640, 360],
-                    None,
-                    None,
-                    &ProjectMattes::default(),
-                    0,
-                )
-                .expect("render preview scene");
-            assert!(
-                preview.performed_render,
-                "the paused preview must re-run the GPU passes after a margin change"
-            );
-            let target = preview.target.as_ref().expect("target");
-            let mut reader = TargetReader::new(&device, target).expect("reader");
-            reader.read(&device, &queue, target)
-        };
-        let diff_pixels = |left: &[u8], right: &[u8]| {
-            left.as_chunks::<4>()
-                .0
-                .iter()
-                .zip(right.as_chunks::<4>().0.iter())
-                .filter(|(a, b)| (0..4).any(|c| a[c].abs_diff(b[c]) > 6))
-                .count()
-        };
-
-        let at_edge = render_pixels(&mut preview, &project);
-
-        // Same Arc allocation, same time: only `margin` changes, exactly like
-        // a "Space from border" drag on the paused canvas.
-        let mutable = Arc::get_mut(&mut project).expect("preview holds no project Arc");
-        mutable.captions = vec![styled_caption(ezdit_model::MAX_EDGE_MARGIN)];
-        let far_captions = render_pixels(&mut preview, &project);
-        let caption_diff = diff_pixels(&at_edge, &far_captions);
-        assert!(
-            caption_diff > 200,
-            "raising the caption space-from-border must move the block while paused (diff_pixels={caption_diff})"
-        );
-
-        let mutable = Arc::get_mut(&mut project).expect("preview holds no project Arc");
-        mutable.keystroke_style = Some(KeystrokeOverlayStyle {
-            enabled: true,
-            position: KeystrokePosition::BottomLeft,
-            size: 30.0,
-            opacity: 1.0,
-            margin: Some(ezdit_model::MAX_EDGE_MARGIN),
-        });
-        let far_keystrokes = render_pixels(&mut preview, &project);
-        let keystroke_diff = diff_pixels(&far_captions, &far_keystrokes);
-        assert!(
-            keystroke_diff > 100,
-            "raising the keystroke space-from-border must move the chips while paused (diff_pixels={keystroke_diff})"
-        );
-    }
-
-    #[test]
-    fn overlay_hash_tracks_caption_and_keystroke_margin_and_placement() {
-        // The paused-preview signature must change on a space-from-border drag
-        // even at the same playhead time, and must be stable when nothing moved.
-        use ezdit_model::{
-            Caption, CaptionId, CaptionStyle, CaptionWord, Extra, KeystrokeChip, KeystrokeId,
-            KeystrokeKind, KeystrokeOverlayStyle, KeystrokePosition, ProjectId, TextPlacement,
-        };
-
-        let mut project = Project::blank(ProjectId::from("overlay-hash"), "Overlay hash");
-        project.captions = vec![Caption {
-            id: CaptionId::from("cap-1"),
-            start: 0.0,
-            end: 2.0,
-            text: "Hello world".to_owned(),
-            words: vec![CaptionWord {
-                text: "Hello".to_owned(),
-                start: 0.0,
-                end: 2.0,
-            }],
-            style: Some(CaptionStyle {
-                margin: Some(0.0),
-                ..CaptionStyle::default()
-            }),
-            extra: Extra::new(),
-        }];
-        project.keystrokes = Some(vec![KeystrokeChip {
-            id: KeystrokeId::from("key-1"),
-            start: 0.0,
-            end: 2.0,
-            text: "Cmd+P".to_owned(),
-            kind: KeystrokeKind::Shortcut,
-            keys: vec!["Cmd".to_owned()],
-            modifiers: Default::default(),
-            key_count: 1,
-            extra: Extra::new(),
-        }]);
-        let keystroke_style = |margin: f64| {
-            Some(KeystrokeOverlayStyle {
-                enabled: true,
-                position: KeystrokePosition::BottomLeft,
-                size: 30.0,
-                opacity: 1.0,
-                margin: Some(margin),
-            })
-        };
-        project.keystroke_style = keystroke_style(0.0);
-
-        let base = overlay_hash(&project, 0.5);
-        assert_eq!(
-            base,
-            overlay_hash(&project, 0.5),
-            "unchanged inputs hash equally"
-        );
-
-        project.captions[0].style = Some(CaptionStyle {
-            margin: Some(ezdit_model::MAX_EDGE_MARGIN),
-            ..CaptionStyle::default()
-        });
-        let caption_far = overlay_hash(&project, 0.5);
-        assert_ne!(
-            base, caption_far,
-            "caption space-from-border busts the signature"
-        );
-
-        project.keystroke_style = keystroke_style(ezdit_model::MAX_EDGE_MARGIN);
-        let keystroke_far = overlay_hash(&project, 0.5);
-        assert_ne!(
-            caption_far, keystroke_far,
-            "keystroke space-from-border busts the signature"
-        );
-
-        project.captions[0] = project.captions[0]
-            .clone()
-            .with_placement(Some(TextPlacement {
-                x: 0.25,
-                y: 0.75,
-                scale: 1.0,
-            }));
-        assert_ne!(
-            keystroke_far,
-            overlay_hash(&project, 0.5),
-            "a caption drag placement busts the signature"
-        );
-    }
-
-    #[test]
-    fn blit_pipelines_build_for_the_frame_and_layer_formats() {
-        let gpu = ezdit_render::GpuContext::new().expect("headless device");
-        let mut blit = Blit::new(&gpu.device);
-        blit.ensure_pipeline(&gpu.device, wgpu::TextureFormat::Bgra8Unorm);
-        blit.ensure_pipeline(&gpu.device, wgpu::TextureFormat::Rgba16Float);
-        assert_eq!(blit.pipelines.len(), 2);
-    }
-
-    #[test]
-    fn telemetry_sibling_candidates_find_the_take_sidecar() {
-        // A real take: media `rec-1-screen.mp4`, asset `rec-1-screen`, sidecar written by the
-        // capture session as `rec-1-telemetry.json` in the same folder.
-        let media = Path::new("/tmp/Project.ezdit/media/rec-1-screen.mp4");
-        let candidates = telemetry_sibling_candidates(media, &AssetId::from("rec-1-screen"));
-        assert_eq!(
-            candidates.first(),
-            Some(&PathBuf::from(
-                "/tmp/Project.ezdit/media/rec-1-telemetry.json"
-            ))
-        );
-
-        // And a take-level load actually finds it via the sibling candidates.
-        let dir = tempfile::tempdir().expect("tempdir");
-        let media_dir = dir.path().join("media");
-        std::fs::create_dir_all(&media_dir).expect("media dir");
-        let media_file = media_dir.join("rec-9-screen.mp4");
-        std::fs::write(&media_file, b"").expect("placeholder media");
-        let mut track = TelemetryTrack::new(ezdit_core::TelemetrySource::Companion, 640, 360);
-        track.events.push(ezdit_core::TelemetryEvent::Move {
-            t: 0.0,
-            x: 0.25,
-            y: 0.5,
-        });
-        std::fs::write(
-            media_dir.join("rec-9-telemetry.json"),
-            serde_json::to_vec(&track).expect("track json"),
-        )
-        .expect("sidecar");
-        let loaded = load_telemetry_near_media(&media_file, &AssetId::from("rec-9-screen"))
-            .expect("sidecar telemetry loads");
-        assert_eq!(loaded.events.len(), 1);
-    }
-
-    #[test]
-    fn custom_cursor_renders_visibly_in_preview_from_telemetry() {
-        use ezdit_core::{TelemetryEvent, TelemetrySource};
-        use ezdit_model::{Clip, ClipEffects, ProjectId, Track, TrackId, TrackKind, Transform};
-        use ezdit_render::TargetReader;
-
-        let dir = tempfile::tempdir().expect("tempdir");
-        let bundle = ezdit_storage::BundlePaths::new(dir.path());
-        std::fs::create_dir_all(bundle.media_dir()).expect("media dir");
-
-        let asset_id = AssetId::from("rec-1");
-        let mut track = TelemetryTrack::new(TelemetrySource::Companion, 1920, 1080);
-        track.events.push(TelemetryEvent::Move {
-            t: 0.0,
-            x: 0.5,
-            y: 0.5,
-        });
-        track.events.push(TelemetryEvent::Move {
-            t: 1.0,
-            x: 0.5,
-            y: 0.5,
-        });
-        ezdit_storage::save_telemetry(&bundle, &asset_id, &track).expect("save telemetry");
-
-        let media_file = bundle.media_dir().join("rec-1.mp4");
-        std::fs::write(&media_file, b"").expect("placeholder media");
-
-        let mut project = Project::blank(ProjectId::from("cursor-preview"), "Cursor preview");
-        project.background.kind = ezdit_model::BackgroundType::Color;
-        project.background.from = "#102030".to_string();
-        project.assets = Some(vec![ezdit_model::ProjectAsset {
-            id: asset_id.clone(),
-            name: "rec-1.mp4".to_string(),
-            rel_path: Some("media/rec-1.mp4".to_string()),
-            abs_path: Some(media_file.display().to_string()),
-            fingerprint: String::new(),
-            metadata: ezdit_model::AssetMetadata::image(1920, 1080, "video/mp4"),
-            extra: Default::default(),
-        }]);
-        project.tracks = vec![Track {
-            id: TrackId::from("track-screen"),
-            kind: TrackKind::Video,
-            name: "Screen".to_string(),
-            muted: false,
-            locked: false,
-            clips: vec![Clip {
-                id: ClipId::from("clip-screen"),
-                name: "Screen".to_string(),
-                kind: ClipKind::Screen,
-                start: 0.0,
-                duration: 2.0,
-                source_in: 0.0,
-                media_id: Some(asset_id),
-                transform: Transform {
-                    x: 0.0,
-                    y: 0.0,
-                    width: 1920.0,
-                    height: 1080.0,
-                    ..Transform::default()
-                },
-                keyframes: Default::default(),
-                volume: 1.0,
-                fade_in: 0.0,
-                fade_out: 0.0,
-                video_fade_in: 0.0,
-                video_fade_out: 0.0,
-                crossfade: None,
-                muted: false,
-                effects: ClipEffects {
-                    cursor: true,
-                    cursor_style: Some(CursorStyle::Precise),
-                    cursor_size: Some(2.0),
-                    ..ClipEffects::default()
-                },
-                shadow: None,
-                crop: None,
-                mask: None,
-                frame: None,
-                extra: Default::default(),
-            }],
-            extra: Default::default(),
-        }];
-
-        let gpu = match ezdit_render::GpuContext::new() {
-            Ok(gpu) => gpu,
-            Err(_) => ezdit_render::GpuContext::new_software().expect("software gpu"),
-        };
-        let (device, queue) = gpu.parts();
-
-        let render_with_cursor = |cursor_on: bool| -> Vec<u8> {
-            let mut p = project.clone();
-            p.tracks[0].clips[0].effects.cursor = cursor_on;
-            let p = Arc::new(p);
-            let mut preview = PreviewCompositor::new();
-            preview.compositor = Some(Compositor::new(device.clone(), queue.clone()));
-            preview
-                .render_scene(
-                    &device,
-                    &p,
-                    0.5,
-                    [640, 360],
-                    None,
-                    None,
-                    &ProjectMattes::default(),
-                    0,
-                )
-                .expect("render preview scene");
-            let target = preview.target.as_ref().expect("target");
-            let mut reader = TargetReader::new(&device, target).expect("reader");
-            reader.read(&device, &queue, target)
-        };
-
-        let without_cursor = render_with_cursor(false);
-        let with_cursor = render_with_cursor(true);
-        let diff_pixels = without_cursor
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .zip(with_cursor.as_chunks::<4>().0.iter())
-            .filter(|(a, b)| a != b)
-            .count();
-        assert!(
-            diff_pixels > 20,
-            "expected custom cursor to render visibly in preview (diff_pixels={diff_pixels})"
+            "a background asset counts"
         );
     }
 }

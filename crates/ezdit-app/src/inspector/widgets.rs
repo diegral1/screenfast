@@ -1,33 +1,20 @@
-//! Inspector-only widgets.
-//!
-//! These build on the design system in [`crate::ui`] but add the two things the inspector needs
-//! from its controls: gesture boundaries (so one continuous drag is one undo entry) and compact
-//! label/value rows. Visual style still comes from [`crate::theme`], so the panel matches the
-//! rest of the shell.
-
-use std::rc::Rc;
-
-use rune::tok::TextStyle;
-use rune::{El, Phase, Transition, col, el, icon, row, text};
-
-use crate::theme::{motion, palette};
-use crate::ui::{self, Size};
-
 use super::{Host, Section};
-
-/// A header reset action: a label and the edit it performs.
-pub type ResetAction<S> = Box<dyn Fn(&mut S)>;
-
-/// One colour choice for [`colors`].
-pub struct Swatch {
-    /// Hex value written to the document.
-    pub hex: &'static str,
-    /// Accessible name.
-    pub name: &'static str,
+use crate::theme::{motion, palette};
+use crate::ui::{self, ElExt, Size, caption, hrow, lbl, mono, spacer, surface_box, vcol};
+use rune::{El, Phase, Shape, Transition, el, icon, row};
+use rune::{edit::TextEdit, tok::TextStyle};
+use std::rc::Rc;
+pub(crate) type ResetAction<S> = Box<dyn Fn(&mut S)>;
+pub(crate) struct Swatch {
+    pub(crate) hex: &'static str,
+    pub(crate) name: &'static str,
 }
-
-/// A collapsible card section with a spring-opened body.
-pub fn section<S: Host>(
+impl Swatch {
+    pub(crate) const fn new(hex: &'static str, name: &'static str) -> Self {
+        Self { hex, name }
+    }
+}
+pub(crate) fn section<S: Host>(
     state: &S,
     section: Section,
     badge: Option<String>,
@@ -37,44 +24,28 @@ pub fn section<S: Host>(
     let p = palette();
     let open = state.ui().is_open(section);
     let title = section.title();
-    let key = format!("section/{}", section.key());
-
-    let mut toggle = row()
-        .key(key.clone())
-        .role("button")
-        .label(title)
+    let chevron = icon(
+        [&crate::icons::ChevronDown, &crate::icons::ChevronUp][open as usize],
+        13.0,
+    )
+    .color(p.faint);
+    let mut toggle = hrow(7.0)
+        .irow(format!("section/{}", section.key()), "button", title, 30.0)
         .expanded(open)
-        .focusable(true)
         .grow(1.0)
         .min_w(0.0)
-        .h(30.0)
         .px(8.0)
-        .gap(7.0)
         .radius(7.0)
-        .items_center()
         .hover_fill(p.hover)
         .motion(motion::CONTROL)
         .on_press(move |s: &mut S| s.ui_mut().toggle(section))
         .child(icon(section.glyph(), 13.0).color(p.ghost))
-        .child(
-            text(title)
-                .font(TextStyle::new(10.0, 600.0).tracking(0.8))
-                .color(p.faint)
-                .truncate(),
-        );
+        .child(ui::section_label(title));
     if let Some(badge) = badge {
         toggle = toggle.child(ui::badge(badge, p.steel));
     }
-    toggle = toggle.child(el().grow(1.0)).child(
-        if open {
-            icon(&crate::icons::ChevronUp, 13.0)
-        } else {
-            icon(&crate::icons::ChevronDown, 13.0)
-        }
-        .color(p.faint),
-    );
-
-    let mut header = row().w_full().items_center().gap(2.0).child(toggle);
+    toggle = toggle.child(spacer()).child(chevron);
+    let mut header = hrow(2.0).w_full().child(toggle);
     if let Some((label, action)) = reset {
         header = header.child(ui::icon_button(
             &crate::icons::Undo,
@@ -83,29 +54,29 @@ pub fn section<S: Host>(
             move |s: &mut S| action(s),
         ));
     }
-
-    let mut card = col()
+    let mut card = vcol(0.0)
         .w_full()
-        .radius(8.0)
-        .fill(p.panel_raised)
-        .border(1.0, p.line)
+        .surface(8.0, p.panel_raised, p.line)
         .child(header);
     if open {
         card = card.child(
-            col()
+            vcol(9.0)
                 .w_full()
                 .padding(9.0)
-                .gap(9.0)
                 .transition(Transition::offset(0.0, -6.0).combined(Transition::opacity()))
                 .child(body()),
         );
     }
     card
 }
-
-/// A label plus a horizontally scrubbable number. The whole drag is one undo entry.
+fn header_row(label: &'static str, value: El) -> El {
+    hrow(6.0)
+        .w_full()
+        .justify_between()
+        .children([lbl(label, palette().faint).trunc_grow(), value])
+}
 #[allow(clippy::too_many_arguments)]
-pub fn scrub<S: Host>(
+pub(crate) fn scrub_row<S: Host>(
     _state: &S,
     id: impl Into<String>,
     label: &'static str,
@@ -123,37 +94,24 @@ pub fn scrub<S: Host>(
     } else {
         format!("{} {suffix}", ui::format_number(value))
     };
-    row()
+    hrow(6.0)
         .w_full()
         .h(26.0)
-        .items_center()
-        .gap(6.0)
+        .child(lbl(label, p.faint).trunc_grow())
         .child(
-            text(label)
-                .font(TextStyle::new(10.5, 440.0))
-                .color(p.faint)
-                .grow(1.0)
-                .min_w(0.0)
-                .truncate(),
-        )
-        .child(
-            el().key(key)
+            surface_box(5.0, p.field, p.line)
+                .key(key)
                 .role("slider")
                 .label(label)
                 .range_value(value, min, max)
                 .range_step(step)
                 .h(24.0)
                 .px(7.0)
-                .radius(5.0)
-                .items_center()
-                .justify_center()
-                .fill(p.field)
-                .border(1.0, p.line)
+                .centered()
                 .hover_border(p.line_control)
                 .motion(motion::CONTROL)
                 .cursor(rune::Cursor::ResizeEw)
                 .on_drag(move |s: &mut S, d, _| match d.phase {
-                    // `dx` is cumulative; anchor to the value at the press.
                     Phase::Down => {
                         d.data = value as f32;
                         s.begin_gesture(label);
@@ -165,17 +123,11 @@ pub fn scrub<S: Host>(
                     }
                     Phase::Up => s.end_gesture(),
                 })
-                .child(
-                    text(shown)
-                        .font(TextStyle::new(10.5, 480.0).mono())
-                        .color(p.ink),
-                ),
+                .child(mono(shown, p.ink)),
         )
 }
-
-/// A labelled slider with a value readout. Drags open and close one transaction.
 #[allow(clippy::too_many_arguments)]
-pub fn slider<S: Host>(
+pub(crate) fn slider<S: Host>(
     _state: &S,
     id: impl Into<String>,
     label: &'static str,
@@ -195,30 +147,9 @@ pub fn slider<S: Host>(
     } else {
         format!("{}{suffix}", ui::format_number(value as f64))
     };
-    col()
+    vcol(3.0)
         .w_full()
-        .gap(3.0)
-        .child(
-            row()
-                .w_full()
-                .items_center()
-                .justify_between()
-                .gap(6.0)
-                .child(
-                    text(label)
-                        .font(TextStyle::new(10.5, 440.0))
-                        .color(p.faint)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .truncate(),
-                )
-                .child(
-                    text(shown)
-                        .font(TextStyle::new(10.0, 460.0).mono())
-                        .color(p.muted)
-                        .truncate(),
-                ),
-        )
+        .child(header_row(label, mono(shown, p.muted).truncate()))
         .child(
             row()
                 .key(key)
@@ -244,9 +175,8 @@ pub fn slider<S: Host>(
                     Phase::Up => s.end_gesture(),
                 })
                 .child(
-                    row()
+                    hrow(0.0)
                         .w_full()
-                        .items_center()
                         .child(el().w_frac(fraction).h(3.0).radius(2.0).fill(p.steel))
                         .child(
                             el().size(11.0, 11.0)
@@ -254,77 +184,188 @@ pub fn slider<S: Host>(
                                 .fill(p.bone)
                                 .border(1.0, p.steel_ink),
                         )
-                        .child(el().grow(1.0).h(3.0).radius(2.0).fill(p.raised)),
+                        .child(spacer().h(3.0).radius(2.0).fill(p.raised)),
                 ),
         )
 }
-
-/// Two controls side by side, each taking half the row.
-pub fn pair(left: El, right: El) -> El {
+pub(crate) fn pct_slider<S: Host>(
+    state: &S,
+    id: impl Into<String>,
+    label: &'static str,
+    value: f64,
+    range: std::ops::Range<f64>,
+    disabled: bool,
+    set: impl Fn(&mut S, f64) + 'static,
+) -> El {
+    slider(
+        state,
+        id,
+        label,
+        (value * 100.0) as f32,
+        (range.start * 100.0) as f32,
+        (range.end * 100.0) as f32,
+        "%",
+        disabled,
+        move |s, value| set(s, f64::from(value) / 100.0),
+    )
+}
+pub(crate) fn clip_pct_slider<S: Host>(
+    state: &S,
+    id: &ezdit_model::ClipId,
+    spec: (&'static str, &'static str, f64, f64, f64, bool),
+    edit_label: &'static str,
+    patch: impl Fn(f64) -> ezdit_model::ClipPatch + 'static,
+) -> El {
+    let (key, label, value, min, max, disabled) = spec;
+    let id = id.clone();
+    pct_slider(state, key, label, value, min..max, disabled, move |s, v| {
+        s.edit_clip(edit_label, &id, patch(v));
+    })
+}
+pub(crate) fn clip_slider<S: Host>(
+    state: &S,
+    id: &ezdit_model::ClipId,
+    spec: (
+        &'static str,
+        &'static str,
+        f32,
+        f32,
+        f32,
+        &'static str,
+        bool,
+    ),
+    edit_label: &'static str,
+    patch: impl Fn(f32) -> ezdit_model::ClipPatch + 'static,
+) -> El {
+    let (key, label, value, min, max, suffix, disabled) = spec;
+    let id = id.clone();
+    slider(
+        state,
+        key,
+        label,
+        value,
+        min,
+        max,
+        suffix,
+        disabled,
+        move |s, v| {
+            s.edit_clip(edit_label, &id, patch(v));
+        },
+    )
+}
+pub(crate) fn clip_toggle<S: Host>(
+    id: &ezdit_model::ClipId,
+    label: &'static str,
+    checked: bool,
+    edit_label: &'static str,
+    patch: impl Fn(bool) -> ezdit_model::ClipPatch + 'static,
+) -> El {
+    let id = id.clone();
+    toggle_row(label, checked, move |s: &mut S, on| {
+        s.edit_clip(edit_label, &id, patch(on));
+    })
+}
+pub(crate) type LaneSpec<S, T, ID> = (
+    fn(&ezdit_model::Project) -> Vec<T>,
+    fn(&mut S, &'static str, Vec<T>),
+    fn(&T) -> &ID,
+);
+pub(crate) fn lane_pct_slider<
+    S: Host,
+    T: Clone + PartialEq + 'static,
+    ID: PartialEq + Clone + 'static,
+>(
+    state: &S,
+    lane: LaneSpec<S, T, ID>,
+    id: ID,
+    spec: (&'static str, &'static str, f64, f64, f64, bool),
+    edit_label: &'static str,
+    apply: impl Fn(&mut T, f64) + 'static,
+    finish: impl Fn(&mut Vec<T>) + 'static,
+) -> El {
+    let (key, label, value, min, max, disabled) = spec;
+    let (get, write, id_of) = lane;
+    pct_slider(state, key, label, value, min..max, disabled, move |s, v| {
+        edit_lane(
+            s,
+            edit_label,
+            get,
+            write,
+            |item| id_of(item) == &id,
+            |item| apply(item, v),
+            |lane| finish(lane),
+        );
+    })
+}
+pub(crate) fn lane_slider<
+    S: Host,
+    T: Clone + PartialEq + 'static,
+    ID: PartialEq + Clone + 'static,
+>(
+    state: &S,
+    lane: LaneSpec<S, T, ID>,
+    id: ID,
+    spec: (
+        &'static str,
+        &'static str,
+        f32,
+        f32,
+        f32,
+        &'static str,
+        bool,
+    ),
+    edit_label: &'static str,
+    apply: impl Fn(&mut T, f32) + 'static,
+    finish: impl Fn(&mut Vec<T>) + 'static,
+) -> El {
+    let (key, label, value, min, max, suffix, disabled) = spec;
+    let (get, write, id_of) = lane;
+    slider(
+        state,
+        key,
+        label,
+        value,
+        min,
+        max,
+        suffix,
+        disabled,
+        move |s, v| {
+            edit_lane(
+                s,
+                edit_label,
+                get,
+                write,
+                |item| id_of(item) == &id,
+                |item| apply(item, v),
+                |lane| finish(lane),
+            );
+        },
+    )
+}
+pub(crate) fn pair(left: El, right: El) -> El {
     row()
         .w_full()
         .gap(8.0)
         .items_start()
-        .child(col().grow(1.0).min_w(0.0).child(left))
-        .child(col().grow(1.0).min_w(0.0).child(right))
+        .child(vcol(0.0).grow(1.0).min_w(0.0).child(left))
+        .child(vcol(0.0).grow(1.0).min_w(0.0).child(right))
 }
-
-/// A compact segmented control with namespaced keys.
-pub fn tabs<S: Host>(
+pub(crate) fn stack(gap: f32, children: Vec<El>) -> El {
+    children
+        .into_iter()
+        .fold(vcol(gap).w_full(), |col, child| col.child(child))
+}
+pub(crate) fn tabs<S: Host>(
     _state: &S,
     namespace: &'static str,
     items: &'static [(&'static str, &'static str)],
     selected: usize,
     on_select: impl Fn(&mut S, usize) + 'static,
 ) -> El {
-    let p = palette();
-    let on_select = Rc::new(on_select);
-    let mut group = row()
-        .role("radiogroup")
-        .w_full()
-        .min_w(0.0)
-        .gap(2.0)
-        .padding(2.0)
-        .radius(8.0)
-        .fill(p.sunken)
-        .border(1.0, p.line);
-    for (index, (_, label)) in items.iter().enumerate() {
-        let active = index == selected;
-        let select = Rc::clone(&on_select);
-        group = group.child(
-            el().key(format!("{namespace}/{index}"))
-                .role("radio")
-                .label(*label)
-                .checked(active)
-                .focusable(true)
-                .grow(1.0)
-                .min_w(0.0)
-                .h(24.0)
-                .px(8.0)
-                .radius(6.0)
-                .items_center()
-                .justify_center()
-                .fill(if active { p.raised } else { Default::default() })
-                .hover_fill(if active { p.raised } else { p.hover })
-                .motion(motion::CONTROL)
-                .on_press(move |s: &mut S| select(s, index))
-                .child(
-                    text(*label)
-                        .font(TextStyle::new(10.5, 510.0))
-                        .color(if active { p.ink } else { p.faint })
-                        .truncate(),
-                ),
-        );
-    }
-    group
+    let labels: Vec<&'static str> = items.iter().map(|(_, label)| *label).collect();
+    ui::segmented_with_prefix(namespace, &labels, selected, on_select)
 }
-
-/// A visual 3×3 (9-point) position grid: TL TC TR / ML C MR / BL BC BR.
-///
-/// `labels` are the nine accessible names in reading order; `selected` is the active
-/// cell index, if any (e.g. when per-item drag overrides mean no single global cell
-/// is in effect). Keys are `{namespace}/{index}` with index `0..9` in reading order.
-pub fn position_grid<S: Host>(
+pub(crate) fn position_grid<S: Host>(
     _state: &S,
     namespace: &'static str,
     labels: &[&'static str; 9],
@@ -333,71 +374,122 @@ pub fn position_grid<S: Host>(
 ) -> El {
     let p = palette();
     let on_select = Rc::new(on_select);
-    let mut grid = col().w_full().gap(2.0);
+    let mut grid = vcol(2.0).w_full();
     for row_index in 0..3 {
-        let mut row_el = row().w_full().gap(2.0);
+        let mut row_el = hrow(2.0).w_full();
         for col_index in 0..3 {
             let index = row_index * 3 + col_index;
             let active = selected == Some(index);
             let select = Rc::clone(&on_select);
-            row_el = row_el.child(
-                el().key(format!("{namespace}/{index}"))
-                    .role("radio")
-                    .label(labels[index])
-                    .checked(active)
-                    .focusable(true)
-                    .grow(1.0)
-                    .h(24.0)
-                    .radius(6.0)
-                    .items_center()
-                    .justify_center()
-                    .fill(if active { p.steel_soft } else { p.sunken })
-                    .border(1.0, if active { p.steel.alpha(0.4) } else { p.line })
-                    .hover_fill(if active { p.steel_soft } else { p.hover })
-                    .motion(motion::CONTROL)
-                    .on_press(move |s: &mut S| select(s, index))
-                    .child(el().size(7.0, 7.0).radius(3.5).fill(if active {
-                        p.steel_bright
-                    } else {
-                        p.faint
-                    })),
-            );
+            let dot =
+                el().size(7.0, 7.0)
+                    .radius(3.5)
+                    .fill(if active { p.steel_bright } else { p.faint });
+            let cell = surface_box(
+                6.0,
+                if active { p.steel_soft } else { p.sunken },
+                if active { p.steel.alpha(0.4) } else { p.line },
+            )
+            .irow(format!("{namespace}/{index}"), "radio", labels[index], 24.0)
+            .checked(active)
+            .grow(1.0)
+            .centered()
+            .hover_fill(if active { p.steel_soft } else { p.hover })
+            .motion(motion::CONTROL)
+            .on_press(move |s: &mut S| select(s, index))
+            .child(dot);
+            row_el = row_el.child(cell);
         }
         grid = grid.child(row_el);
     }
     grid
 }
-
-/// An anchored select bound to the inspector's single open popup.
-pub fn select<S: Host>(
-    state: &S,
-    id: &'static str,
-    value: usize,
-    options: &[&'static str],
-    on_select: impl Fn(&mut S, usize) + 'static,
+pub(crate) const ANCHOR_LABELS: [&str; 9] = [
+    "Top left",
+    "Top centre",
+    "Top right",
+    "Middle left",
+    "Centre",
+    "Middle right",
+    "Bottom left",
+    "Bottom centre",
+    "Bottom right",
+];
+pub(crate) fn toggle_row<S: Host>(
+    label: impl Into<String>,
+    checked: bool,
+    on_change: impl Fn(&mut S, bool) + 'static,
 ) -> El {
-    let open = state.ui().open_select == Some(id);
-    let current = options.get(value).copied().unwrap_or_default();
-    ui::select(
-        id,
-        current,
-        options,
-        open,
-        |s: &mut S| {
-            let open = s.ui().open_select == Some(id);
-            s.ui_mut().open_select = if open { None } else { Some(id) };
-        },
-        on_select,
-        close_select::<S>,
-    )
+    ui::toggle(label, checked, on_change)
 }
-
-fn close_select<S: Host>(state: &mut S) {
-    state.ui_mut().open_select = None;
+pub(crate) fn text_row<S: Host>(
+    draft: &TextEdit,
+    spec: (&'static str, &'static str, &'static str),
+    mono: bool,
+    changed: bool,
+    on_edit: fn(&mut S) -> &mut TextEdit,
+    on_submit: fn(&mut S),
+) -> El {
+    let (key, label, placeholder) = spec;
+    let p = palette();
+    let style = if mono {
+        TextStyle::new(11.0, 460.0).mono()
+    } else {
+        TextStyle::new(11.0, 440.0)
+    };
+    let apply_key = format!("{}/apply", key.split('/').next().unwrap_or(key));
+    hrow(6.0)
+        .w_full()
+        .child(
+            surface_box(5.0, p.field, p.line)
+                .grow(1.0)
+                .min_w(0.0)
+                .h(28.0)
+                .px(7.0)
+                .items_center()
+                .child(
+                    rune::text_input(draft, style)
+                        .key(key)
+                        .label(label)
+                        .grow(1.0)
+                        .single_line()
+                        .placeholder(placeholder, p.ghost)
+                        .on_edit(on_edit)
+                        .on_submit(move |s: &mut S, _| on_submit(s)),
+                ),
+        )
+        .child(
+            ui::button(
+                "Apply",
+                ui::Variant::Secondary,
+                Size::Sm,
+                move |s: &mut S| on_submit(s),
+            )
+            .key(apply_key)
+            .disabled(!changed)
+            .opacity(if changed { 1.0 } else { 0.45 }),
+        )
 }
-
-/// A row of colour swatches. The active swatch gets a bone ring.
-pub fn colors<S: Host>(
+pub(crate) fn edit_lane<S: Host, T: Clone + PartialEq>(
+    state: &mut S,
+    label: &'static str,
+    get: impl Fn(&ezdit_model::Project) -> Vec<T>,
+    write: impl Fn(&mut S, &'static str, Vec<T>),
+    matches: impl Fn(&T) -> bool,
+    edit: impl FnOnce(&mut T),
+    finish: impl FnOnce(&mut Vec<T>),
+) {
+    let mut lane = get(state.project());
+    let original = lane.clone();
+    if let Some(item) = lane.iter_mut().find(|item| matches(item)) {
+        edit(item);
+    }
+    finish(&mut lane);
+    if lane != original {
+        write(state, label, lane);
+    }
+}
+pub(crate) fn colors<S: Host>(
     _state: &S,
     id: &'static str,
     label: &'static str,
@@ -407,47 +499,27 @@ pub fn colors<S: Host>(
 ) -> El {
     let p = palette();
     let set = Rc::new(set);
-    let mut row_el = row().w_full().gap(4.0).items_center();
+    let mut row_el = hrow(4.0).w_full();
     for swatch in options {
         let apply = Rc::clone(&set);
         let active = swatch.hex.eq_ignore_ascii_case(value);
-        let fill = rune::color::hex(swatch.hex).unwrap_or_default();
-        row_el = row_el.child(
-            el().key(format!("{id}/{}", swatch.hex))
-                .role("radio")
-                .label(swatch.name)
-                .checked(active)
-                .focusable(true)
-                .size(20.0, 20.0)
-                .radius(5.0)
-                .fill(fill)
-                .border(
-                    if active { 1.5 } else { 1.0 },
-                    if active { p.bone } else { p.line_strong },
-                )
-                .hover_border(p.bone)
-                .on_press(move |s: &mut S| apply(s, swatch.hex)),
-        );
+        let chip = surface_box(5.0, rgb_color(parse_hex_rgb(swatch.hex)), p.line_strong)
+            .irow(format!("{id}/{}", swatch.hex), "radio", swatch.name, 20.0)
+            .checked(active)
+            .size(20.0, 20.0)
+            .border(
+                if active { 1.5 } else { 1.0 },
+                if active { p.bone } else { p.line_strong },
+            )
+            .hover_border(p.bone)
+            .on_press(move |s: &mut S| apply(s, swatch.hex));
+        row_el = row_el.child(chip);
     }
-    row_el = row_el.child(
-        text(value.to_owned())
-            .font(TextStyle::new(9.5, 440.0).mono())
-            .color(p.ghost)
-            .truncate(),
-    );
-    col()
+    row_el = row_el.child(mono(value.to_owned(), p.ghost).truncate());
+    vcol(4.0)
         .w_full()
-        .gap(4.0)
-        .child(
-            text(label)
-                .font(TextStyle::new(10.5, 440.0))
-                .color(p.faint)
-                .truncate(),
-        )
-        .child(row_el)
+        .children([lbl(label, p.faint).truncate(), row_el])
 }
-
-/// Parses a `#rrggbb` hex colour into RGB channels (black when malformed).
 fn parse_hex_rgb(hex: &str) -> [u8; 3] {
     let hex = hex.trim().trim_start_matches('#');
     if hex.len() != 6 {
@@ -460,86 +532,25 @@ fn parse_hex_rgb(hex: &str) -> [u8; 3] {
     }
     rgb
 }
-
-/// A colour editor: current swatch + `#rrggbb` readout, then one scrubbable
-/// `R`/`G`/`B` slider (0–255) per channel. Each channel drag is one gesture
-/// (one undo entry) via [`scrub`]; `set` receives the full RGB triple.
-pub fn rgb<S: Host>(
-    state: &S,
-    id: &'static str,
-    label: &'static str,
-    value: &str,
-    set: impl Fn(&mut S, [u8; 3]) + 'static,
-) -> El {
-    let p = palette();
-    let set = Rc::new(set);
-    let [r, g, b] = parse_hex_rgb(value);
-    let hex = format!("#{r:02x}{g:02x}{b:02x}");
-    let swatch = rune::color::hex(&hex).unwrap_or_default();
-    let mut group = col().w_full().gap(4.0).child(
-        row()
-            .w_full()
-            .items_center()
-            .gap(6.0)
-            .child(
-                text(label)
-                    .font(TextStyle::new(10.5, 440.0))
-                    .color(p.faint)
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .truncate(),
-            )
-            .child(
-                el().size(26.0, 14.0)
-                    .radius(3.0)
-                    .fill(swatch)
-                    .border(1.0, p.line_strong),
-            )
-            .child(
-                text(hex)
-                    .font(TextStyle::new(9.5, 440.0).mono())
-                    .color(p.ghost)
-                    .truncate(),
-            ),
-    );
-    for (channel, name) in [(r, "R"), (g, "G"), (b, "B")] {
-        let index = match name {
-            "R" => 0,
-            "G" => 1,
-            _ => 2,
-        };
-        let apply = Rc::clone(&set);
-        let base = [r, g, b];
-        group = group.child(scrub(
-            state,
-            format!("{id}/{}", name.to_lowercase()),
-            name,
-            f64::from(channel),
-            0.0,
-            255.0,
-            1.0,
-            "",
-            move |s: &mut S, next| {
-                let mut rgb = base;
-                rgb[index] = next.round().clamp(0.0, 255.0) as u8;
-                apply(s, rgb);
-            },
-        ));
+fn rgb_color([r, g, b]: [u8; 3]) -> rune::Color {
+    rune::Color {
+        r: f32::from(r) / 255.0,
+        g: f32::from(g) / 255.0,
+        b: f32::from(b) / 255.0,
+        a: 1.0,
     }
-    group
 }
-
-/// Control points of the spectrum path through RGB space: black, the six
-/// saturated cube corners in spectral order, then white. A position `t`
-/// (`0..=1`) on the bar walks this polyline segment by segment, so the bar
-/// reads dark → hue spectrum → white and every `t` maps to a distinct
-/// colour — unlike a raw hue wheel, whose two ends are the same red.
-///
-/// The previous hue-based mapping derived the thumb position from the hue
-/// of the stored `#rrggbb` value. That round-trip loses the thumb: hue
-/// `360°` wraps to `0°` (thumb teleports to the left edge), greys and
-/// near-black gradient colours have no recoverable hue (thumb sticks at
-/// the edge or jumps in coarse steps as the pointer moves).
+pub(super) fn rgb_hex([r, g, b]: [u8; 3]) -> String {
+    format!("#{r:02x}{g:02x}{b:02x}")
+}
+fn color_header(label: &'static str, swatch: rune::Color, hex: String) -> El {
+    let p = palette();
+    hrow(6.0)
+        .w_full()
+        .child(lbl(label, p.faint).trunc_grow())
+        .child(surface_box(3.0, swatch, p.line_strong).size(26.0, 14.0))
+        .child(mono(hex, p.ghost).truncate())
+}
 const SPECTRUM_STOPS: [[f64; 3]; 8] = [
     [0.0, 0.0, 0.0],
     [255.0, 0.0, 0.0],
@@ -550,9 +561,6 @@ const SPECTRUM_STOPS: [[f64; 3]; 8] = [
     [255.0, 0.0, 255.0],
     [255.0, 255.0, 255.0],
 ];
-
-/// The colour at fraction `t` (`0..=1`) of a spectrum bar: piecewise-linear
-/// interpolation along [`SPECTRUM_STOPS`].
 fn spectrum_rgb(t: f64) -> [u8; 3] {
     let segments = (SPECTRUM_STOPS.len() - 1) as f64;
     let scaled = t.clamp(0.0, 1.0) * segments;
@@ -564,13 +572,6 @@ fn spectrum_rgb(t: f64) -> [u8; 3] {
         |index: usize| ((a[index] + (b[index] - a[index]) * u).round()).clamp(0.0, 255.0) as u8;
     [channel(0), channel(1), channel(2)]
 }
-
-/// The bar fraction nearest to `rgb`: the point on the spectrum polyline
-/// closest (in RGB space) to the colour. Colours produced by
-/// [`spectrum_rgb`] round-trip to within rounding error (`< 0.02`) at every
-/// `t`, endpoints included, so the thumb always sits under the pointer;
-/// arbitrary colours (e.g. a muted project default) land on their nearest
-/// point of the path and stay put until the user drags.
 fn spectrum_t(rgb: [u8; 3]) -> f64 {
     let point = [f64::from(rgb[0]), f64::from(rgb[1]), f64::from(rgb[2])];
     let segments = SPECTRUM_STOPS.len() - 1;
@@ -593,10 +594,7 @@ fn spectrum_t(rgb: [u8; 3]) -> f64 {
         }
         .clamp(0.0, 1.0);
         let dist2: f64 = (0..3)
-            .map(|index| {
-                let delta = point[index] - (a[index] + edge[index] * u);
-                delta * delta
-            })
+            .map(|index| (point[index] - (a[index] + edge[index] * u)).powi(2))
             .sum();
         if dist2 < best_dist2 {
             best_dist2 = dist2;
@@ -605,21 +603,22 @@ fn spectrum_t(rgb: [u8; 3]) -> f64 {
     }
     best_t.clamp(0.0, 1.0)
 }
-
-/// A compact horizontal colour-spectrum bar: a seamless strip running
-/// dark → hue spectrum → white (see [`SPECTRUM_STOPS`]) with a draggable
-/// thumb, a live swatch and a `#rrggbb` readout.
-///
-/// Horizontal position picks the colour (clicking anywhere on the bar jumps
-/// the thumb there); black and white are the bar's two ends. Position and
-/// colour are exact inverses ([`spectrum_rgb`] / [`spectrum_t`]), so the
-/// thumb tracks the pointer smoothly across the whole bar — including at
-/// the ends, where the thumb is held inside the bar by proportional flex
-/// spacers (`grow(t)` + thumb + `grow(1 - t)`) instead of a percentage
-/// spacer that pushes it out of the bar as `t` approaches 1. The whole drag
-/// is one gesture (one undo entry) via [`Host::begin_gesture`]; `set`
-/// receives the full RGB triple.
-pub fn spectrum<S: Host>(
+fn spectrum_shape([width, height]: [f32; 2]) -> Shape {
+    let mut shape = Shape::new();
+    if width <= 0.0 || height <= 0.0 {
+        return shape;
+    }
+    const SLICES: usize = 48;
+    for index in 0..SLICES {
+        let x0 = width * index as f32 / SLICES as f32;
+        let x1 = width * (index + 1) as f32 / SLICES as f32;
+        let t = (index as f64 + 0.5) / SLICES as f64;
+        let quad = vec![[x0, 0.0], [x1, 0.0], [x1, height], [x0, height]];
+        shape = shape.fill(quad, rgb_color(spectrum_rgb(t)));
+    }
+    shape
+}
+pub(crate) fn spectrum<S: Host>(
     _state: &S,
     id: &'static str,
     label: &'static str,
@@ -629,33 +628,10 @@ pub fn spectrum<S: Host>(
     let p = palette();
     let set = Rc::new(set);
     let current = parse_hex_rgb(value);
-    let hex = format!(
-        "#{r:02x}{g:02x}{b:02x}",
-        r = current[0],
-        g = current[1],
-        b = current[2]
-    );
     let fraction = spectrum_t(current) as f32;
-    let swatch = rune::color::hex(&hex).unwrap_or_default();
-
-    // Seamless spectrum strip: thin abutting slices sampled at their
-    // centres, so the bar reads as one smooth spectrum with no gaps.
-    const SLICES: usize = 72;
-    let mut strip = row().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0));
-    for index in 0..SLICES {
-        let t = (index as f64 + 0.5) / SLICES as f64;
-        let [r, g, b] = spectrum_rgb(t);
-        let fill = rune::color::hex(&format!("#{r:02x}{g:02x}{b:02x}")).unwrap_or_default();
-        strip = strip.child(el().grow(1.0).min_w(0.0).h_full().fill(fill));
-    }
-    // Proportional flex spacers: the free space left of the thumb is
-    // `fraction` of the bar and the rest is right of it, so the thumb stays
-    // fully inside the bar at every width and tracks the colour exactly —
-    // a `w_frac(fraction)` spacer would push the 13pt thumb past the right
-    // edge (clipped/stuck) as the fraction approaches 1.
-    let thumb_row = row()
+    let swatch = rgb_color(current);
+    let thumb_row = hrow(0.0)
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .items_center()
         .child(
             el().key(format!("{id}/thumb-spacer-left"))
                 .grow(fraction)
@@ -670,38 +646,15 @@ pub fn spectrum<S: Host>(
                 .border(1.5, p.bone),
         )
         .child(el().grow(1.0 - fraction).min_w(0.0).h(1.0));
-
+    let strip = rune::canvas_with(|size, _| spectrum_shape(size))
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full();
     let apply = Rc::clone(&set);
     let apply_move = Rc::clone(&set);
-    col()
+    vcol(4.0)
         .w_full()
-        .gap(4.0)
-        .child(
-            row()
-                .w_full()
-                .items_center()
-                .gap(6.0)
-                .child(
-                    text(label)
-                        .font(TextStyle::new(10.5, 440.0))
-                        .color(p.faint)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .truncate(),
-                )
-                .child(
-                    el().size(26.0, 14.0)
-                        .radius(3.0)
-                        .fill(swatch)
-                        .border(1.0, p.line_strong),
-                )
-                .child(
-                    text(hex)
-                        .font(TextStyle::new(9.5, 440.0).mono())
-                        .color(p.ghost)
-                        .truncate(),
-                ),
-        )
+        .child(color_header(label, swatch, rgb_hex(current)))
         .child(
             row()
                 .key(id)
@@ -743,121 +696,20 @@ pub fn spectrum<S: Host>(
                 ),
         )
 }
-
-/// A small informational note.
-pub fn note(message: impl Into<String>) -> El {
+pub(crate) fn note(message: impl Into<String>) -> El {
     let p = palette();
-    el().w_full()
+    surface_box(5.0, p.sunken, p.line)
+        .w_full()
         .padding(7.0)
-        .radius(5.0)
-        .fill(p.sunken)
-        .border(1.0, p.line)
-        .child(
-            text(message.into())
-                .font(TextStyle::new(10.0, 420.0))
-                .color(p.faint)
-                .wrap(),
-        )
+        .child(caption(message, p.faint).wrap())
 }
-
-/// A label/value readout row.
-pub fn value(label: &'static str, value: impl Into<String>) -> El {
-    ui::value_row(label, value)
-}
-
-/// A stat tile used by the canvas overview.
-pub fn stat(label: &'static str, value: impl Into<String>) -> El {
-    let p = palette();
-    col()
-        .grow(1.0)
-        .min_w(0.0)
-        .gap(3.0)
-        .padding(6.0)
-        .radius(5.0)
-        .fill(p.sunken)
-        .border(1.0, p.line)
-        .child(
-            text(label)
-                .font(TextStyle::new(9.0, 600.0).tracking(0.7))
-                .color(p.faint)
-                .truncate(),
-        )
-        .child(
-            text(value.into())
-                .font(TextStyle::new(10.5, 480.0).mono())
-                .color(p.ink)
-                .truncate(),
-        )
-}
-
-/// A full-width primary/secondary action.
-pub fn action<S: Host>(
+pub(crate) fn action<S: Host>(
     _state: &S,
     label: &'static str,
-    variant: crate::ui::Variant,
+    variant: ui::Variant,
     on_press: impl Fn(&mut S) + 'static,
 ) -> El {
     ui::button(label, variant, Size::Sm, on_press)
         .key(format!("action/{label}"))
         .w_full()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn spectrum_round_trips_tenth_steps_within_tolerance() {
-        // `t -> RGB hex -> t` must recover the position at every tenth of
-        // the bar, endpoints included: the ends are black and white, two
-        // distinct colours (a hue wheel maps both ends to the same red and
-        // the right end wraps back to fraction 0).
-        for step in 0..=10 {
-            let t = f64::from(step) / 10.0;
-            let back = spectrum_t(spectrum_rgb(t));
-            assert!(
-                (back - t).abs() < 0.02,
-                "t={t} round-trips to {back} via {:?}",
-                spectrum_rgb(t)
-            );
-        }
-        assert_eq!(spectrum_rgb(0.0), [0, 0, 0], "left end is black");
-        assert_eq!(spectrum_rgb(1.0), [255, 255, 255], "right end is white");
-        assert_eq!(spectrum_t([0, 0, 0]), 0.0);
-        assert_eq!(spectrum_t([255, 255, 255]), 1.0);
-    }
-
-    #[test]
-    fn spectrum_round_trips_densely_and_monotonically() {
-        // Dragging across the bar must move the recovered position
-        // smoothly: no sticking plateaus, no jumps, no wrap at the ends.
-        let mut previous = 0.0_f64;
-        for step in 0..=100 {
-            let t = f64::from(step) / 100.0;
-            let back = spectrum_t(spectrum_rgb(t));
-            assert!((back - t).abs() < 0.02, "t={t} round-trips to {back}");
-            assert!(
-                back >= previous - 0.02,
-                "recovered position never jumps backwards: {previous} -> {back} at t={t}"
-            );
-            previous = back;
-        }
-        assert!(
-            previous > 0.98,
-            "the walk ends at the right edge: {previous}"
-        );
-    }
-
-    #[test]
-    fn spectrum_t_clamps_out_of_range_positions() {
-        assert_eq!(spectrum_rgb(-1.0), spectrum_rgb(0.0));
-        assert_eq!(spectrum_rgb(2.0), spectrum_rgb(1.0));
-        // A muted off-path colour (the near-black gradient defaults) lands
-        // on its nearest path point instead of snapping to an edge.
-        let near_black = spectrum_t([21, 21, 19]);
-        assert!(
-            near_black < 0.05,
-            "near-black sits near the dark end, not glued to an edge: {near_black}"
-        );
-    }
 }

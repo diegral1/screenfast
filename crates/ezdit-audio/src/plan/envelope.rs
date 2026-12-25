@@ -1,17 +1,9 @@
 //! Audible placement collection, clip gain envelopes and source ranges.
-//!
-//! Ported from `src/engine/audio/envelope.ts`. Times are timeline seconds. The export mixdown and
-//! the preview scheduler both build on these functions so their levels always agree.
-
+use super::{clamp, clamp01, cmp_f64, finite, is_greater};
 use ezdit_core::{AssetId, ClipId, TrackId};
 use ezdit_model::{Clip, ClipKind, Project, Track, TrackKind};
 use serde::Serialize;
-use std::cmp::Ordering;
-
-use super::is_greater;
-
 const EPSILON: f64 = 1e-9;
-
 /// A timeline window in seconds.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AudioRange {
@@ -20,7 +12,6 @@ pub struct AudioRange {
     /// Exclusive end.
     pub end: f64,
 }
-
 /// The kind of source a placement carries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -30,23 +21,27 @@ pub enum PlacementKind {
     /// Audio belonging to a video clip.
     Video,
 }
-
 /// One clip that contributes PCM to the mixdown.
-///
-/// Times are timeline seconds; the exporter maps the output window to the placement range so the
-/// same placement works for a full project or a trimmed export range.
-#[allow(missing_docs)]
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AudioPlacement {
+    /// The `clip_id`.
     pub clip_id: ClipId,
+    /// The `clip_name`.
     pub clip_name: String,
+    /// The `track_id`.
     pub track_id: TrackId,
+    /// The `asset_id`.
     pub asset_id: AssetId,
+    /// The `kind`.
     pub kind: PlacementKind,
+    /// Inclusive start.
     pub start: f64,
+    /// Exclusive end.
     pub end: f64,
+    /// The `source_in`.
     pub source_in: f64,
+    /// The `volume`.
     pub volume: f64,
     /// Seconds of gain ramp at the start, from the schema.
     pub fade_in: f64,
@@ -56,28 +51,10 @@ pub struct AudioPlacement {
     pub crossfade_in: f64,
     /// Equal-power ramp caused by the overlap with the next clip.
     pub crossfade_out: f64,
+    /// The `muted`.
     pub muted: bool,
 }
-
-fn clamp01(value: f64) -> f64 {
-    value.clamp(0.0, 1.0)
-}
-
-fn clamp(value: f64, min: f64, max: f64) -> f64 {
-    value.max(min).min(max)
-}
-
-fn finite(value: f64, fallback: f64) -> f64 {
-    if value.is_finite() { value } else { fallback }
-}
-
-/// Length of the crossfade between two neighbours.
-///
-/// Only the explicit `Clip.crossfade` contract is used: the incoming clip starts earlier than the
-/// previous one ends by exactly that overlap. Legacy touching-clip fades are a visual convention
-/// and do not change the audio mix.
-#[must_use]
-pub fn audio_crossfade_seconds(previous: &Clip, next: &Clip) -> f64 {
+pub(crate) fn audio_crossfade_seconds(previous: &Clip, next: &Clip) -> f64 {
     let overlap = previous.start + previous.duration - next.start;
     let declared = next.crossfade.unwrap_or(0.0);
     if !is_greater(declared, EPSILON) || !is_greater(overlap, EPSILON) {
@@ -88,7 +65,6 @@ pub fn audio_crossfade_seconds(previous: &Clip, next: &Clip) -> f64 {
         .min(previous.duration)
         .min(next.duration)
 }
-
 fn placement_for(
     clip: &Clip,
     track: &Track,
@@ -96,12 +72,16 @@ fn placement_for(
     crossfade_out: f64,
 ) -> Option<AudioPlacement> {
     let asset_id = clip.media_id.clone()?;
-    if clip.muted || clip.volume <= 0.0 || clip.duration <= 0.0 || clip.kind == ClipKind::Image {
+    let audible_kind = clip.kind == ClipKind::Audio || track.kind == TrackKind::Video;
+    if clip.muted
+        || clip.volume <= 0.0
+        || clip.duration <= 0.0
+        || clip.kind == ClipKind::Image
+        || !audible_kind
+    {
         return None;
     }
-    if !(clip.kind == ClipKind::Audio || track.kind == TrackKind::Video) {
-        return None;
-    }
+    let ramp = |value: f64| value.clamp(0.0, clip.duration).max(0.0);
     Some(AudioPlacement {
         clip_id: clip.id.clone(),
         clip_name: clip.name.clone(),
@@ -116,20 +96,14 @@ fn placement_for(
         end: clip.start + clip.duration,
         source_in: clip.source_in,
         volume: clip.volume.max(0.0),
-        fade_in: clip.fade_in.clamp(0.0, clip.duration).max(0.0),
-        fade_out: clip.fade_out.clamp(0.0, clip.duration).max(0.0),
-        crossfade_in: crossfade_in.clamp(0.0, clip.duration).max(0.0),
-        crossfade_out: crossfade_out.clamp(0.0, clip.duration).max(0.0),
+        fade_in: ramp(clip.fade_in),
+        fade_out: ramp(clip.fade_out),
+        crossfade_in: ramp(crossfade_in),
+        crossfade_out: ramp(crossfade_out),
         muted: clip.muted,
     })
 }
-
-/// Collects every audible placement inside `range`.
-///
-/// Audio tracks and video clips that carry a media asset both count; muted tracks and clips are
-/// dropped. The result is sorted by start time, then by track order.
-#[must_use]
-pub fn collect_audio_placements(
+pub(crate) fn collect_audio_placements(
     project: &Project,
     range: Option<AudioRange>,
 ) -> Vec<AudioPlacement> {
@@ -147,61 +121,49 @@ pub fn collect_audio_placements(
             let Some(placement) = placement else {
                 continue;
             };
-            if let Some(range) = range
-                && (placement.end <= range.start || placement.start >= range.end)
-            {
-                continue;
+            let inside = range
+                .is_none_or(|range| placement.end > range.start && placement.start < range.end);
+            if inside {
+                placements.push(placement);
             }
-            placements.push(placement);
         }
     }
-    placements.sort_by(|left, right| {
-        left.start
-            .partial_cmp(&right.start)
-            .unwrap_or(Ordering::Equal)
-    });
+    placements.sort_by(|left, right| cmp_f64(left.start, right.start));
     placements
 }
-
-/// Gain applied to one placement at timeline time `t`.
-///
-/// Combines volume, the schema fade envelopes and equal-power crossfades. Returns `0` outside the
-/// placement so callers can sum placements blindly.
-#[must_use]
-pub fn clip_gain_at(placement: &AudioPlacement, t: f64) -> f64 {
-    if !(t >= placement.start && t < placement.end) {
+pub(crate) fn clip_gain_at(placement: &AudioPlacement, t: f64) -> f64 {
+    if !(t >= placement.start && t < placement.end) || placement.muted || placement.volume <= 0.0 {
         return 0.0;
     }
-    if placement.muted || placement.volume <= 0.0 {
-        return 0.0;
-    }
-
-    let mut gain = placement.volume;
     let elapsed = t - placement.start;
     let remaining = placement.end - t;
-
-    if placement.fade_in > 0.0 {
-        gain *= clamp01(elapsed / placement.fade_in);
-    }
-    if placement.fade_out > 0.0 {
-        gain *= clamp01(remaining / placement.fade_out);
-    }
-
-    if placement.crossfade_in > 0.0 && elapsed < placement.crossfade_in {
-        gain *= (std::f64::consts::FRAC_PI_2 * clamp01(elapsed / placement.crossfade_in)).sin();
-    }
-    if placement.crossfade_out > 0.0 && remaining < placement.crossfade_out {
-        gain *= (std::f64::consts::FRAC_PI_2
-            * clamp01((placement.crossfade_out - remaining) / placement.crossfade_out))
-        .cos();
-    }
-
-    gain
+    let fade = |gain: f64, span: f64, ratio: f64| {
+        if span > 0.0 {
+            gain * clamp01(ratio / span)
+        } else {
+            gain
+        }
+    };
+    let cross = |gain: f64, span: f64, x: f64, fun: fn(f64) -> f64| {
+        if span > 0.0 && x < span {
+            let angle = std::f64::consts::FRAC_PI_2 * clamp01(x / span);
+            gain * fun(angle)
+        } else {
+            gain
+        }
+    };
+    let (fi, fo, ci, co) = (
+        placement.fade_in,
+        placement.fade_out,
+        placement.crossfade_in,
+        placement.crossfade_out,
+    );
+    let gain = fade(placement.volume, fi, elapsed);
+    let gain = fade(gain, fo, remaining);
+    let gain = cross(gain, ci, elapsed, f64::sin);
+    cross(gain, co, co - remaining, f64::cos)
 }
-
-/// Source-media interval needed to render a placement over a timeline window.
-#[must_use]
-pub fn placement_source_range(
+pub(crate) fn placement_source_range(
     placement: &AudioPlacement,
     timeline_start: f64,
     timeline_end: f64,
@@ -218,27 +180,19 @@ pub fn placement_source_range(
     }
     Some((start, end))
 }
-
-/// Smallest useful decode window: never ask the decoder for fewer than a second.
-#[must_use]
-pub fn normalize_audio_range(project: &Project, range: Option<AudioRange>) -> AudioRange {
-    let mut duration: f64 = 0.0;
-    for track in &project.tracks {
-        for clip in &track.clips {
-            duration = duration.max(clip.start + clip.duration);
-        }
-    }
-    duration = duration.max(1.0);
-    let requested_start = range.map_or(0.0, |range| finite(range.start, 0.0));
-    let requested_end = range.map_or(duration, |range| finite(range.end, duration));
-    let start = clamp(requested_start, 0.0, duration);
-    let end = clamp(requested_end, 0.0, duration);
-    if end > start {
-        AudioRange { start, end }
+pub(crate) fn normalize_audio_range(project: &Project, range: Option<AudioRange>) -> AudioRange {
+    let clips = project.tracks.iter().flat_map(|track| track.clips.iter());
+    let duration = clips.fold(1.0_f64, |d, clip| d.max(clip.start + clip.duration));
+    let start = clamp(finite(range.map_or(0.0, |r| r.start), 0.0), 0.0, duration);
+    let end = clamp(
+        finite(range.map_or(duration, |r| r.end), duration),
+        0.0,
+        duration,
+    );
+    let (start, end) = if end > start {
+        (start, end)
     } else {
-        AudioRange {
-            start: 0.0,
-            end: duration,
-        }
-    }
+        (0.0, duration)
+    };
+    AudioRange { start, end }
 }

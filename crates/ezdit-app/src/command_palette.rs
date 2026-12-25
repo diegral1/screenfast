@@ -1,111 +1,65 @@
-//! The command palette (`Cmd/Ctrl+K`).
-//!
-//! A search field over every shell action, with keyboard selection and Enter to run. Commands are
-//! data ([`Command`]) so panels can contribute entries without the palette knowing about them.
-
-use rune::edit::TextEdit;
-use rune::tok::TextStyle;
-use rune::{El, Key, col, el, icon, row, text};
-
-use crate::icons;
-use crate::theme::palette;
-use crate::ui;
-
-/// One palette entry.
-pub struct Command<S: 'static> {
-    /// Stable id.
-    pub id: &'static str,
-    /// Shown name.
-    pub title: &'static str,
-    /// Short context, e.g. "Timeline".
-    pub hint: &'static str,
-    /// Display keybinding.
-    pub keys: String,
-    /// Leading glyph.
-    pub glyph: &'static rune::Icon,
-    /// What running it does.
-    pub run: fn(&mut S),
+use crate::ui::{self, ElExt, caption, hrow};
+use crate::{icons, theme::palette};
+use rune::{El, Key, col, el, icon};
+use rune::{edit::TextEdit, tok::TextStyle};
+pub(crate) struct Command<S: 'static> {
+    pub(crate) id: &'static str,
+    pub(crate) title: &'static str,
+    pub(crate) hint: &'static str,
+    pub(crate) keys: String,
+    pub(crate) glyph: &'static rune::Icon,
+    pub(crate) run: fn(&mut S),
 }
-
-/// Palette state.
 pub struct Palette {
-    /// Whether the overlay is mounted.
-    pub open: bool,
-    /// Search text.
-    pub query: TextEdit,
-    /// Index into the filtered list.
-    pub selected: usize,
+    pub(crate) open: bool,
+    pub(crate) query: TextEdit,
+    pub(crate) selected: usize,
 }
-
-impl Default for Palette {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl Palette {
-    /// A closed, empty palette.
-    #[must_use]
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             open: false,
             query: TextEdit::new(""),
             selected: 0,
         }
     }
-
-    /// Opens the palette with a clean query.
     pub fn open(&mut self) {
+        *self = Self::new();
         self.open = true;
-        self.query = TextEdit::new("");
-        self.selected = 0;
     }
-
-    /// Closes the palette.
     pub fn close(&mut self) {
-        self.open = false;
-        self.query = TextEdit::new("");
-        self.selected = 0;
+        *self = Self::new();
     }
-
-    /// Indices of commands matching the current query, in order.
-    pub fn filtered<S: 'static>(&self, commands: &[Command<S>]) -> Vec<usize> {
+    pub(crate) fn filtered<S: 'static>(&self, commands: &[Command<S>]) -> Vec<usize> {
         let query = self.query.text.trim().to_lowercase();
+        let hit = |c: &Command<S>| {
+            query.is_empty()
+                || c.title.to_lowercase().contains(&query)
+                || c.hint.to_lowercase().contains(&query)
+        };
         commands
             .iter()
             .enumerate()
-            .filter(|(_, command)| {
-                query.is_empty()
-                    || command.title.to_lowercase().contains(&query)
-                    || command.hint.to_lowercase().contains(&query)
-            })
-            .map(|(index, _)| index)
+            .filter(|(_, c)| hit(c))
+            .map(|(i, _)| i)
             .collect()
     }
-
-    /// Moves the selection within `len` entries, wrapping.
-    pub fn move_selection(&mut self, delta: i32, len: usize) {
+    pub(crate) fn move_selection(&mut self, delta: i32, len: usize) {
         if len == 0 {
             self.selected = 0;
             return;
         }
-        let len = len as i32;
-        let next = (self.selected as i32 + delta).rem_euclid(len);
-        self.selected = next as usize;
+        self.selected = (self.selected as i32 + delta).rem_euclid(len as i32) as usize;
     }
-
-    /// Clamps the selection after the query narrows the list.
-    pub fn clamp(&mut self, len: usize) {
-        if len == 0 {
-            self.selected = 0;
-        } else if self.selected >= len {
-            self.selected = len - 1;
-        }
+    pub(crate) fn clamp(&mut self, len: usize) {
+        self.selected = if len == 0 {
+            0
+        } else {
+            self.selected.min(len - 1)
+        };
     }
 }
-
-/// Renders the palette overlay. `None` when closed.
-pub fn view<S: 'static>(
+pub(crate) fn view<S: 'static>(
     state: &Palette,
     commands: &[Command<S>],
     edit: fn(&mut S) -> &mut TextEdit,
@@ -121,7 +75,6 @@ pub fn view<S: 'static>(
     let filtered_len = filtered.len();
     let selected = state.selected.min(filtered_len.saturating_sub(1));
     let submit_list = filtered.clone();
-
     let field = el()
         .key("palette/field")
         .w_full()
@@ -161,7 +114,6 @@ pub fn view<S: 'static>(
                     close(s);
                 }),
         );
-
     let mut list = col()
         .w_full()
         .padding(6.0)
@@ -169,22 +121,15 @@ pub fn view<S: 'static>(
         .max_h(340.0)
         .scroll(rune::ScrollSpec::default());
     if filtered.is_empty() {
-        list = list.child(
-            row()
-                .h(64.0)
-                .w_full()
-                .items_center()
-                .justify_center()
-                .child(
-                    text("No commands match")
-                        .font(TextStyle::new(12.0, 440.0))
-                        .color(p.faint),
-                ),
-        );
+        let empty = hrow(0.0)
+            .h(64.0)
+            .w_full()
+            .centered()
+            .child(caption("No commands match", p.faint));
+        list = list.child(empty);
     } else {
         for (position, index) in filtered.iter().enumerate() {
             let command = &commands[*index];
-            let active = position == selected;
             let run = command.run;
             list = list.child(ui::menu_row(
                 format!("palette/row/{}", command.id),
@@ -192,7 +137,7 @@ pub fn view<S: 'static>(
                 command.title,
                 command.hint,
                 command.keys.clone(),
-                active,
+                position == selected,
                 move |s: &mut S| {
                     run(s);
                     close(s);
@@ -200,28 +145,26 @@ pub fn view<S: 'static>(
             ));
         }
     }
-
-    let footer = row()
-        .w_full()
-        .h(30.0)
-        .px(12.0)
-        .items_center()
-        .justify_between()
+    let hints = hrow(10.0)
+        .children([hint("↑↓", "Navigate"), hint("↵", "Run")])
+        .child(hint("esc", "Close"));
+    let footer = hrow(0.0)
+        .bar(30.0, 12.0)
         .border_sides([1.0, 0.0, 0.0, 0.0], p.line)
-        .child(
-            row()
-                .gap(10.0)
-                .items_center()
-                .child(hint("↑↓", "Navigate"))
-                .child(hint("↵", "Run"))
-                .child(hint("esc", "Close")),
+        .child(hints)
+        .child(caption(format!("{filtered_len} commands"), p.ghost));
+    let card = col()
+        .key("palette/card")
+        .w(560.0)
+        .surface(12.0, p.overlay, p.line_strong)
+        .shadow(24.0, 60.0, p.scrim)
+        .transition(rune::Transition::scale(0.975))
+        .transition_motion(
+            rune::Curve::tween(0.2, rune::Easing::EASE_OUT),
+            rune::Curve::tween(0.12, rune::Easing::EASE_IN),
         )
-        .child(
-            text(format!("{filtered_len} commands"))
-                .font(TextStyle::new(10.0, 460.0))
-                .color(p.ghost),
-        );
-
+        .children([field, list])
+        .child(footer);
     Some(
         el().key("palette")
             .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
@@ -231,31 +174,9 @@ pub fn view<S: 'static>(
             .pt(crate::theme::metrics::HEADER_H + 56.0)
             .on_press(close)
             .modal(true, close)
-            .child(
-                col()
-                    .key("palette/card")
-                    .w(560.0)
-                    .radius(12.0)
-                    .fill(p.overlay)
-                    .border(1.0, p.line_strong)
-                    .shadow(24.0, 60.0, p.scrim)
-                    .transition(rune::Transition::scale(0.975))
-                    .transition_motion(
-                        rune::Curve::tween(0.2, rune::Easing::EASE_OUT),
-                        rune::Curve::tween(0.12, rune::Easing::EASE_IN),
-                    )
-                    .child(field)
-                    .child(list)
-                    .child(footer),
-            ),
+            .child(card),
     )
 }
-
 fn hint(key: &'static str, label: &'static str) -> El {
-    let p = palette();
-    row()
-        .gap(4.0)
-        .items_center()
-        .child(ui::kbd(key))
-        .child(text(label).font(TextStyle::new(10.0, 440.0)).color(p.ghost))
+    hrow(4.0).children([ui::kbd(key), caption(label, palette().ghost)])
 }

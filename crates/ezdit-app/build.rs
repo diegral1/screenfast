@@ -1,9 +1,7 @@
 //! Embeds the application icon and version metadata into `screenfast.exe` on Windows.
-
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=../../assets/screenfast.ico");
-
     #[cfg(target_os = "windows")]
     {
         let mut res = winresource::WindowsResource::new();

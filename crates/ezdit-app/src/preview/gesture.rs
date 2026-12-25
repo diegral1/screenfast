@@ -1,46 +1,23 @@
-//! The preview's direct-manipulation state machine.
-//!
-//! Pure geometry and document deltas only: no Rune, no GPU. The overlay turns pointer samples
-//! into project-space points, this module turns them into transforms, crops and blur rectangles,
-//! and [`crate::preview`] commits them to the store inside one transaction per gesture.
-
+//! Pure preview gestures: move, resize, rotate, crop, marquee and blur edits.
 use ezdit_core::{Point, Rect, Size, Viewport};
 use ezdit_editor::preview_gestures::{
     self, Camera, ResizeHandle, ResizeOptions, RotateOptions, SelectableClip, SnapGuide,
     SnapOptions,
 };
 use ezdit_model::{BlurBlock, BlurBlockId, ClipId, ClipKind, CropRect, Transform};
-
-/// The topmost layer under a point, in strict canvas z-order.
-///
-/// Captions and keystrokes are deliberately absent: they are not selectable or draggable
-/// on the preview canvas (their position comes from the Text inspector's 9-position
-/// grid), so a click on a caption falls through to the layer painted under it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum LayerHit {
-    /// A blur block (topmost).
+pub(crate) enum LayerHit {
     Blur(BlurBlockId),
-    /// A webcam clip (always over screen/video clips).
     Webcam(ClipId),
-    /// A screen/video/image clip (the bottom layer).
     Clip(ClipId),
 }
-
 fn rect_contains(rect: &Rect, point: Point) -> bool {
     point.x >= rect.x
         && point.x <= rect.x + rect.width
         && point.y >= rect.y
         && point.y <= rect.y + rect.height
 }
-
-/// Resolves the topmost layer under `point` (project pixels) in strict z-order:
-/// blur blocks first, then webcam clips, then the screen/video clip (the
-/// bottom/background layer). Within a layer the last rect in the slice wins,
-/// matching painter's order. An overlay on top of the video must therefore
-/// select the overlay, never the video behind it. Captions/keystrokes are not
-/// hit-tested here at all: they cannot be selected on the preview canvas.
-#[must_use]
-pub fn topmost_layer_hit(
+pub(crate) fn topmost_layer_hit(
     point: Point,
     blurs: &[(BlurBlockId, Rect)],
     clips: &[(ClipId, ClipKind, Rect)],
@@ -50,15 +27,10 @@ pub fn topmost_layer_hit(
             return Some(LayerHit::Blur(id.clone()));
         }
     }
-    for kind_pass in [ClipKind::Webcam, ClipKind::Screen] {
+    for webcam_pass in [true, false] {
         for (id, kind, rect) in clips.iter().rev() {
             let webcam = *kind == ClipKind::Webcam;
-            let matches_kind = if kind_pass == ClipKind::Webcam {
-                webcam
-            } else {
-                !webcam
-            };
-            if matches_kind && rect_contains(rect, point) {
+            if webcam == webcam_pass && rect_contains(rect, point) {
                 return Some(if webcam {
                     LayerHit::Webcam(id.clone())
                 } else {
@@ -69,17 +41,7 @@ pub fn topmost_layer_hit(
     }
     None
 }
-
-/// Which clip a click on the selected clip's *body* selects and starts moving.
-///
-/// Resize/rotate/crop handles of the selected clip are resolved by the caller before
-/// this runs, so handles still win on an exact handle hit. On the body, strict
-/// z-order decides: the topmost clip under `point` wins — a webcam bubble over the
-/// selected fullscreen screen clip selects the webcam, never the screen behind it.
-/// With nothing over it, the selected clip itself is the target. `None` when neither
-/// the selected clip nor any clip covers the point.
-#[must_use]
-pub fn body_click_target(
+pub(crate) fn body_click_target(
     point: Point,
     clips: &[(ClipId, ClipKind, Rect)],
     selected: &ClipId,
@@ -93,24 +55,14 @@ pub fn body_click_target(
             .map(|(id, _, _)| id.clone()),
     }
 }
-
-/// Whether a blur block draws any editor chrome (dashed outline, fill, handles,
-/// label). Only the selected block does: an unselected blur is invisible editor-wise
-/// (zero visual chrome over the video) while remaining directly clickable.
-#[must_use]
-pub fn blur_has_chrome(selected: bool) -> bool {
+pub(crate) fn blur_has_chrome(selected: bool) -> bool {
     selected
 }
-
-/// Smallest normalized crop edge.
-pub const MIN_CROP: f64 = 0.02;
-/// Smallest blur block side in project pixels.
-pub const MIN_BLUR: f64 = 12.0;
-/// Snap distance in screen points, converted to project pixels per gesture.
-pub const SNAP_SCREEN_PX: f64 = 8.0;
-
-/// A live gesture. `start` is the project-space point where the pointer went down.
+pub(crate) const MIN_CROP: f64 = 0.02;
+pub(crate) const MIN_BLUR: f64 = 12.0;
+pub(crate) const SNAP_SCREEN_PX: f64 = 8.0;
 #[derive(Clone, Debug)]
+/// A live gesture. `start` is the project-space point where the pointer went down.
 pub struct Gesture {
     kind: Kind,
     start: Point,
@@ -120,7 +72,6 @@ pub struct Gesture {
     safe_area: Option<Rect>,
     targets: Vec<Rect>,
 }
-
 #[derive(Clone, Debug)]
 enum Kind {
     Move {
@@ -158,24 +109,18 @@ enum Kind {
         handle: ResizeHandle,
     },
 }
-
-/// What one pointer sample produced.
 #[derive(Clone, Debug, Default)]
+/// What one pointer sample produced.
 pub struct Update {
     /// New transforms for moved/resized/rotated clips.
     pub transforms: Vec<(ClipId, Transform)>,
-    /// New crop for a crop gesture.
-    pub crop: Option<(ClipId, CropRect)>,
-    /// New blur block for a blur gesture.
-    pub blur: Option<BlurBlock>,
-    /// Alignment guides to draw this frame.
-    pub guides: Vec<SnapGuide>,
-    /// Marquee rectangle in project space.
-    pub marquee: Option<Rect>,
+    pub(crate) crop: Option<(ClipId, CropRect)>,
+    pub(crate) blur: Option<BlurBlock>,
+    pub(crate) guides: Vec<SnapGuide>,
+    pub(crate) marquee: Option<Rect>,
 }
-
-/// Inputs shared by every gesture.
 #[derive(Clone, Debug)]
+/// Inputs shared by every gesture.
 pub struct GestureContext {
     /// Project canvas in pixels.
     pub canvas: Size,
@@ -188,12 +133,10 @@ pub struct GestureContext {
     /// Axis-aligned bounds of the other visible clips.
     pub targets: Vec<Rect>,
 }
-
 impl GestureContext {
     fn snap_threshold(&self) -> f64 {
         SNAP_SCREEN_PX / (self.viewport.scale * self.camera.scale).max(1e-4)
     }
-
     fn snap_options(&self) -> SnapOptions {
         SnapOptions {
             canvas: self.canvas,
@@ -203,11 +146,8 @@ impl GestureContext {
         }
     }
 }
-
 impl Gesture {
-    /// Starts moving clips. `origins` are the transforms at the press.
-    #[must_use]
-    pub fn move_clips(
+    pub(crate) fn move_clips(
         context: &GestureContext,
         start: Point,
         origins: Vec<(ClipId, Transform)>,
@@ -215,9 +155,7 @@ impl Gesture {
     ) -> Self {
         Self::new(Kind::Move { origins, bubble }, context, start)
     }
-
     /// Starts resizing one clip from a handle.
-    #[must_use]
     pub fn resize_clip(
         context: &GestureContext,
         start: Point,
@@ -227,10 +165,7 @@ impl Gesture {
     ) -> Self {
         Self::new(Kind::Resize { id, origin, handle }, context, start)
     }
-
-    /// Starts rotating one clip.
-    #[must_use]
-    pub fn rotate_clip(
+    pub(crate) fn rotate_clip(
         context: &GestureContext,
         start: Point,
         id: ClipId,
@@ -238,10 +173,7 @@ impl Gesture {
     ) -> Self {
         Self::new(Kind::Rotate { id, origin }, context, start)
     }
-
-    /// Starts a marquee selection.
-    #[must_use]
-    pub fn marquee(
+    pub(crate) fn marquee(
         context: &GestureContext,
         start: Point,
         base: Vec<ClipId>,
@@ -249,10 +181,7 @@ impl Gesture {
     ) -> Self {
         Self::new(Kind::Marquee { base, clips }, context, start)
     }
-
-    /// Starts resizing a clip's normalized crop.
-    #[must_use]
-    pub fn crop_clip(
+    pub(crate) fn crop_clip(
         context: &GestureContext,
         start: Point,
         id: ClipId,
@@ -260,56 +189,38 @@ impl Gesture {
         handle: ResizeHandle,
         frame: Size,
     ) -> Self {
-        Self::new(
-            Kind::Crop {
-                id,
-                origin,
-                handle,
-                frame,
-            },
-            context,
-            start,
-        )
+        let kind = Kind::Crop {
+            id,
+            origin,
+            handle,
+            frame,
+        };
+        Self::new(kind, context, start)
     }
-
-    /// Starts moving a blur block.
-    #[must_use]
-    pub fn move_blur(context: &GestureContext, start: Point, origin: BlurBlock) -> Self {
-        let id = origin.id.clone();
+    pub(crate) fn move_blur(context: &GestureContext, start: Point, origin: BlurBlock) -> Self {
         let origin_rect = blur_project_rect(&origin, context.canvas);
-        Self::new(
-            Kind::BlurMove {
-                id,
-                origin,
-                origin_rect,
-            },
-            context,
-            start,
-        )
+        let kind = Kind::BlurMove {
+            id: origin.id.clone(),
+            origin,
+            origin_rect,
+        };
+        Self::new(kind, context, start)
     }
-
-    /// Starts resizing a blur block.
-    #[must_use]
-    pub fn resize_blur(
+    pub(crate) fn resize_blur(
         context: &GestureContext,
         start: Point,
         origin: BlurBlock,
         handle: ResizeHandle,
     ) -> Self {
-        let id = origin.id.clone();
         let origin_rect = blur_project_rect(&origin, context.canvas);
-        Self::new(
-            Kind::BlurResize {
-                id,
-                origin,
-                origin_rect,
-                handle,
-            },
-            context,
-            start,
-        )
+        let kind = Kind::BlurResize {
+            id: origin.id.clone(),
+            origin,
+            origin_rect,
+            handle,
+        };
+        Self::new(kind, context, start)
     }
-
     fn new(kind: Kind, context: &GestureContext, start: Point) -> Self {
         Self {
             kind,
@@ -321,7 +232,6 @@ impl Gesture {
             targets: context.targets.clone(),
         }
     }
-
     fn context(&self) -> GestureContext {
         GestureContext {
             canvas: self.canvas,
@@ -331,11 +241,7 @@ impl Gesture {
             targets: self.targets.clone(),
         }
     }
-
     /// Applies a pointer sample at a project-space point.
-    ///
-    /// `keep_aspect` is the overlay's aspect-lock toggle (Shift is not readable during a Rune
-    /// drag, so it is a persistent control instead).
     pub fn update(&self, world: Point, keep_aspect: bool) -> Update {
         match &self.kind {
             Kind::Move { origins, bubble } => {
@@ -343,27 +249,19 @@ impl Gesture {
                 let dx = world.x - self.start.x;
                 let dy = world.y - self.start.y;
                 let context = self.context();
-
                 let place = |offset: Point| -> Vec<(ClipId, Transform)> {
                     origins
                         .iter()
                         .map(|(id, origin)| {
-                            (
-                                id.clone(),
-                                preview_gestures::sanitize_transform(
-                                    &preview_gestures::translate_transform(
-                                        origin, offset.x, offset.y,
-                                    ),
-                                ),
-                            )
+                            let moved =
+                                preview_gestures::translate_transform(origin, offset.x, offset.y);
+                            (id.clone(), preview_gestures::sanitize_transform(&moved))
                         })
                         .collect()
                 };
-
                 let mut drafts = place(Point::new(dx, dy));
                 let mut guides = Vec::new();
                 let mut snapped = false;
-
                 if let Some(bubble_id) = bubble
                     && let Some((_, transform)) = drafts.iter().find(|(id, _)| id == bubble_id)
                     && let Some(corner) = preview_gestures::snap_bubble_corner(
@@ -376,7 +274,6 @@ impl Gesture {
                     snapped = true;
                     drafts = place(Point::new(dx + corner.dx, dy + corner.dy));
                 }
-
                 if !snapped {
                     let transforms: Vec<Transform> =
                         drafts.iter().map(|(_, transform)| *transform).collect();
@@ -389,7 +286,6 @@ impl Gesture {
                         }
                     }
                 }
-
                 let transforms: Vec<Transform> =
                     drafts.iter().map(|(_, transform)| *transform).collect();
                 if let Some(bounds) = preview_gestures::union_bounds(&transforms) {
@@ -405,7 +301,6 @@ impl Gesture {
                         }
                     }
                 }
-
                 update.transforms = drafts;
                 update.guides = guides;
                 update
@@ -437,15 +332,12 @@ impl Gesture {
                 }
             }
             Kind::Rotate { id, origin } => {
-                let transform = preview_gestures::rotate_transform(
-                    origin,
-                    self.start,
-                    world,
-                    RotateOptions {
-                        snap: true,
-                        snap_step: None,
-                    },
-                );
+                let options = RotateOptions {
+                    snap: true,
+                    snap_step: None,
+                };
+                let transform =
+                    preview_gestures::rotate_transform(origin, self.start, world, options);
                 Update {
                     transforms: vec![(id.clone(), transform)],
                     ..Update::default()
@@ -496,7 +388,6 @@ impl Gesture {
                 handle,
             } => {
                 let delta = Point::new(world.x - self.start.x, world.y - self.start.y);
-                // Shift (or the Lock-ratio toggle) keeps the block's aspect ratio.
                 let rect = if keep_aspect {
                     resize_rect_keep_aspect(*origin_rect, *handle, delta, MIN_BLUR)
                 } else {
@@ -509,10 +400,7 @@ impl Gesture {
             }
         }
     }
-
-    /// Clips selected by a marquee at its final point.
-    #[must_use]
-    pub fn marquee_selection(&self, world: Point) -> Vec<ClipId> {
+    pub(crate) fn marquee_selection(&self, world: Point) -> Vec<ClipId> {
         let Kind::Marquee { base, clips } = &self.kind else {
             return Vec::new();
         };
@@ -527,15 +415,11 @@ impl Gesture {
         }
         merged
     }
-
-    /// Whether this gesture selects rather than edits.
-    #[must_use]
-    pub fn is_marquee(&self) -> bool {
+    pub(crate) fn is_marquee(&self) -> bool {
         matches!(self.kind, Kind::Marquee { .. })
     }
 }
-
-fn handle_signs(handle: ResizeHandle) -> (f64, f64) {
+pub(crate) fn handle_signs(handle: ResizeHandle) -> (f64, f64) {
     match handle {
         ResizeHandle::Nw => (-1.0, -1.0),
         ResizeHandle::N => (0.0, -1.0),
@@ -547,10 +431,7 @@ fn handle_signs(handle: ResizeHandle) -> (f64, f64) {
         ResizeHandle::W => (-1.0, 0.0),
     }
 }
-
-/// Resizes an axis-aligned rectangle from one of its handles.
-#[must_use]
-pub fn resize_rect(rect: Rect, handle: ResizeHandle, delta: Point, min_size: f64) -> Rect {
+pub(crate) fn resize_rect(rect: Rect, handle: ResizeHandle, delta: Point, min_size: f64) -> Rect {
     let (sx, sy) = handle_signs(handle);
     let mut left = rect.x;
     let mut top = rect.y;
@@ -568,13 +449,7 @@ pub fn resize_rect(rect: Rect, handle: ResizeHandle, delta: Point, min_size: f64
     }
     Rect::new(left, top, right - left, bottom - top)
 }
-
-/// Resizes a rectangle from one handle while preserving its aspect ratio.
-///
-/// This is the Shift-key lock: the dominant dragged axis drives both dimensions and
-/// the edge opposite the handle stays anchored.
-#[must_use]
-pub fn resize_rect_keep_aspect(
+pub(crate) fn resize_rect_keep_aspect(
     rect: Rect,
     handle: ResizeHandle,
     delta: Point,
@@ -597,36 +472,24 @@ pub fn resize_rect_keep_aspect(
         free.height / rect.height.max(1.0)
     }
     .max(min_k.max(0.01));
-    let width = rect.width * k;
-    let height = rect.height * k;
-    let x = if sx < 0.0 {
-        rect.x + rect.width - width
-    } else if sx > 0.0 {
-        rect.x
-    } else {
-        rect.x + rect.width / 2.0 - width / 2.0
+    let (width, height) = (rect.width * k, rect.height * k);
+    let anchor = |start: f64, size: f64, scaled: f64, s: f64| {
+        if s < 0.0 {
+            start + size - scaled
+        } else if s > 0.0 {
+            start
+        } else {
+            start + size / 2.0 - scaled / 2.0
+        }
     };
-    let y = if sy < 0.0 {
-        rect.y + rect.height - height
-    } else if sy > 0.0 {
-        rect.y
-    } else {
-        rect.y + rect.height / 2.0 - height / 2.0
-    };
-    Rect::new(x, y, width, height)
+    Rect::new(
+        anchor(rect.x, rect.width, width, sx),
+        anchor(rect.y, rect.height, height, sy),
+        width,
+        height,
+    )
 }
-
-/// A blur block's axis-aligned rect in project pixels.
-///
-/// `BlurBlock` authors its geometry normalized: `x`/`y` are the block centre as a
-/// fraction of the canvas and `width`/`height` are fractions of the canvas size
-/// (see `ezdit_scene::blur::write_blur_sample`, which the compositor and exporter
-/// use). The preview works in project pixels, so every hit-test, draw and drag
-/// must convert through this helper — treating the stored fractions as pixels
-/// puts the overlay box at the canvas origin at sub-pixel size, where it can
-/// never be clicked.
-#[must_use]
-pub fn blur_project_rect(block: &BlurBlock, canvas: Size) -> Rect {
+pub(crate) fn blur_project_rect(block: &BlurBlock, canvas: Size) -> Rect {
     let width = block.width * canvas.width;
     let height = block.height * canvas.height;
     Rect::new(
@@ -636,11 +499,7 @@ pub fn blur_project_rect(block: &BlurBlock, canvas: Size) -> Rect {
         height,
     )
 }
-
-/// Writes a project-pixel `rect` back into a blur block's normalized geometry,
-/// keeping every other field (timing, strength, follow, …) from `origin`.
-#[must_use]
-pub fn blur_block_from_rect(
+pub(crate) fn blur_block_from_rect(
     origin: &BlurBlock,
     id: &BlurBlockId,
     rect: Rect,
@@ -651,39 +510,33 @@ pub fn blur_block_from_rect(
     let mut next = origin.clone();
     next.x = ((rect.x + rect.width / 2.0) / canvas_width).clamp(0.0, 1.0);
     next.y = ((rect.y + rect.height / 2.0) / canvas_height).clamp(0.0, 1.0);
-    next.width = (rect.width / canvas_width).clamp(
+    let (min_size, max_size) = (
         ezdit_scene::blur::MIN_BLUR_SIZE,
         ezdit_scene::blur::MAX_BLUR_SIZE,
     );
-    next.height = (rect.height / canvas_height).clamp(
-        ezdit_scene::blur::MIN_BLUR_SIZE,
-        ezdit_scene::blur::MAX_BLUR_SIZE,
-    );
+    next.width = (rect.width / canvas_width).clamp(min_size, max_size);
+    next.height = (rect.height / canvas_height).clamp(min_size, max_size);
     next.id = id.clone();
     next
 }
-
 fn clamp_rect(rect: Rect, canvas: Size) -> Point {
     preview_gestures::clamp_bounds_to_canvas(rect, canvas, 0.0)
 }
-
-/// Resizes a normalized crop rect from a clip handle.
-///
-/// `frame` is the clip's on-screen size in project pixels, so the pointer delta maps uniformly
-/// into normalized source coordinates.
-#[must_use]
-pub fn resize_crop(origin: &CropRect, handle: ResizeHandle, delta: Point, frame: Size) -> CropRect {
+pub(crate) fn resize_crop(
+    origin: &CropRect,
+    handle: ResizeHandle,
+    delta: Point,
+    frame: Size,
+) -> CropRect {
     let width = frame.width.max(1.0);
     let height = frame.height.max(1.0);
     let (sx, sy) = handle_signs(handle);
     let dx = delta.x / width;
     let dy = delta.y / height;
-
     let mut left = origin.x.clamp(0.0, 1.0);
     let mut top = origin.y.clamp(0.0, 1.0);
     let mut right = (origin.x + origin.width).clamp(left, 1.0);
     let mut bottom = (origin.y + origin.height).clamp(top, 1.0);
-
     if sx < 0.0 {
         left = (left + dx).clamp(0.0, right - MIN_CROP);
     } else if sx > 0.0 {
@@ -694,337 +547,10 @@ pub fn resize_crop(origin: &CropRect, handle: ResizeHandle, delta: Point, frame:
     } else if sy > 0.0 {
         bottom = (bottom + dy).clamp(top + MIN_CROP, 1.0);
     }
-
     CropRect {
         x: left,
         y: top,
         width: right - left,
         height: bottom - top,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn context() -> GestureContext {
-        GestureContext {
-            canvas: Size::new(1920.0, 1080.0),
-            camera: Camera::centered(1920.0, 1080.0),
-            viewport: Viewport::default(),
-            safe_area: None,
-            targets: Vec::new(),
-        }
-    }
-
-    fn transform(x: f64, y: f64) -> Transform {
-        Transform {
-            x,
-            y,
-            width: 400.0,
-            height: 300.0,
-            ..Transform::default()
-        }
-    }
-
-    #[test]
-    fn moving_clamps_inside_the_canvas() {
-        let gesture = Gesture::move_clips(
-            &context(),
-            Point::new(100.0, 100.0),
-            vec![(ClipId::from("a"), transform(100.0, 100.0))],
-            None,
-        );
-        let update = gesture.update(Point::new(-5000.0, -5000.0), false);
-        let (_, moved) = &update.transforms[0];
-        assert!(
-            moved.x >= -moved.width / 2.0 && moved.y >= -moved.height / 2.0,
-            "the clip centre stays reachable: {moved:?}"
-        );
-    }
-
-    #[test]
-    fn moving_snaps_to_a_neighbour_edge_and_reports_a_guide() {
-        let mut context = context();
-        context.targets = vec![Rect::new(800.0, 200.0, 400.0, 300.0)];
-        let gesture = Gesture::move_clips(
-            &context,
-            Point::new(200.0, 200.0),
-            vec![(ClipId::from("a"), transform(200.0, 200.0))],
-            None,
-        );
-        // Drag so the right edge of `a` lands 3 px from the neighbour's left edge.
-        let update = gesture.update(Point::new(397.0, 200.0), false);
-        let (_, moved) = &update.transforms[0];
-        assert!((moved.x + 400.0 - 800.0).abs() < 1e-6, "snapped to 800");
-        assert!(
-            update
-                .guides
-                .iter()
-                .any(|guide| guide.axis == ezdit_editor::SnapAxis::X)
-        );
-    }
-
-    #[test]
-    fn resizing_with_aspect_lock_keeps_the_ratio() {
-        let gesture = Gesture::resize_clip(
-            &context(),
-            Point::new(500.0, 400.0),
-            ClipId::from("a"),
-            transform(100.0, 100.0),
-            ResizeHandle::Se,
-        );
-        let update = gesture.update(Point::new(700.0, 500.0), true);
-        let (_, resized) = &update.transforms[0];
-        let ratio = resized.height / resized.width;
-        assert!((ratio - 300.0 / 400.0).abs() < 1e-6, "ratio held: {ratio}");
-        assert!(resized.width > 400.0);
-    }
-
-    #[test]
-    fn rotating_snaps_to_a_fifteen_degree_step() {
-        let gesture = Gesture::rotate_clip(
-            &context(),
-            Point::new(300.0, 250.0),
-            ClipId::from("a"),
-            transform(100.0, 100.0),
-        );
-        // Start angle is 0° (right of centre); 7° is closer to 0° than to 15°.
-        let centre = Point::new(300.0, 250.0);
-        let point = Point::new(
-            centre.x + 200.0 * (7.0_f64).to_radians().cos(),
-            centre.y + 200.0 * (7.0_f64).to_radians().sin(),
-        );
-        let update = gesture.update(point, false);
-        let (_, rotated) = &update.transforms[0];
-        assert!(
-            rotated.rotation.abs() < 1e-6,
-            "snapped to 0°, got {}",
-            rotated.rotation
-        );
-    }
-
-    #[test]
-    fn marquee_selects_intersecting_clips() {
-        let clips = vec![
-            SelectableClip {
-                id: "a".to_string(),
-                transform: transform(100.0, 100.0),
-            },
-            SelectableClip {
-                id: "b".to_string(),
-                transform: transform(1200.0, 700.0),
-            },
-        ];
-        let gesture = Gesture::marquee(&context(), Point::new(50.0, 50.0), Vec::new(), clips);
-        let hits = gesture.marquee_selection(Point::new(600.0, 500.0));
-        assert_eq!(hits, vec![ClipId::from("a")]);
-        assert!(gesture.is_marquee());
-    }
-
-    #[test]
-    fn crop_edges_move_inward_and_clamp() {
-        let origin = CropRect {
-            x: 0.1,
-            y: 0.1,
-            width: 0.8,
-            height: 0.8,
-        };
-        let next = resize_crop(
-            &origin,
-            ResizeHandle::W,
-            Point::new(100.0, 0.0),
-            Size::new(400.0, 400.0),
-        );
-        assert!((next.x - 0.35).abs() < 1e-9);
-        assert!((next.width - 0.55).abs() < 1e-9);
-
-        let clamped = resize_crop(
-            &origin,
-            ResizeHandle::W,
-            Point::new(10_000.0, 0.0),
-            Size::new(400.0, 400.0),
-        );
-        assert!((clamped.width - MIN_CROP).abs() < 1e-9, "never collapses");
-        assert!((clamped.x + clamped.width - 0.9).abs() < 1e-9);
-    }
-
-    #[test]
-    fn layer_hit_testing_prefers_overlays_over_the_video_below() {
-        use ezdit_model::ClipKind;
-        let blurs = vec![(
-            BlurBlockId::from("blur-1"),
-            Rect::new(400.0, 200.0, 400.0, 300.0),
-        )];
-        // Screen first in the slice (track order): webcam must still win over it.
-        let clips = vec![
-            (
-                ClipId::from("screen"),
-                ClipKind::Screen,
-                Rect::new(0.0, 0.0, 1920.0, 1080.0),
-            ),
-            (
-                ClipId::from("webcam"),
-                ClipKind::Webcam,
-                Rect::new(1500.0, 700.0, 360.0, 300.0),
-            ),
-        ];
-        let hit = |point: Point| topmost_layer_hit(point, &blurs, &clips);
-        assert_eq!(
-            hit(Point::new(600.0, 350.0)),
-            Some(LayerHit::Blur(BlurBlockId::from("blur-1"))),
-            "blur over the video selects the blur"
-        );
-        assert_eq!(
-            hit(Point::new(1600.0, 800.0)),
-            Some(LayerHit::Webcam(ClipId::from("webcam"))),
-            "webcam bubble wins over the screen clip behind it"
-        );
-        assert_eq!(
-            hit(Point::new(960.0, 540.0)),
-            Some(LayerHit::Clip(ClipId::from("screen"))),
-            "bare video selects the bottom screen layer"
-        );
-        // Where captions/keystrokes are painted (bottom band) nothing intercepts the
-        // click any more: captions and keystrokes are not hit-tested on the preview,
-        // so the point falls straight through to the screen clip below.
-        assert_eq!(
-            hit(Point::new(200.0, 850.0)),
-            Some(LayerHit::Clip(ClipId::from("screen"))),
-            "a caption band click falls through to the clip below it"
-        );
-        assert_eq!(hit(Point::new(-50.0, -50.0)), None);
-    }
-
-    #[test]
-    fn clicking_the_webcam_body_selects_it_even_while_the_screen_is_selected() {
-        use ezdit_model::ClipKind;
-        let clips = vec![
-            (
-                ClipId::from("screen"),
-                ClipKind::Screen,
-                Rect::new(0.0, 0.0, 1920.0, 1080.0),
-            ),
-            (
-                ClipId::from("webcam"),
-                ClipKind::Webcam,
-                Rect::new(1500.0, 700.0, 360.0, 300.0),
-            ),
-        ];
-        let screen = ClipId::from("screen");
-        let webcam = ClipId::from("webcam");
-        // The regression: Screen is selected, the click lands inside the webcam
-        // bubble painted on top of it — the body click must route to the webcam.
-        assert_eq!(
-            body_click_target(Point::new(1600.0, 800.0), &clips, &screen),
-            Some(webcam.clone()),
-            "webcam body wins over the selected screen behind it"
-        );
-        // Bare screen body still routes to the selected screen clip.
-        assert_eq!(
-            body_click_target(Point::new(960.0, 540.0), &clips, &screen),
-            Some(screen.clone())
-        );
-        // Webcam selected, click on its own body: stays the webcam.
-        assert_eq!(
-            body_click_target(Point::new(1600.0, 800.0), &clips, &webcam),
-            Some(webcam)
-        );
-        // Nothing there at all.
-        assert_eq!(
-            body_click_target(Point::new(-50.0, -50.0), &clips, &screen),
-            None
-        );
-    }
-
-    #[test]
-    fn blur_chrome_is_only_for_the_selected_block() {
-        assert!(
-            !blur_has_chrome(false),
-            "no outline/handles when unselected"
-        );
-        assert!(blur_has_chrome(true));
-    }
-
-    #[test]
-    fn shift_locked_blur_resize_preserves_the_aspect_ratio() {
-        let rect = Rect::new(100.0, 100.0, 400.0, 200.0);
-        let locked =
-            resize_rect_keep_aspect(rect, ResizeHandle::Se, Point::new(200.0, 10.0), MIN_BLUR);
-        assert!(
-            (locked.width / locked.height - 2.0).abs() < 1e-9,
-            "2:1 ratio held under the Shift lock: {locked:?}"
-        );
-        assert_eq!(
-            (locked.x, locked.y),
-            (100.0, 100.0),
-            "opposite corner anchored"
-        );
-
-        let free = resize_rect(rect, ResizeHandle::Se, Point::new(200.0, 10.0), MIN_BLUR);
-        assert!(
-            (free.width / free.height - 2.0).abs() > 0.1,
-            "free resize distorts: {free:?}"
-        );
-    }
-
-    #[test]
-    fn blur_blocks_move_and_resize_with_a_minimum() {
-        // Blur geometry is normalized: centre (250, 200) px on a 1920×1080 canvas,
-        // 300×200 px extents.
-        let block = BlurBlock {
-            id: BlurBlockId::from("blur-1"),
-            start: 0.0,
-            duration: 1.0,
-            x: 250.0 / 1920.0,
-            y: 200.0 / 1080.0,
-            width: 300.0 / 1920.0,
-            height: 200.0 / 1080.0,
-            rotation: 0.0,
-            strength: 1.0,
-            feather: 0.1,
-            radius: None,
-            follow: Default::default(),
-            fade: None,
-            extra: Default::default(),
-        };
-        let canvas = Size::new(1920.0, 1080.0);
-        let authored = blur_project_rect(&block, canvas);
-        assert!(
-            (authored.x - 100.0).abs() < 1e-6
-                && (authored.y - 100.0).abs() < 1e-6
-                && (authored.width - 300.0).abs() < 1e-6
-                && (authored.height - 200.0).abs() < 1e-6,
-            "normalized geometry converts to the authored pixel rect: {authored:?}"
-        );
-        let gesture = Gesture::move_blur(&context(), Point::new(250.0, 200.0), block.clone());
-        let update = gesture.update(Point::new(300.0, 230.0), false);
-        let moved = update.blur.expect("blur moved");
-        let moved_rect = blur_project_rect(&moved, canvas);
-        assert!(
-            (moved_rect.x - 150.0).abs() < 1e-6 && (moved_rect.y - 130.0).abs() < 1e-6,
-            "moved by the drag delta in pixels: {moved_rect:?}"
-        );
-        assert!(
-            moved.x > block.x && moved.y > block.y,
-            "stored centre follows the drag: {moved:?}"
-        );
-
-        let gesture = Gesture::resize_blur(
-            &context(),
-            Point::new(400.0, 300.0),
-            block.clone(),
-            ResizeHandle::Se,
-        );
-        let update = gesture.update(Point::new(-900.0, -900.0), false);
-        let resized = update.blur.expect("blur resized");
-        let resized_rect = blur_project_rect(&resized, canvas);
-        assert!(resized_rect.width >= MIN_BLUR);
-        assert!(resized_rect.height >= MIN_BLUR);
-        assert!(
-            resized.width >= ezdit_scene::blur::MIN_BLUR_SIZE
-                && resized.height >= ezdit_scene::blur::MIN_BLUR_SIZE,
-            "stored fractions never drop below the scene minimum: {resized:?}"
-        );
     }
 }

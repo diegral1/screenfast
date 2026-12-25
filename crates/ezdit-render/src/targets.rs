@@ -1,12 +1,7 @@
-//! Render targets: the internal composited surface, the blur chain and readback.
-
+//! Render targets: internal surface, blur pyramid and readback.
+use crate::pass;
 use crate::{RenderError, RenderTarget};
-
-/// Blur-pyramid targets for the background blur chain: half, quarter, eighth and
-/// sixteenth resolution levels plus a second half-resolution target that holds the
-/// shallower of the two results blended for fractional blur depths.
 pub(crate) const BLUR_LEVELS: usize = 5;
-
 /// An owned offscreen colour target.
 pub struct OffscreenTarget {
     texture: wgpu::Texture,
@@ -19,7 +14,6 @@ pub struct OffscreenTarget {
     /// Texture format.
     pub format: wgpu::TextureFormat,
 }
-
 impl OffscreenTarget {
     /// Creates a target with the given format.
     pub fn new(
@@ -31,23 +25,16 @@ impl OffscreenTarget {
         if width == 0 || height == 0 {
             return Err(RenderError::InvalidTarget { width, height });
         }
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("ezdit-target"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
+        let (texture, view) = pass::create_texture_2d(
+            device,
+            "ezdit-target",
+            width,
+            height,
             format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+            wgpu::TextureUsages::RENDER_ATTACHMENT
                 | wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        );
         Ok(Self {
             texture,
             view,
@@ -56,195 +43,268 @@ impl OffscreenTarget {
             format,
         })
     }
-
     /// Borrows this target as a [`RenderTarget`].
-    #[must_use]
     pub fn render_target(&self) -> RenderTarget<'_> {
         RenderTarget::new(&self.view, self.width, self.height, self.format)
     }
-
-    /// Copies the target back to CPU RGBA8, un-padding the 256-byte row alignment.
-    ///
-    /// Blocks the calling thread; use it for thumbnails and tests, never in the preview loop.
+    /// Copies the target back to CPU RGBA8, blocking until the GPU finishes.
     pub fn read_rgba(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> Vec<u8> {
-        let unpadded = self.width as usize * 4;
-        let padded = unpadded.div_ceil(256) * 256;
-        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("ezdit-readback"),
-            size: (padded * self.height as usize) as wgpu::BufferAddress,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("ezdit-readback"),
-        });
-        encoder.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyBufferInfo {
-                buffer: &buffer,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(padded as u32),
-                    rows_per_image: Some(self.height),
-                },
-            },
-            wgpu::Extent3d {
-                width: self.width,
-                height: self.height,
-                depth_or_array_layers: 1,
-            },
-        );
-        queue.submit(Some(encoder.finish()));
-        buffer.map_async(wgpu::MapMode::Read, .., |_| {});
-        let _ = device.poll(wgpu::PollType::wait_indefinitely());
-
-        let mut out = vec![0u8; unpadded * self.height as usize];
-        if let Ok(mapped) = buffer.get_mapped_range(..) {
-            for row in 0..self.height as usize {
-                let source = &mapped[row * padded..row * padded + unpadded];
-                out[row * unpadded..(row + 1) * unpadded].copy_from_slice(source);
-            }
-        }
-        buffer.unmap();
+        let mut out = Vec::new();
+        self.read_rgba_into(device, queue, &mut out);
         out
     }
+    pub(crate) fn read_rgba_into(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        out: &mut Vec<u8>,
+    ) {
+        let buffer = readback_buffer(device, padded_row(self.width) * self.height as usize);
+        pull(
+            device,
+            queue,
+            &self.texture,
+            &buffer,
+            self.width,
+            self.height,
+            out,
+        );
+    }
 }
-
-/// A reusable GPU→CPU readback buffer for one target size.
-///
-/// The preview renders every frame on a worker thread and copies it back; creating a staging
-/// buffer per frame would allocate on every tick. This keeps one buffer sized to the target and
-/// only recreates it when the target is resized.
+fn pull(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    buffer: &wgpu::Buffer,
+    width: u32,
+    height: u32,
+    out: &mut Vec<u8>,
+) {
+    let padded = padded_row(width);
+    copy_to_buffer(device, queue, texture, buffer, width, height, padded);
+    buffer.map_async(wgpu::MapMode::Read, .., |_| {});
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    unpad_into(buffer, out, width as usize * 4, padded, height as usize);
+}
+fn readback_buffer(device: &wgpu::Device, size: usize) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("ezdit-readback"),
+        size: size as wgpu::BufferAddress,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    })
+}
+fn padded_row(width: u32) -> usize {
+    (width as usize * 4).div_ceil(256) * 256
+}
+fn copy_to_buffer(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    buffer: &wgpu::Buffer,
+    width: u32,
+    height: u32,
+    padded: usize,
+) {
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("ezdit-readback"),
+    });
+    encoder.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded as u32),
+                rows_per_image: Some(height),
+            },
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+    queue.submit(Some(encoder.finish()));
+}
+fn unpad_into(
+    buffer: &wgpu::Buffer,
+    out: &mut Vec<u8>,
+    unpadded: usize,
+    padded: usize,
+    height: usize,
+) {
+    out.clear();
+    out.resize(unpadded * height, 0);
+    let Ok(mapped) = buffer.get_mapped_range(..) else {
+        buffer.unmap();
+        return;
+    };
+    if padded == unpadded {
+        out.copy_from_slice(&mapped[..unpadded * height]);
+    } else {
+        for row in 0..height {
+            out[row * unpadded..(row + 1) * unpadded]
+                .copy_from_slice(&mapped[row * padded..row * padded + unpadded]);
+        }
+    }
+    drop(mapped);
+    buffer.unmap();
+}
+/// A reusable GPU→CPU readback buffer, resized only when the target changes.
 pub struct TargetReader {
     buffer: wgpu::Buffer,
     width: u32,
     height: u32,
-    padded: usize,
+    pixels: Vec<u8>,
 }
-
 impl TargetReader {
     /// Creates a readback buffer sized for `target`.
     pub fn new(device: &wgpu::Device, target: &OffscreenTarget) -> Result<Self, RenderError> {
-        let padded = Self::padded_row(target.width);
-        let size = (padded * target.height as usize) as wgpu::BufferAddress;
-        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("ezdit-readback"),
-            size,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
+        let padded = padded_row(target.width);
         Ok(Self {
-            buffer,
+            buffer: readback_buffer(device, padded * target.height as usize),
             width: target.width,
             height: target.height,
-            padded,
+            pixels: Vec::new(),
         })
     }
-
-    fn padded_row(width: u32) -> usize {
-        (width as usize * 4).div_ceil(256) * 256
-    }
-
-    /// Copies `target` back to tightly packed BGRA8/RGBA8 bytes.
-    ///
-    /// Blocks the calling thread until the GPU finishes; call it off the UI thread.
+    /// Copies `target` back to tightly packed BGRA8/RGBA8 bytes, off the UI thread only.
     pub fn read(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         target: &OffscreenTarget,
     ) -> Vec<u8> {
-        if target.width != self.width || target.height != self.height {
-            return target.read_rgba(device, queue);
-        }
-        let unpadded = target.width as usize * 4;
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("ezdit-readback"),
-        });
-        encoder.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture: &target.texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyBufferInfo {
-                buffer: &self.buffer,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(self.padded as u32),
-                    rows_per_image: Some(target.height),
-                },
-            },
-            wgpu::Extent3d {
-                width: target.width,
-                height: target.height,
-                depth_or_array_layers: 1,
-            },
-        );
-        queue.submit(Some(encoder.finish()));
-        self.buffer.map_async(wgpu::MapMode::Read, .., |_| {});
-        let _ = device.poll(wgpu::PollType::wait_indefinitely());
-
-        let mut out = vec![0u8; unpadded * target.height as usize];
-        if let Ok(mapped) = self.buffer.get_mapped_range(..) {
-            for row in 0..target.height as usize {
-                let source = &mapped[row * self.padded..row * self.padded + unpadded];
-                out[row * unpadded..(row + 1) * unpadded].copy_from_slice(source);
-            }
-        }
-        self.buffer.unmap();
+        let mut out = std::mem::take(&mut self.pixels);
+        self.read_into(device, queue, target, &mut out);
         out
     }
+    /// Copies `target` back into `out`, reusing its allocation.
+    pub fn read_into(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target: &OffscreenTarget,
+        out: &mut Vec<u8>,
+    ) {
+        if target.width != self.width || target.height != self.height {
+            target.read_rgba_into(device, queue, out);
+            return;
+        }
+        pull(
+            device,
+            queue,
+            &target.texture,
+            &self.buffer,
+            target.width,
+            target.height,
+            out,
+        );
+    }
 }
-
-/// Internal targets recreated only on resize.
 pub(crate) struct TargetSet {
-    /// The composited scene at render resolution.
-    pub scene: OffscreenTarget,
-    /// The scene after post-processing plus burned-in overlays, before the final present.
-    pub overlay: OffscreenTarget,
-    /// Half, quarter, eighth, sixteenth and a second half-resolution blur-pyramid target.
+    /// Allocated lazily only when a direct-to-target frame needs an offscreen pass.
+    scene: Option<OffscreenTarget>,
+    pub overlay: Option<OffscreenTarget>,
     pub blur: Vec<OffscreenTarget>,
+    width: u32,
+    height: u32,
 }
-
 impl TargetSet {
-    pub(crate) fn new(device: &wgpu::Device, width: u32, height: u32) -> Result<Self, RenderError> {
-        let scene = OffscreenTarget::new(device, width, height, wgpu::TextureFormat::Rgba8Unorm)?;
-        let overlay = OffscreenTarget::new(device, width, height, wgpu::TextureFormat::Rgba8Unorm)?;
-        let mut blur = Vec::with_capacity(BLUR_LEVELS);
-        for divisor in [2, 4, 8, 16, 2] {
-            blur.push(OffscreenTarget::new(
+    pub(crate) fn new(
+        device: &wgpu::Device,
+        width: u32,
+        height: u32,
+        direct: bool,
+    ) -> Result<Self, RenderError> {
+        let mut targets = Self {
+            scene: None,
+            overlay: None,
+            blur: Vec::new(),
+            width,
+            height,
+        };
+        if !direct {
+            targets.ensure_scene(device)?;
+        }
+        Ok(targets)
+    }
+    pub(crate) fn ensure_scene(
+        &mut self,
+        device: &wgpu::Device,
+    ) -> Result<&OffscreenTarget, RenderError> {
+        if self.scene.is_none() {
+            self.scene = Some(OffscreenTarget::new(
                 device,
-                (width / divisor).max(1),
-                (height / divisor).max(1),
+                self.width,
+                self.height,
                 wgpu::TextureFormat::Rgba8Unorm,
             )?);
         }
-        Ok(Self {
-            scene,
-            overlay,
-            blur,
+        self.scene.as_ref().ok_or_else(|| RenderError::Setup {
+            message: String::from("scene target was not created"),
         })
     }
-
+    pub(crate) fn scene(&self) -> Option<&OffscreenTarget> {
+        self.scene.as_ref()
+    }
+    pub(crate) fn ensure_overlay(
+        &mut self,
+        device: &wgpu::Device,
+    ) -> Result<&OffscreenTarget, RenderError> {
+        if self.overlay.is_none() {
+            let (width, height) = (self.width, self.height);
+            self.overlay = Some(OffscreenTarget::new(
+                device,
+                width,
+                height,
+                wgpu::TextureFormat::Rgba8Unorm,
+            )?);
+        }
+        self.overlay.as_ref().ok_or_else(|| RenderError::Setup {
+            message: String::from("overlay target was not created"),
+        })
+    }
+    pub(crate) fn ensure_blur(
+        &mut self,
+        device: &wgpu::Device,
+    ) -> Result<&[OffscreenTarget], RenderError> {
+        if self.blur.is_empty() {
+            let (width, height) = (self.width, self.height);
+            let mut blur = Vec::with_capacity(BLUR_LEVELS);
+            for divisor in [2, 4, 8, 16, 2] {
+                blur.push(OffscreenTarget::new(
+                    device,
+                    (width / divisor).max(1),
+                    (height / divisor).max(1),
+                    wgpu::TextureFormat::Rgba8Unorm,
+                )?);
+            }
+            self.blur = blur;
+        }
+        Ok(&self.blur)
+    }
     pub(crate) fn matches(&self, width: u32, height: u32) -> bool {
-        self.scene.width == width && self.scene.height == height
+        self.width == width && self.height == height
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::device::GpuContext;
-
+    fn target(ctx: &GpuContext, width: u32, height: u32) -> OffscreenTarget {
+        OffscreenTarget::new(&ctx.device, width, height, wgpu::TextureFormat::Rgba8Unorm)
+            .expect("target")
+    }
     #[test]
-    fn zero_sized_targets_are_rejected() {
+    fn target_resize_and_readback_cases() {
+        let _guard = crate::device::test_guard();
         let context = GpuContext::new().expect("headless device");
         let error = OffscreenTarget::new(&context.device, 0, 10, wgpu::TextureFormat::Rgba8Unorm)
             .err()
@@ -256,30 +316,38 @@ mod tests {
                 height: 10
             }
         ));
-    }
-
-    #[test]
-    fn targets_are_recreated_only_on_resize() {
+        let mut targets = TargetSet::new(&context.device, 64, 36, true).expect("targets");
+        assert!(targets.matches(64, 36) && !targets.matches(63, 36));
+        assert!(
+            targets.overlay.is_none() && targets.blur.is_empty() && targets.scene().is_none(),
+            "direct frames must not allocate an offscreen scene"
+        );
+        assert_eq!(
+            targets
+                .ensure_scene(&context.device)
+                .expect("lazy scene")
+                .width,
+            64
+        );
+        let mut eager = TargetSet::new(&context.device, 64, 36, false).expect("targets");
+        assert!(eager.scene().is_some(), "non-direct frames need the scene");
+        assert!(eager.ensure_scene(&context.device).is_ok());
+        let blur = targets.ensure_blur(&context.device).expect("blur pyramid");
+        assert_eq!(blur.len(), BLUR_LEVELS);
+        for (index, width) in [(0, 32), (2, 8), (3, 4), (4, 32)] {
+            assert_eq!(blur[index].width, width);
+        }
+        assert!(targets.ensure_overlay(&context.device).is_ok() && targets.overlay.is_some());
         let context = GpuContext::new().expect("headless device");
-        let targets = TargetSet::new(&context.device, 64, 36).expect("targets");
-        assert!(targets.matches(64, 36));
-        assert!(!targets.matches(63, 36));
-        assert_eq!(targets.blur.len(), BLUR_LEVELS);
-        assert_eq!(targets.blur[0].width, 32);
-        assert_eq!(targets.blur[2].width, 8);
-        assert_eq!(targets.blur[3].width, 4);
-        // The fifth target is the second half-resolution slot used by the blend.
-        assert_eq!(targets.blur[4].width, 32);
-    }
-
-    #[test]
-    fn targets_read_back_as_rgba() {
-        let context = GpuContext::new().expect("headless device");
-        let target = OffscreenTarget::new(&context.device, 4, 4, wgpu::TextureFormat::Rgba8Unorm)
-            .expect("target");
-        let render_target = target.render_target();
-        assert_eq!(render_target.width, 4);
-        let pixels = target.read_rgba(&context.device, &context.queue);
-        assert_eq!(pixels.len(), 4 * 4 * 4);
+        let target = target(&context, 4, 4);
+        assert_eq!(target.render_target().width, 4);
+        assert_eq!(target.read_rgba(&context.device, &context.queue).len(), 64);
+        let mut reader = TargetReader::new(&context.device, &target).expect("reader");
+        let mut reused = Vec::new();
+        reader.read_into(&context.device, &context.queue, &target, &mut reused);
+        assert_eq!(reused.len(), 64);
+        let capacity = reused.capacity();
+        reader.read_into(&context.device, &context.queue, &target, &mut reused);
+        assert_eq!(reused.capacity(), capacity);
     }
 }

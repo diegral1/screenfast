@@ -1,11 +1,10 @@
-//! Appearance card: corner radius, layer shadow and device frame.
-
-use ezdit_model::{Clip, ClipPatch, DeviceFrame, DeviceFrameKind, Shadow, TransformPatch};
-use rune::{El, col, row};
-
 use super::super::pure::DEFAULT_LAYER_RADIUS;
 use super::super::{Host, Section, Swatch, widgets};
-
+use crate::ui::{hrow, section_label, vcol};
+use ezdit_model::DeviceFrameKind::{Browser, Laptop, Macos, Phone};
+use ezdit_model::{Clip, ClipId, ClipPatch, DeviceFrame, DeviceFrameKind, Shadow, TransformPatch};
+use rune::El;
+use std::rc::Rc;
 const FRAMES: &[(&str, &str)] = &[
     ("none", "None"),
     ("macos", "macOS"),
@@ -13,154 +12,100 @@ const FRAMES: &[(&str, &str)] = &[
     ("laptop", "Laptop"),
     ("phone", "Phone"),
 ];
-
-/// Chrome finishes for the frame material: dark graphite, light silver and
-/// neutral stone. The shader derives each frame's material from the chosen
-/// colour's luminance (dark/light/neutral).
+const FRAME_KINDS: [Option<DeviceFrameKind>; 5] =
+    [None, Some(Macos), Some(Browser), Some(Laptop), Some(Phone)];
 const CHROME: &[Swatch] = &[
-    Swatch {
-        hex: "#0b0f14",
-        name: "Graphite",
-    },
-    Swatch {
-        hex: "#e6e7e9",
-        name: "Silver",
-    },
-    Swatch {
-        hex: "#8e9299",
-        name: "Stone",
-    },
+    Swatch::new("#0b0f14", "Graphite"),
+    Swatch::new("#e6e7e9", "Silver"),
+    Swatch::new("#8e9299", "Stone"),
 ];
-
-/// A one-click Look preset: a sensible radius/shadow/frame combination applied
-/// to the clip in a single undoable edit. Fine-tuning stays on the sliders below.
-#[derive(Clone, Copy)]
-struct LookPreset {
-    slug: &'static str,
+type Look = (
+    &'static str,
+    &'static str,
+    f64,
+    Option<f64>,
+    Option<DeviceFrameKind>,
+);
+const LOOKS: &[Look] = &[
+    ("clean", "Clean", 18.0, None, None),
+    ("window", "Window", 18.0, Some(0.35), Some(Macos)),
+    ("browser", "Browser", 12.0, Some(0.35), Some(Browser)),
+    ("full-bleed", "Full-bleed", 0.0, None, None),
+];
+fn edit_clip_by_id<S: Host>(
+    state: &mut S,
     label: &'static str,
-    radius: f64,
-    shadow_opacity: Option<f64>,
-    frame: Option<DeviceFrameKind>,
+    id: &ClipId,
+    edit: impl FnOnce(&mut Clip),
+) {
+    state.edit_project(label, move |project| {
+        for track in &mut project.tracks {
+            for clip in &mut track.clips {
+                if &clip.id == id {
+                    edit(clip);
+                    return true;
+                }
+            }
+        }
+        false
+    });
 }
-
-const LOOKS: [LookPreset; 4] = [
-    LookPreset {
-        slug: "clean",
-        label: "Clean",
-        radius: 18.0,
-        shadow_opacity: None,
-        frame: None,
-    },
-    LookPreset {
-        slug: "window",
-        label: "Window",
-        radius: 18.0,
-        shadow_opacity: Some(0.35),
-        frame: Some(DeviceFrameKind::Macos),
-    },
-    LookPreset {
-        slug: "browser",
-        label: "Browser",
-        radius: 12.0,
-        shadow_opacity: Some(0.35),
-        frame: Some(DeviceFrameKind::Browser),
-    },
-    LookPreset {
-        slug: "full-bleed",
-        label: "Full-bleed",
-        radius: 0.0,
-        shadow_opacity: None,
-        frame: None,
-    },
-];
-
-fn frame_kind(value: &str) -> Option<DeviceFrameKind> {
-    match value {
-        "macos" => Some(DeviceFrameKind::Macos),
-        "browser" => Some(DeviceFrameKind::Browser),
-        "laptop" => Some(DeviceFrameKind::Laptop),
-        "phone" => Some(DeviceFrameKind::Phone),
-        _ => None,
-    }
-}
-
-fn selected_frame(clip: &Clip) -> usize {
-    match clip.frame.as_ref().map(|frame| frame.kind) {
-        Some(DeviceFrameKind::Macos) => 1,
-        Some(DeviceFrameKind::Browser) => 2,
-        Some(DeviceFrameKind::Laptop) => 3,
-        Some(DeviceFrameKind::Phone) => 4,
-        _ => 0,
-    }
-}
-
-/// Builds the appearance card. `show_shadow` is off for webcam clips, which own a shadow control.
-pub fn view<S: Host>(state: &S, clip: &Clip, show_shadow: bool) -> El {
-    let radius = clip.transform.radius;
-    let shadow_opacity = clip
-        .shadow
-        .as_ref()
-        .and_then(|shadow| shadow.opacity)
-        .unwrap_or(0.35);
-    let radius_id = clip.id.clone();
-    let shadow_id = clip.id.clone();
-    let frame_id = clip.id.clone();
+pub(crate) fn view<S: Host>(state: &S, clip: &Clip, show_shadow: bool) -> El {
     let shadow = clip.shadow;
-    let frame_color = clip.frame.as_ref().and_then(|frame| frame.color.clone());
-    let current_frame = selected_frame(clip);
-
-    let mut look_row = row().w_full().gap(4.0).items_center();
-    for look in LOOKS {
-        let look_id = clip.id.clone();
-        let look_frame_color = frame_color.clone();
+    let shadow_opacity = shadow.and_then(|shadow| shadow.opacity).unwrap_or(0.35);
+    let frame_color = Rc::new(clip.frame.as_ref().and_then(|frame| frame.color.clone()));
+    let current_frame = clip
+        .frame
+        .as_ref()
+        .map(|frame| frame.kind)
+        .map_or(0, |kind| {
+            FRAME_KINDS
+                .iter()
+                .position(|candidate| *candidate == Some(kind))
+                .unwrap_or_default()
+        });
+    let target = Rc::new(clip.id.clone());
+    let mut look_row = hrow(4.0).w_full();
+    for &(slug, label, radius, shadow_opacity, frame_kind) in LOOKS {
+        let look_id = Rc::clone(&target);
+        let look_color = Rc::clone(&frame_color);
         look_row = look_row.child(
             crate::ui::button(
-                look.label,
+                label,
                 crate::ui::Variant::Secondary,
                 crate::ui::Size::Sm,
                 move |s: &mut S| {
-                    let look_id = look_id.clone();
-                    let look_frame_color = look_frame_color.clone();
-                    s.edit_project("Look preset", move |project| {
-                        for track in &mut project.tracks {
-                            for item in &mut track.clips {
-                                if item.id != look_id {
-                                    continue;
-                                }
-                                item.transform.radius = look.radius;
-                                if show_shadow {
-                                    item.shadow = look.shadow_opacity.map(|opacity| Shadow {
-                                        opacity: Some(opacity),
-                                        ..Shadow::default()
-                                    });
-                                }
-                                item.frame = look.frame.map(|kind| DeviceFrame {
-                                    kind,
-                                    color: look_frame_color.clone(),
-                                });
-                                return true;
-                            }
+                    let color = (*look_color).clone();
+                    edit_clip_by_id(s, "Look preset", &look_id, move |item| {
+                        item.transform.radius = radius;
+                        if show_shadow {
+                            item.shadow = shadow_opacity.map(|opacity| Shadow {
+                                opacity: Some(opacity),
+                                ..Shadow::default()
+                            });
                         }
-                        false
+                        item.frame = frame_kind.map(|kind| DeviceFrame {
+                            kind,
+                            color: color.clone(),
+                        });
                     });
                 },
             )
-            .key(format!("appearance/look/{}", look.slug))
+            .key(format!("appearance/look/{slug}"))
             .grow(1.0)
             .min_w(0.0),
         );
     }
-    let look_row = col()
+    let look_row = vcol(5.0)
         .w_full()
-        .gap(5.0)
-        .child(crate::ui::section_label("LOOK"))
+        .child(section_label("LOOK"))
         .child(look_row);
-
+    let radius_id = Rc::clone(&target);
     let radius_slider = widgets::slider(
         state,
         "appearance/radius",
         "Corner radius",
-        radius as f32,
+        clip.transform.radius as f32,
         0.0,
         160.0,
         "px",
@@ -170,43 +115,38 @@ pub fn view<S: Host>(state: &S, clip: &Clip, show_shadow: bool) -> El {
                 "Corner radius",
                 &radius_id,
                 TransformPatch {
-                    radius: Some(value as f64),
+                    radius: Some(f64::from(value)),
                     ..Default::default()
                 },
             );
         },
     );
-    let shadow_slider = widgets::slider(
+    let shadow_slider = widgets::clip_pct_slider(
         state,
-        "appearance/shadow",
+        &target,
+        (
+            "appearance/shadow",
+            "Layer shadow",
+            shadow_opacity,
+            0.0,
+            1.0,
+            false,
+        ),
         "Layer shadow",
-        (shadow_opacity * 100.0) as f32,
-        0.0,
-        100.0,
-        "%",
-        false,
-        move |s, value| {
-            let next = Shadow {
-                opacity: Some(value as f64 / 100.0),
+        move |value| ClipPatch {
+            shadow: Some(Some(Shadow {
+                opacity: Some(value),
                 ..shadow.unwrap_or_default()
-            };
-            s.edit_clip(
-                "Layer shadow",
-                &shadow_id,
-                ClipPatch {
-                    shadow: Some(Some(next)),
-                    ..Default::default()
-                },
-            );
+            })),
+            ..Default::default()
         },
     );
-
-    let chrome_value = frame_color
+    let chrome_value = (*frame_color)
         .clone()
-        .unwrap_or_else(|| String::from("#0b0f14"));
+        .unwrap_or_else(|| "#0b0f14".to_owned());
     let chrome_kind = clip.frame.as_ref().map(|frame| frame.kind);
     let chrome = (current_frame > 0).then(|| {
-        let chrome_id = frame_id.clone();
+        let chrome_id = Rc::clone(&target);
         widgets::colors(
             state,
             "appearance/frame-color",
@@ -231,21 +171,25 @@ pub fn view<S: Host>(state: &S, clip: &Clip, show_shadow: bool) -> El {
             },
         )
     });
-
+    let frame_tabs_id = Rc::clone(&target);
+    let frame_tabs_color = Rc::clone(&frame_color);
     let frame_tabs = widgets::tabs(
         state,
         "appearance/frame",
         FRAMES,
         current_frame,
         move |s, index| {
-            let kind = FRAMES.get(index).and_then(|(key, _)| frame_kind(key));
-            let frame = kind.map(|kind| DeviceFrame {
-                kind,
-                color: frame_color.clone(),
-            });
+            let frame = FRAME_KINDS
+                .get(index)
+                .copied()
+                .flatten()
+                .map(|kind| DeviceFrame {
+                    kind,
+                    color: (*frame_tabs_color).clone(),
+                });
             s.edit_clip(
                 "Device frame",
-                &frame_id,
+                &frame_tabs_id,
                 ClipPatch {
                     frame: Some(frame),
                     ..Default::default()
@@ -253,51 +197,35 @@ pub fn view<S: Host>(state: &S, clip: &Clip, show_shadow: bool) -> El {
             );
         },
     );
-
-    let reset_id = clip.id.clone();
+    let reset_id = Rc::clone(&target);
     let reset = Box::new(move |s: &mut S| {
-        let reset_id = reset_id.clone();
-        s.edit_project("Reset appearance", move |project| {
-            for track in &mut project.tracks {
-                for item in &mut track.clips {
-                    if item.id != reset_id {
-                        continue;
-                    }
-                    item.transform.radius = DEFAULT_LAYER_RADIUS;
-                    if show_shadow {
-                        item.shadow = None;
-                    }
-                    item.frame = None;
-                    return true;
-                }
+        edit_clip_by_id(s, "Reset appearance", &reset_id, move |item| {
+            item.transform.radius = DEFAULT_LAYER_RADIUS;
+            if show_shadow {
+                item.shadow = None;
             }
-            false
+            item.frame = None;
         });
     });
-
     widgets::section(
         state,
         Section::Appearance,
         None,
         Some(("Reset appearance", reset)),
         move || {
-            let mut body = col().gap(8.0).child(look_row).child(radius_slider);
+            let mut items = vec![look_row, radius_slider];
             if show_shadow {
-                body = body.child(shadow_slider);
+                items.push(shadow_slider);
             }
-            let mut frame_body = col()
+            let mut frame_body = vcol(5.0)
                 .w_full()
-                .gap(5.0)
-                .child(
-                    rune::text("FRAME")
-                        .font(rune::tok::TextStyle::new(9.0, 600.0).tracking(0.8))
-                        .color(crate::theme::palette().faint),
-                )
+                .child(section_label("FRAME"))
                 .child(frame_tabs);
             if let Some(chrome) = chrome {
                 frame_body = frame_body.child(chrome);
             }
-            body.child(frame_body)
+            items.push(frame_body);
+            widgets::stack(8.0, items)
         },
     )
 }
