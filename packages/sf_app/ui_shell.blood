@@ -1,6 +1,6 @@
 namespace sf_app.ui
 
-// -- Native X11 Window Host FFI ---------------------------------------------------------------
+// -- Native X11 Window Host FFI (window lifetime; extended events & cursors live in WinExRaw) ---
 
 pub extern service WinRaw {
     fn probe_display() -> i32 = "sf_win_probe_display"
@@ -16,1697 +16,1670 @@ pub extern service WinRaw {
     fn close(handle: u64) = "sf_win_close"
 }
 
-pub const EV_NONE: i32 = 0
-pub const EV_CLOSE: i32 = 1
-pub const EV_RESIZE: i32 = 2
-pub const EV_CLICK: i32 = 3
-pub const EV_MOVE: i32 = 4
-pub const EV_KEY: i32 = 5
-
 pub const MOD_SHIFT: i32 = 1
 pub const MOD_CTRL: i32 = 2
 pub const MOD_ALT: i32 = 4
 
-// X11 KeySym constants
 pub const KEY_SPACE: i32 = 0x0020
 pub const KEY_ESCAPE: i32 = 0xff1b
 pub const KEY_BACKSPACE: i32 = 0xff08
 pub const KEY_DELETE: i32 = 0xffff
 pub const KEY_LEFT: i32 = 0xff51
+pub const KEY_UP: i32 = 0xff52
 pub const KEY_RIGHT: i32 = 0xff53
+pub const KEY_DOWN: i32 = 0xff54
+pub const KEY_RETURN: i32 = 0xff0d
 pub const KEY_E: i32 = 0x0065
 pub const KEY_K: i32 = 0x006b
 pub const KEY_R: i32 = 0x0072
 pub const KEY_S: i32 = 0x0073
 pub const KEY_Y: i32 = 0x0079
 pub const KEY_Z: i32 = 0x007a
+pub const KEY_B: i32 = 0x0062
+pub const KEY_F12: i32 = 0xffc9
 
-// -- Dark Studio Theme (packed 0xRRGGBBAA) ----------------------------------------------------
+priv const SHELL_TL_COLLAPSED_H: f32 = 30.0
+priv const SHELL_Z_HEADER: i32 = 20
+priv const SHELL_Z_CHROME: i32 = 15
+priv const SHELL_Z_HANDLE: i32 = 50
+priv const PREV_HANDLE_PREFIX: str = "prev/handle/"
+priv const PREV_CLIP_PREFIX: str = "prev/clip/"
 
-pub const COL_CANVAS: u32 = 0x0b0d12ff
-pub const COL_PANEL: u32 = 0x13161fff
-pub const COL_CONTROL: u32 = 0x1c2130ff
-pub const COL_CONTROL_ALT: u32 = 0x22283aff
-pub const COL_BORDER: u32 = 0x252b3dff
-pub const COL_ACCENT: u32 = 0x10b981ff
-pub const COL_ACCENT_SOFT: u32 = 0x064e3bff
-pub const COL_RED: u32 = 0xf43f5eff
-pub const COL_RED_SOFT: u32 = 0x4c0519ff
-pub const COL_TEXT: u32 = 0xe5e7ebff
-pub const COL_TEXT_MUTED: u32 = 0x9ca3afff
-pub const COL_CLIP_SCREEN: u32 = 0x1e3a5fff
-pub const COL_CLIP_SCREEN_B: u32 = 0x3b82f6ff
-pub const COL_CLIP_WEBCAM: u32 = 0x3b1f6eff
-pub const COL_CLIP_WEBCAM_B: u32 = 0x8b5cf6ff
-pub const COL_CLIP_AUDIO: u32 = 0x064e3bff
-pub const COL_CLIP_AUDIO_B: u32 = 0x10b981ff
-pub const COL_TRACK_BG: u32 = 0x0f121aff
-pub const COL_PREVIEW_BG: u32 = 0x07090dff
-pub const COL_RULER_BG: u32 = 0x10131bff
-pub const COL_TOAST_BG: u32 = 0x1e2538f0
-pub const COL_WHITE: u32 = 0xffffffff
-pub const COL_TRANSPARENT: u32 = 0x00000000
+// -- Preview frame cache ------------------------------------------------------------------------
 
-// Layout constants
-priv const HEADER_H: f32 = 48.0
-priv const INSPECTOR_W: f32 = 296.0
-priv const TIMELINE_H: f32 = 216.0
-priv const TIMELINE_BAR_H: f32 = 34.0
-priv const RULER_H: f32 = 24.0
-priv const TRACK_LABEL_W: f32 = 128.0
-priv const TRACK_H: f32 = 34.0
-priv const TRACK_GAP: f32 = 4.0
-
-// -- Geometry & Retained UI Tree --------------------------------------------------------------
-
-@derive(Copy, Eq, Show)
-pub struct UiRect {
-    pub x: f32 = 0.0,
-    pub y: f32 = 0.0,
-    pub w: f32 = 0.0,
-    pub h: f32 = 0.0,
+pub struct PreviewBuffer {
+    pub rgba: Vec<u8>
+    pub width: u32
+    pub height: u32
+    pub time_s: f64
+    pub store_version: u64
+    pub renderer: sf_app.PreviewRenderer
 }
 
-pub fn UiRect.new(x: f32, y: f32, w: f32, h: f32) -> UiRect {
-    UiRect { x, y, w, h }
-}
-
-pub fn UiRect.contains(r: UiRect, px: f32, py: f32) -> bool {
-    px >= r.x && py >= r.y && px < r.x + r.w && py < r.y + r.h
-}
-
-pub fn UiRect.inset(r: UiRect, pad: f32) -> UiRect {
-    let w = r.w - pad * 2.0
-    let h = r.h - pad * 2.0
-    UiRect {
-        x: r.x + pad,
-        y: r.y + pad,
-        w: if w < 0.0 { 0.0 } else { w },
-        h: if h < 0.0 { 0.0 } else { h },
+pub fn PreviewBuffer.new() -> PreviewBuffer {
+    PreviewBuffer {
+        rgba: [],
+        width: 0,
+        height: 0,
+        time_s: -1.0,
+        store_version: 0,
+        renderer: sf_app.PreviewRenderer.new(),
     }
 }
 
-/// Flex row layout with explicit item widths and uniform horizontal gap.
-pub fn layout_row(container: UiRect, widths: [f32], gap: f32) -> Vec<UiRect> {
-    let out: Vec<UiRect> = Vec.with_capacity(widths.len())
-    let cx = container.x
-    for w in widths {
-        out.push(UiRect.new(cx, container.y, w, container.h))
-        cx += w + gap
-    }
-    out
+pub fn PreviewBuffer.close(move preview: PreviewBuffer) needs { sf_media.FfRaw, sf_render.GpuRaw } {
+    preview.renderer.close()
 }
 
-/// Flex column layout with explicit item heights and uniform vertical gap.
-pub fn layout_col(container: UiRect, heights: [f32], gap: f32) -> Vec<UiRect> {
-    let out: Vec<UiRect> = Vec.with_capacity(heights.len())
-    let cy = container.y
-    for h in heights {
-        out.push(UiRect.new(container.x, cy, container.w, h))
-        cy += h + gap
-    }
-    out
+// -- Small pure helpers -------------------------------------------------------------------------
+
+priv fn sh_clampf(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
 }
 
-@derive(Copy, Eq, Show)
-pub enum UiKind {
-    Root,
-    Panel,
-    Row,
-    Col,
-    Stack,
-    Button,
-    Label,
-    Badge,
-    Preview,
-    Ruler,
-    Track,
-    Clip,
-    Playhead,
-    Progress,
-    Dialog,
-    Toast,
+priv fn sh_text_y(y: f32, h: f32, size_px: f32) -> f32 {
+    y + (h - size_px) * 0.5 - 1.0
 }
 
-priv fn ui_kind_name(k: UiKind) -> str {
-    match k {
-        .Root => "root",
-        .Panel => "panel",
-        .Row => "row",
-        .Col => "col",
-        .Stack => "stack",
-        .Button => "button",
-        .Label => "label",
-        .Badge => "badge",
-        .Preview => "preview",
-        .Ruler => "ruler",
-        .Track => "track",
-        .Clip => "clip",
-        .Playhead => "playhead",
-        .Progress => "progress",
-        .Dialog => "dialog",
-        .Toast => "toast",
-    }
+priv fn sh_now_ms() -> f64 needs { std.sys.Clock } {
+    std.sys.Clock.now().to_f64() / 1_000_000.0
 }
 
-@derive(Eq, Show)
-pub struct UiNode {
-    pub id: str,
-    pub kind: UiKind,
-    pub label: str,
-    pub rect: UiRect,
-    pub bg: u32 = 0,
-    pub border: u32 = 0,
-    pub fg: u32 = 0xe5e7ebff,
-    pub radius: f32 = 0.0,
-    pub clickable: bool = false,
-    pub selected: bool = false,
-    pub z: i32 = 0,
+priv fn sh_pad2(n: u64) -> str {
+    if n < 10 { "0$n" } else { "$n" }
 }
 
-pub struct UiTree {
-    pub width: u32,
-    pub height: u32,
-    pub nodes: Vec<UiNode>,
+priv fn sh_mmss(sec: f64) -> str {
+    let safe = if sec.is_finite() && sec > 0.0 { sec } else { 0.0 }
+    let whole = safe.floor().to_u64()
+    "${sh_pad2(whole / 60)}:${sh_pad2(whole % 60)}"
 }
 
-pub fn UiTree.new(width: u32, height: u32) -> UiTree {
-    UiTree {
-        width: if width == 0 { 1280 } else { width },
-        height: if height == 0 { 800 } else { height },
-        nodes: Vec.with_capacity(64),
-    }
-}
-
-pub fn UiTree.clear(mut t: UiTree) {
-    t.nodes.clear()
-}
-
-pub fn UiTree.push(mut t: UiTree, move node: UiNode) -> u64 {
-    let idx = t.nodes.len()
-    t.nodes.push(move node)
-    idx
-}
-
-pub fn UiTree.find(t: UiTree, id: str) -> Option<UiNode> {
-    for n in t.nodes {
-        if n.id == id {
-            return .Some(n.clone())
-        }
-    }
-    .None
-}
-
-/// Z-order hit test returning the highest-z clickable node containing `(px, py)`.
-/// Ties break toward later-inserted nodes.
-pub fn UiTree.hit_test(t: UiTree, px: f32, py: f32) -> Option<str> {
-    let found = false
-    let best_z: i32 = -2_147_483_648
-    let best_id: str = ""
-    for n in t.nodes {
-        if !n.clickable {
-            continue
-        }
-        if !n.rect.contains(px, py) {
-            continue
-        }
-        if !found || n.z >= best_z {
-            found = true
-            best_z = n.z
-            best_id = n.id.clone()
-        }
-    }
-    if found { .Some(best_id) } else { .None }
-}
-
-/// Serializes the retained UI tree deterministically to JSON.
-pub fn UiTree.to_tree_json(t: UiTree, settled: bool) -> str {
-    let w = std.json.Writer.with_capacity(4096)
-    w.begin_object()
-    w.field_u64("nodeCount", t.nodes.len())
-    w.field_u64("width", t.width.to_u64())
-    w.field_u64("height", t.height.to_u64())
-    w.field_bool("settled", settled)
-    w.key("nodes")
-    w.begin_array()
-    for n in t.nodes {
-        w.begin_object()
-        w.field_str("id", n.id)
-        w.field_str("kind", ui_kind_name(n.kind))
-        w.field_str("label", n.label)
-        w.field_f64("x", n.rect.x.to_f64())
-        w.field_f64("y", n.rect.y.to_f64())
-        w.field_f64("w", n.rect.w.to_f64())
-        w.field_f64("h", n.rect.h.to_f64())
-        w.field_bool("clickable", n.clickable)
-        w.field_bool("selected", n.selected)
-        w.field_i64("z", n.z.to_i64())
-        w.end_object()
-    }
-    w.end_array()
-    w.end_object()
-    w.finish()
-}
-
-// -- Editor Application State -----------------------------------------------------------------
-
-@derive(Copy, Eq, Show)
-pub enum ActivePanel {
-    Inspector,
-    Export,
-    Recorder,
-    CommandPalette,
-}
-
-priv fn active_panel_name(p: ActivePanel) -> str {
-    match p {
-        .Inspector => "Inspector",
-        .Export => "Export",
-        .Recorder => "Recorder",
-        .CommandPalette => "Commands",
-    }
-}
-
-priv fn format_timecode(seconds: f64, fps: f64) -> str {
-    let s = if seconds < 0.0 || !seconds.is_finite() { 0.0 } else { seconds }
-    let f = if fps <= 0.0 || !fps.is_finite() { 60.0 } else { fps }
-    let total_secs = s.floor().to_u64()
-    let mins = total_secs / 60
-    let secs = total_secs % 60
-    let frac = s - s.floor()
-    let frame = (frac * f).floor().to_u64()
-    let mm = if mins < 10 { "0$mins" } else { "$mins" }
-    let ss = if secs < 10 { "0$secs" } else { "$secs" }
-    let ff = if frame < 10 { "0$frame" } else { "$frame" }
-    "$mm:$ss:$ff"
-}
-
-priv fn format_secs_short(seconds: f64) -> str {
-    let tenths = (seconds * 10.0).round().to_i64()
-    let whole = tenths / 10
-    let rem = (tenths % 10).abs()
-    "${whole}.${rem}s"
-}
-
-priv fn find_clip_at_time(project: sf_core.Project, time: f64) -> Option<str> {
+priv fn sh_count_clips(project: sf_core.Project) -> u64 {
+    let total: u64 = 0
     for track in project.tracks {
-        if track.kind != sf_core.TrackKind.Video {
-            continue
-        }
+        total += track.clips.len()
+    }
+    total
+}
+
+priv fn sh_has_visual_at(project: sf_core.Project, t: f64) -> bool {
+    for track in project.tracks {
         for clip in track.clips {
-            if time > clip.start + 0.05 && time < clip.start + clip.duration - 0.05 {
-                return .Some(clip.id.clone())
+            if clip.kind != sf_core.ClipKind.Audio && t >= clip.start && t < clip.start + clip.duration {
+                return true
             }
         }
     }
-    .None
+    false
 }
 
-priv fn first_clip_id(project: sf_core.Project) -> Option<str> {
-    for track in project.tracks {
-        if !track.clips.is_empty() {
-            return .Some(track.clips[0].id.clone())
+priv fn sh_find_zone(hits: HitList, id: str) -> Option<HitZone> {
+    for z in hits.zones {
+        if z.id == id {
+            return .Some(HitZone {
+                id: z.id.clone(),
+                kind: z.kind.clone(),
+                label: z.label.clone(),
+                x: z.x,
+                y: z.y,
+                w: z.w,
+                h: z.h,
+                z: z.z,
+                cursor: z.cursor,
+                selected: z.selected,
+                clickable: z.clickable,
+            })
         }
     }
     .None
 }
 
-priv fn recording_phase_label(phase: sf_io.capture.RecordingPhase) -> str {
-    match phase {
-        .Idle => "IDLE",
-        .Countdown => "COUNTDOWN",
-        .Recording => "RECORDING",
-        .Paused => "PAUSED",
-        .Stopping => "STOPPING",
-        .Stopped => "STOPPED",
-        .Cancelled => "CANCELLED",
+priv fn sh_add_static_zone(mut hits: HitList, id: str, kind: str, label: str, x: f32, y: f32, w: f32, h: f32) {
+    hits.add(HitZone {
+        id: id.clone(),
+        kind: kind.clone(),
+        label: label.clone(),
+        x,
+        y,
+        w,
+        h,
+        z: 0,
+        cursor: CURSOR_DEFAULT,
+        selected: false,
+        clickable: false,
+    })
+}
+
+// Placed top-left in canvas coordinates, matching sf_engine.scene.write_placement.
+priv fn sh_placed_rect(c: sf_core.Clip) -> (f64, f64, f64, f64) {
+    let tr = c.transform
+    let s = if tr.scale > 0.0 { tr.scale } else { 1.0 }
+    let pw = tr.width * s
+    let ph = tr.height * s
+    (tr.x + (tr.width - pw) * 0.5, tr.y + (tr.height - ph) * 0.5, pw, ph)
+}
+
+priv fn sh_canvas_rect_to_preview(app: EditorApp, x: f64, y: f64, w: f64, h: f64) -> RectF {
+    let proj = app.store.project()
+    let cw = std.f64.max(proj.canvas.width.to_f64(), 1.0)
+    let ch = std.f64.max(proj.canvas.height.to_f64(), 1.0)
+    let pcr = app.preview_content_rect
+    RectF {
+        x: pcr.x + ((x / cw) * pcr.w.to_f64()).to_f32(),
+        y: pcr.y + ((y / ch) * pcr.h.to_f64()).to_f32(),
+        w: ((w / cw) * pcr.w.to_f64()).to_f32(),
+        h: ((h / ch) * pcr.h.to_f64()).to_f32(),
     }
 }
 
-pub struct AppState {
-    pub store: sf_core.Store,
-    pub transport: sf_core.Transport,
-    pub selected_clip_id: Option<str>,
-    pub zoom_level: f64,
-    pub active_panel: ActivePanel,
-    pub toast_message: str,
-    pub recording: sf_io.capture.RecordingSession,
-    pub project_path: Option<str>,
-    pub bundle_paths: sf_storage.BundlePaths,
-    pub width: u32,
-    pub height: u32,
-    pub tick_count: u64,
-    pub cursor_x: f32,
-    pub cursor_y: f32,
-    pub dirty: bool,
-    pub export_preset: str,
-    pub export_format: str,
+priv fn sh_touch_preview(mut app: EditorApp, now_ms: f64) {
+    app.dirty_preview = true
+    app.dirty_save = true
+    app.last_edit_ms = now_ms
+    app.transport.set_duration(app.store.project().duration())
 }
 
-pub fn AppState.from_project(
-    project: sf_core.Project,
-    bundle_paths: sf_storage.BundlePaths,
-    project_path: Option<str>,
+priv fn sh_handle_center(r: RectF, idx: i32) -> (f32, f32) {
+    match idx {
+        0 => (r.x, r.y),
+        1 => (r.x + r.w * 0.5, r.y),
+        2 => (r.x + r.w, r.y),
+        3 => (r.x + r.w, r.y + r.h * 0.5),
+        4 => (r.x + r.w, r.y + r.h),
+        5 => (r.x + r.w * 0.5, r.y + r.h),
+        6 => (r.x, r.y + r.h),
+        _ => (r.x, r.y + r.h * 0.5),
+    }
+}
+
+priv fn sh_handle_cursor(idx: i32) -> i32 {
+    if idx == 1 || idx == 5 { CURSOR_NS_RESIZE } else { CURSOR_EW_RESIZE }
+}
+
+priv fn sh_close_dialogs(mut app: EditorApp) {
+    app.project_menu_open = false
+    app.export_ui.open = false
+    app.recorder_ui.setup_open = false
+    app.captions_ui.open = false
+    app.cheatsheet_open = false
+    app.palette_ui.open = false
+    app.add_menu_open = false
+}
+
+priv fn sh_selected_clip_id(app: EditorApp) -> str {
+    match app.context {
+        .Some(panel) => match panel {
+            .Clip(cid) => cid.clone(),
+            _ => "",
+        },
+        .None => "",
+    }
+}
+
+// -- Header -------------------------------------------------------------------------------------
+
+priv fn sh_draw_toggle_media_btn(
+    gfx: GfxCanvas,
+    mut hits: HitList,
+    x: f32,
+    y: f32,
+    size: f32,
+    collapsed: bool,
+    mx: f32,
+    my: f32,
+) needs { GfxRaw } {
+    let hovered = is_hovered(mx, my, x, y, size, size)
+    let bg = if hovered { PAL_RAISED } else { PAL_TRANSPARENT }
+    gfx_fill_rect(gfx, x, y, size, size, 7.0, bg)
+    let icon_sz: f32 = 16.0
+    let col = if collapsed { PAL_GHOST } else if hovered { PAL_INK } else { PAL_MUTED }
+    gfx_draw_icon(gfx, ICON_PANEL_LEFT, x + (size - icon_sz) * 0.5, y + (size - icon_sz) * 0.5, icon_sz, col)
+    hits.add(HitZone {
+        id: "hdr/toggle-media",
+        kind: "button",
+        label: "Toggle options panel",
+        x,
+        y,
+        w: size,
+        h: size,
+        z: SHELL_Z_HEADER,
+        cursor: CURSOR_POINTER,
+        selected: !collapsed,
+        clickable: true,
+    })
+}
+
+priv fn sh_draw_rec_button(
+    gfx: GfxCanvas,
+    mut hits: HitList,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    mx: f32,
+    my: f32,
+) needs { GfxRaw } {
+    let hovered = is_hovered(mx, my, x, y, w, h)
+    let bg = if hovered { PAL_HOVER } else { PAL_RAISED }
+    let border = if hovered { PAL_LINE_CONTROL } else { PAL_LINE_STRONG }
+    gfx_fill_rect(gfx, x, y, w, h, 7.0, bg)
+    gfx_stroke_rect(gfx, x, y, w, h, 7.0, 1.0, border)
+
+    let label = "REC"
+    let font_sz: f32 = 11.5
+    let text_w = gfx_measure_text(gfx, label, FONT_GEIST, font_sz, WEIGHT_SEMIBOLD)
+    let icon_sz: f32 = 14.0
+    let dot_r: f32 = 3.0
+    let total_w = icon_sz + 5.0 + text_w + 8.0 + dot_r * 2.0
+    let sx = x + (w - total_w) * 0.5
+    gfx_draw_icon(gfx, ICON_CIRCLE_DASHED, sx, y + (h - icon_sz) * 0.5, icon_sz, PAL_MUTED)
+    gfx_draw_text(
+        gfx,
+        label,
+        sx + icon_sz + 5.0,
+        sh_text_y(y, h, font_sz),
+        text_w + 2.0,
+        FONT_GEIST,
+        font_sz,
+        WEIGHT_SEMIBOLD,
+        PAL_INK,
+        ALIGN_LEFT,
+    )
+    gfx_fill_circle(gfx, sx + icon_sz + 5.0 + text_w + 8.0 + dot_r, y + h * 0.5, dot_r, PAL_DANGER)
+
+    hits.add(HitZone {
+        id: "hdr/record",
+        kind: "button",
+        label: "Record",
+        x,
+        y,
+        w,
+        h,
+        z: SHELL_Z_HEADER,
+        cursor: CURSOR_POINTER,
+        selected: false,
+        clickable: true,
+    })
+}
+
+priv fn sh_draw_header_live_strip(
+    gfx: GfxCanvas,
+    mut hits: HitList,
+    app: EditorApp,
+    x: f32,
+    y: f32,
+    mx: f32,
+    my: f32,
+) needs { GfxRaw, sf_io.CapRaw } {
+    let sw: f32 = 248.0
+    let sh: f32 = 30.0
+    gfx_fill_rect(gfx, x, y, sw, sh, 8.0, PAL_PANEL_RAISED)
+    gfx_stroke_rect(gfx, x, y, sw, sh, 8.0, 1.0, PAL_LINE_STRONG)
+
+    let paused = app.recorder_ui.paused
+    let dot_col = if paused { PAL_WARNING } else { PAL_DANGER }
+    gfx_fill_circle(gfx, x + 12.0, y + sh * 0.5, 3.5, dot_col)
+
+    let pause_label = if paused { "Resume" } else { "Pause" }
+    let pause_icon = if paused { ICON_PLAY } else { ICON_PAUSE }
+    w_button(gfx, mut hits, "rec/pause", x + 21.0, y + 3.0, 82.0, 24.0, pause_icon, pause_label, 2, true, SHELL_Z_HEADER, mx, my)
+
+    let elapsed_txt = sh_mmss(app.live_recorder.elapsed())
+    gfx_draw_text(gfx, elapsed_txt, x + 108.0, sh_text_y(y, sh, 11.0), 44.0, FONT_MONO, 11.0, WEIGHT_REGULAR, PAL_INK, ALIGN_LEFT)
+
+    w_button(gfx, mut hits, "rec/stop", x + 154.0, y + 3.0, 56.0, 24.0, -1, "Stop", 3, true, SHELL_Z_HEADER, mx, my)
+    w_icon_btn(gfx, mut hits, "rec/cancel", x + 214.0, y + 3.0, 24.0, ICON_X, false, true, SHELL_Z_HEADER, mx, my)
+}
+
+pub fn draw_header(
+    gfx: GfxCanvas,
+    mut hits: HitList,
+    app: EditorApp,
+    w: f32,
+    mx: f32,
+    my: f32,
+) needs { GfxRaw, sf_io.CapRaw } {
+    let proj = app.store.project_cloned()
+    let can_export = sh_count_clips(proj) > 0
+
+    gfx_fill_rect(gfx, 0.0, 0.0, w, M_HEADER_H, 0.0, PAL_PANEL)
+    w_h_divider(gfx, 0.0, M_HEADER_H - 1.0, w)
+    sh_add_static_zone(mut hits, "header", "header", proj.name, 0.0, 0.0, w, M_HEADER_H)
+
+    // Right cluster pinned from the right edge so buttons never collide.
+    let rx: f32 = w - 12.0
+    let ew: f32 = 96.0
+    let ex = rx - ew
+    w_button(gfx, mut hits, "hdr/export", ex, 9.0, ew, 30.0, ICON_DOWNLOAD, "Export", 0, can_export, SHELL_Z_HEADER, mx, my)
+    rx = ex - 10.0
+
+    if app.recorder_ui.recording {
+        let sx = rx - 248.0
+        sh_draw_header_live_strip(gfx, mut hits, app, sx, 9.0, mx, my)
+        rx = sx - 8.0
+    } else {
+        let rw: f32 = 84.0
+        let sx = rx - rw
+        sh_draw_rec_button(gfx, mut hits, sx, 9.0, rw, 30.0, mx, my)
+        rx = sx - 8.0
+    }
+
+    w_v_divider(gfx, rx - 1.0, 16.0, 16.0)
+    rx -= 9.0
+    rx -= 28.0
+    w_icon_btn(gfx, mut hits, "hdr/cheatsheet", rx, 10.0, 28.0, ICON_CIRCLE_HELP, app.cheatsheet_open, true, SHELL_Z_HEADER, mx, my)
+
+    w_v_divider(gfx, rx - 5.0, 16.0, 16.0)
+    rx -= 9.0
+    rx -= 28.0
+    w_icon_btn(gfx, mut hits, "hdr/redo", rx, 10.0, 28.0, ICON_REDO_2, false, app.store.can_redo(), SHELL_Z_HEADER, mx, my)
+    rx -= 4.0
+    rx -= 28.0
+    w_icon_btn(gfx, mut hits, "hdr/undo", rx, 10.0, 28.0, ICON_UNDO_2, false, app.store.can_undo(), SHELL_Z_HEADER, mx, my)
+
+    w_v_divider(gfx, rx - 5.0, 16.0, 16.0)
+    rx -= 9.0
+    let tx = rx - 28.0
+    sh_draw_toggle_media_btn(gfx, mut hits, tx, 10.0, 28.0, app.collapse_media, mx, my)
+    rx = tx - 8.0
+
+    w_v_divider(gfx, rx - 1.0, 16.0, 16.0)
+    rx -= 10.0
+
+    let save_w = gfx_measure_text(gfx, app.save_label, FONT_GEIST, 11.0, WEIGHT_REGULAR)
+    let clamped_save_w = if save_w > 160.0 { 160.0 } else { save_w }
+    let save_group_w = 11.0 + 5.0 + clamped_save_w
+    let save_x = rx - save_group_w
+    if save_x > 0.0 {
+        gfx_draw_icon(gfx, ICON_CHECK, save_x, 18.5, 11.0, PAL_SUCCESS)
+        gfx_draw_text(gfx, app.save_label, save_x + 16.0, sh_text_y(0.0, 48.0, 11.0), clamped_save_w + 2.0, FONT_GEIST, 11.0, WEIGHT_REGULAR, PAL_FAINT, ALIGN_LEFT)
+    }
+    let left_limit = save_x - 12.0
+
+    // Left brand + project menu cluster.
+    gfx_draw_icon(gfx, ICON_LOGO, 14.0, 12.0, 24.0, PAL_INK)
+    let brand_x: f32 = 46.0
+    gfx_draw_text(gfx, "ScreenFast", brand_x, sh_text_y(0.0, M_HEADER_H, 14.0), 120.0, FONT_GEIST, 14.0, WEIGHT_SEMIBOLD, PAL_INK, ALIGN_LEFT)
+    let brand_w = gfx_measure_text(gfx, "ScreenFast", FONT_GEIST, 14.0, WEIGHT_SEMIBOLD)
+    let chev_x = brand_x + brand_w + 10.0
+    gfx_draw_icon(gfx, ICON_CHEVRON_RIGHT, chev_x, 18.0, 12.0, PAL_GHOST)
+
+    let menu_x = chev_x + 20.0
+    let avail_name_w = left_limit - menu_x - 40.0
+    if avail_name_w > 48.0 {
+        let max_name_w = if avail_name_w > 220.0 { 220.0 } else { avail_name_w }
+        let raw_name_w = gfx_measure_text(gfx, proj.name, FONT_GEIST, 12.5, WEIGHT_MEDIUM)
+        let text_w = if raw_name_w > max_name_w { max_name_w } else { raw_name_w }
+        let bw = text_w + 20.0 + 12.0 + 4.0
+        let by: f32 = 9.0
+        let bh: f32 = 30.0
+        let hovered = is_hovered(mx, my, menu_x, by, bw, bh)
+        if hovered || app.project_menu_open {
+            gfx_fill_rect(gfx, menu_x, by, bw, bh, 7.0, PAL_RAISED)
+        }
+        gfx_draw_text(gfx, proj.name, menu_x + 10.0, sh_text_y(by, bh, 12.5), text_w + 1.0, FONT_GEIST, 12.5, WEIGHT_MEDIUM, PAL_MUTED, ALIGN_LEFT)
+        gfx_draw_icon(gfx, ICON_CHEVRON_DOWN, menu_x + 10.0 + text_w + 4.0, by + 9.0, 12.0, PAL_FAINT)
+        hits.add(HitZone {
+            id: "hdr/project-menu",
+            kind: "button",
+            label: "Project menu",
+            x: menu_x,
+            y: by,
+            w: bw,
+            h: bh,
+            z: SHELL_Z_HEADER,
+            cursor: CURSOR_POINTER,
+            selected: app.project_menu_open,
+            clickable: true,
+        })
+    }
+}
+
+// -- Center Preview Stage -----------------------------------------------------------------------
+
+priv fn sh_fit_preview_rect(vx: f32, vy: f32, vw: f32, vh: f32, cw: f64, ch: f64) -> RectF {
+    let safe_w = if vw > 1.0 { vw } else { 1.0 }
+    let safe_h = if vh > 1.0 { vh } else { 1.0 }
+    let cw_f = if cw > 0.0 { cw.to_f32() } else { 1920.0 }
+    let ch_f = if ch > 0.0 { ch.to_f32() } else { 1080.0 }
+    let sx = safe_w / cw_f
+    let sy = safe_h / ch_f
+    let s = if sx < sy { sx } else { sy }
+    let rw = cw_f * s
+    let rh = ch_f * s
+    RectF { x: vx + (safe_w - rw) * 0.5, y: vy + (safe_h - rh) * 0.5, w: rw, h: rh }
+}
+
+priv fn sh_draw_welcome_card(
+    gfx: GfxCanvas,
+    mut hits: HitList,
+    cx_rect: RectF,
+    mx: f32,
+    my: f32,
+) needs { GfxRaw } {
+    let cw: f32 = 420.0
+    let ch: f32 = 216.0
+    let card_w = if cx_rect.w < cw + 24.0 { cx_rect.w - 16.0 } else { cw }
+    let safe_w = if card_w > 200.0 { card_w } else { 200.0 }
+    let x = cx_rect.x + (cx_rect.w - safe_w) * 0.5
+    let y = cx_rect.y + (cx_rect.h - ch) * 0.5
+    let cy_mid = x + safe_w * 0.5
+
+    gfx_shadow(gfx, x, y, safe_w, ch, 14.0, 28.0, PAL_SCRIM)
+    gfx_fill_rect(gfx, x, y, safe_w, ch, 14.0, PAL_PANEL_RAISED)
+    gfx_stroke_rect(gfx, x, y, safe_w, ch, 14.0, 1.0, PAL_LINE_STRONG)
+
+    gfx_draw_icon(gfx, ICON_LOGO, cy_mid - 16.0, y + 22.0, 32.0, PAL_INK)
+    gfx_draw_text(
+        gfx,
+        "Start with a recording or drop media",
+        x + 16.0,
+        y + 70.0,
+        safe_w - 32.0,
+        FONT_GEIST,
+        16.0,
+        WEIGHT_SEMIBOLD,
+        PAL_INK,
+        ALIGN_CENTER,
+    )
+
+    // Row of two Size::Lg (36px) primary/secondary actions.
+    let rec_label = "Record screen"
+    let imp_label = "Import media"
+    let rec_tw = gfx_measure_text(gfx, rec_label, FONT_GEIST, 13.0, WEIGHT_MEDIUM)
+    let imp_tw = gfx_measure_text(gfx, imp_label, FONT_GEIST, 13.0, WEIGHT_MEDIUM)
+    let rec_bw = rec_tw + 46.0
+    let imp_bw = imp_tw + 46.0
+    let gap: f32 = 10.0
+    let row_w = rec_bw + gap + imp_bw
+    let row_x = cy_mid - row_w * 0.5
+    w_button(gfx, mut hits, "welcome/record", row_x, y + 108.0, rec_bw, 36.0, ICON_CIRCLE_DASHED, rec_label, 0, true, SHELL_Z_HEADER, mx, my)
+    w_button(gfx, mut hits, "welcome/import", row_x + rec_bw + gap, y + 108.0, imp_bw, 36.0, ICON_FOLDER_OPEN, imp_label, 1, true, SHELL_Z_HEADER, mx, my)
+
+    let demo_tw = gfx_measure_text(gfx, "Open demo", FONT_GEIST, 11.5, WEIGHT_MEDIUM)
+    let demo_bw = demo_tw + 42.0
+    w_button(gfx, mut hits, "welcome/demo", cy_mid - demo_bw * 0.5, y + 156.0, demo_bw, 28.0, ICON_SPARKLES, "Open demo", 2, true, SHELL_Z_HEADER, mx, my)
+
+    sh_add_static_zone(mut hits, "welcome", "group", "Welcome", x, y, safe_w, ch)
+}
+
+priv fn sh_draw_preview_overlays(
+    gfx: GfxCanvas,
+    mut hits: HitList,
+    app: EditorApp,
+    proj: sf_core.Project,
+) needs { GfxRaw } {
+    let t = app.transport.time()
+    let sel_cid = sh_selected_clip_id(app)
+    let n_tracks = proj.tracks.len()
+
+    // Active visual clip bodies, top track (index 0) gets highest z among bodies.
+    let ti: u64 = 0
+    for track in proj.tracks {
+        let top_rank = (n_tracks - ti).to_i32()
+        for clip in track.clips {
+            if clip.kind != sf_core.ClipKind.Audio && t >= clip.start && t < clip.start + clip.duration {
+                let (px, py, pw, ph) = sh_placed_rect(clip)
+                let r = sh_canvas_rect_to_preview(app, px, py, pw, ph)
+                if r.w > 1.0 && r.h > 1.0 {
+                    let is_sel = clip.id == sel_cid
+                    let bz = 20 + top_rank + (if is_sel { 12 } else { 0 })
+                    hits.add(HitZone {
+                        id: "prev/clip/${clip.id}",
+                        kind: "preview-clip",
+                        label: clip.name.clone(),
+                        x: r.x,
+                        y: r.y,
+                        w: r.w,
+                        h: r.h,
+                        z: bz,
+                        cursor: if is_sel { CURSOR_MOVE } else { CURSOR_POINTER },
+                        selected: is_sel,
+                        clickable: true,
+                    })
+                }
+            }
+        }
+        ti += 1
+    }
+
+    // Selection outline + 8 corner/edge resize handles for the selected active visual clip.
+    let sel_cid = sh_selected_clip_id(app)
+    if sel_cid.is_empty() {
+        return
+    }
+    if proj.find_clip(sel_cid) is .Some(c) {
+        if c.kind == sf_core.ClipKind.Audio || t < c.start || t >= c.start + c.duration {
+            return
+        }
+        let (px, py, pw, ph) = sh_placed_rect(c)
+        let r = sh_canvas_rect_to_preview(app, px, py, pw, ph)
+        if r.w < 2.0 || r.h < 2.0 {
+            return
+        }
+        gfx_stroke_rect(gfx, r.x, r.y, r.w, r.h, 1.5, 1.5, PAL_STEEL)
+        for i in 0..8u64 {
+            let idx = i.to_i32()
+            let (hx, hy) = sh_handle_center(r, idx)
+            gfx_fill_rect(gfx, hx - 3.5, hy - 3.5, 7.0, 7.0, 1.5, PAL_BONE)
+            gfx_stroke_rect(gfx, hx - 3.5, hy - 3.5, 7.0, 7.0, 1.5, 1.0, PAL_STEEL)
+            let hs: f32 = 12.0
+            hits.add(HitZone {
+                id: "prev/handle/$i",
+                kind: "handle",
+                label: "Resize handle $i",
+                x: hx - hs * 0.5,
+                y: hy - hs * 0.5,
+                w: hs,
+                h: hs,
+                z: SHELL_Z_HANDLE,
+                cursor: sh_handle_cursor(idx),
+                selected: false,
+                clickable: true,
+            })
+        }
+    }
+}
+
+pub fn draw_stage(
+    gfx: GfxCanvas,
+    mut hits: HitList,
+    mut app: EditorApp,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    mut preview: PreviewBuffer,
+) needs { std.sys.Fs, std.sys.Clock, sf_media.FfRaw, sf_render.GpuRaw, GfxRaw } {
+    let proj = app.store.project_cloned()
+    let dur = proj.duration()
+    let t = app.transport.time()
+    let fps = if proj.canvas.fps.is_finite() && proj.canvas.fps > 0.0 { proj.canvas.fps } else { 60.0 }
+    let mx = app.mouse_x
+    let my = app.mouse_y
+
+    gfx_fill_rect(gfx, x, y, w, h, 0.0, PAL_CANVAS)
+    app.preview_stage_rect = RectF { x, y, w, h }
+    sh_add_static_zone(mut hits, "preview-stage", "stage", "Preview stage", x, y, w, h)
+
+    // 1. Preview header (34px, bottom PAL_LINE).
+    gfx_fill_rect(gfx, x, y, w, M_PANEL_HEADER_H, 0.0, PAL_PANEL)
+    w_h_divider(gfx, x, y + M_PANEL_HEADER_H - 1.0, w)
+    gfx_draw_icon(gfx, ICON_MONITOR, x + 12.0, y + 10.5, 13.0, PAL_STEEL)
+    gfx_draw_text(gfx, "Preview", x + 32.0, sh_text_y(y, M_PANEL_HEADER_H, 12.0), 120.0, FONT_GEIST, 12.0, WEIGHT_MEDIUM, PAL_MUTED, ALIGN_LEFT)
+
+    let visual_active = sh_has_visual_at(proj, t)
+    let center_pw: f32 = 62.0
+    let fill_pw: f32 = 48.0
+    let center_px = x + w - 10.0 - center_pw
+    let fill_px = center_px - 4.0 - fill_pw
+    w_pill(gfx, mut hits, "preview/fill", fill_px, y + 6.0, fill_pw, 22.0, "Fill", false, visual_active, SHELL_Z_CHROME, mx, my)
+    w_pill(gfx, mut hits, "preview/center", center_px, y + 6.0, center_pw, 22.0, "Center", false, visual_active, SHELL_Z_CHROME, mx, my)
+
+    // 2. Preview viewport + aspect-fitted content rect.
+    let vx = x + 12.0
+    let vy = y + M_PANEL_HEADER_H + 12.0
+    let vw = w - 24.0
+    let vh = h - M_PANEL_HEADER_H - M_TRANSPORT_H - 24.0
+    let pcr = sh_fit_preview_rect(vx, vy, vw, vh, proj.canvas.width.to_f64(), proj.canvas.height.to_f64())
+    app.preview_content_rect = pcr
+    sh_add_static_zone(mut hits, "preview/content", "viewport", "Preview viewport", pcr.x, pcr.y, pcr.w, pcr.h)
+
+    let has_clips = sh_count_clips(proj) > 0
+    if !has_clips {
+        sh_draw_welcome_card(gfx, mut hits, pcr, mx, my)
+    } else {
+        let tw = std.num.max(pcr.w.round().to_u32(), 1)
+        let th = std.num.max(pcr.h.round().to_u32(), 1)
+        let store_ver = app.store.version()
+        let time_changed = (t - preview.time_s).abs() > 0.0005
+        let need_render = app.dirty_preview
+            || preview.rgba.is_empty()
+            || preview.width != tw
+            || preview.height != th
+            || preview.store_version != store_ver
+            || (time_changed && (app.transport.is_playing() || preview.time_s < 0.0 || (t - preview.time_s).abs() > 0.0005))
+
+        if need_render {
+            let ok = preview.renderer.render_into(
+                proj,
+                sf_storage.BundlePaths.new(app.bundle_path),
+                t,
+                tw,
+                th,
+                mut preview.rgba,
+            )
+            if ok && preview.rgba.len() == tw.to_u64() * th.to_u64() * 4 {
+                preview.width = tw
+                preview.height = th
+            }
+            // Mark clean even on failure so an unsupported frame never retries 60x/sec.
+            preview.time_s = t
+            preview.store_version = store_ver
+            app.dirty_preview = false
+        }
+
+        gfx_fill_rect(gfx, pcr.x, pcr.y, pcr.w, pcr.h, 6.0, PAL_SUNKEN)
+        if !preview.rgba.is_empty() && preview.width > 0 && preview.height > 0 {
+            gfx_blit_rgba(gfx, pcr.x, pcr.y, pcr.w, pcr.h, preview.rgba.view_of(), preview.width, preview.height, 6.0)
+        }
+        gfx_stroke_rect(gfx, pcr.x, pcr.y, pcr.w, pcr.h, 6.0, 1.0, PAL_LINE_STRONG)
+        sh_draw_preview_overlays(gfx, mut hits, app, proj)
+    }
+
+    // 3. Transport bar (34px, top PAL_LINE).
+    let ty = y + h - M_TRANSPORT_H
+    gfx_fill_rect(gfx, x, ty, w, M_TRANSPORT_H, 0.0, PAL_PANEL)
+    w_h_divider(gfx, x, ty, w)
+
+    let play_icon = if app.transport.is_playing() { ICON_PAUSE } else { ICON_PLAY }
+    w_icon_btn(gfx, mut hits, "transport/play", x + 8.0, ty + 5.0, 24.0, play_icon, app.transport.is_playing(), true, SHELL_Z_CHROME, mx, my)
+
+    let tc_txt = format_timecode_hhmmssff(t, fps)
+    let dur_txt = format_timecode_hhmmssff(dur, fps)
+    let tc_w = std.f32.max(gfx_measure_text(gfx, tc_txt, FONT_MONO, 11.0, WEIGHT_REGULAR) + 4.0, 82.0)
+    let dur_w = std.f32.max(gfx_measure_text(gfx, dur_txt, FONT_MONO, 11.0, WEIGHT_REGULAR) + 4.0, 82.0)
+    let tc_x = x + 42.0
+    gfx_draw_text(gfx, tc_txt, tc_x, sh_text_y(ty, M_TRANSPORT_H, 11.0), tc_w, FONT_MONO, 11.0, WEIGHT_REGULAR, PAL_MUTED, ALIGN_LEFT)
+
+    let dur_box_x = x + w - 14.0 - dur_w
+    gfx_draw_text(gfx, dur_txt, dur_box_x, sh_text_y(ty, M_TRANSPORT_H, 11.0), dur_w, FONT_MONO, 11.0, WEIGHT_REGULAR, PAL_FAINT, ALIGN_RIGHT)
+
+    let track_x = tc_x + tc_w + 12.0
+    let track_w_raw = dur_box_x - 12.0 - track_x
+    let track_w = if track_w_raw > 8.0 { track_w_raw } else { 8.0 }
+    let bar_y = ty + (M_TRANSPORT_H - 4.0) * 0.5
+    let progress = if dur > 0.0 { sh_clampf((t / dur).to_f32(), 0.0, 1.0) } else { 0.0 }
+
+    gfx_fill_rect(gfx, track_x, bar_y, track_w, 4.0, 2.0, PAL_RAISED)
+    let fill_w = track_w * progress
+    if fill_w > 0.5 {
+        gfx_fill_rect(gfx, track_x, bar_y, fill_w, 4.0, 2.0, PAL_STEEL)
+    }
+    hits.add(HitZone {
+        id: "transport/scrub",
+        kind: "slider",
+        label: "Scrub playhead",
+        x: track_x,
+        y: ty,
+        w: track_w,
+        h: M_TRANSPORT_H,
+        z: SHELL_Z_CHROME,
+        cursor: CURSOR_EW_RESIZE,
+        selected: false,
+        clickable: true,
+    })
+    app.slider_rects.insert("transport/scrub", RectF { x: track_x, y: bar_y, w: track_w, h: 4.0 })
+}
+
+// -- Full Frame Composition ---------------------------------------------------------------------
+
+pub fn render_ui_frame(
+    gfx: GfxCanvas,
+    mut hits: HitList,
+    mut app: EditorApp,
     width: u32,
     height: u32,
-) -> AppState {
-    let dur = project.duration()
-    let transport = sf_core.Transport.new(if dur < 1.0 { 10.0 } else { dur })
-    let sel = first_clip_id(project)
-    let store = sf_core.Store.new(project)
-    store.select_clip(sel)
-    AppState {
-        store,
-        transport,
-        selected_clip_id: sel,
-        zoom_level: 1.0,
-        active_panel: .Inspector,
-        toast_message: "",
-        recording: sf_io.capture.RecordingSession.new(0.0),
-        project_path: project_path.clone(),
-        bundle_paths: bundle_paths.clone(),
-        width: if width == 0 { 1280 } else { width },
-        height: if height == 0 { 800 } else { height },
-        tick_count: 0,
-        cursor_x: 0.0,
-        cursor_y: 0.0,
-        dirty: true,
-        export_preset: "1080p60",
-        export_format: "MP4",
+    now_ms: f64,
+    mut preview: PreviewBuffer,
+) needs { std.sys.Fs, std.sys.Clock, sf_media.FfRaw, sf_render.GpuRaw, sf_io.CapRaw, GfxRaw } {
+    gfx_clear(gfx, PAL_CANVAS)
+    HitList.clear(mut hits)
+    app.slider_rects = Map.new()
+
+    let w = width.to_f32()
+    let h = height.to_f32()
+    let mx = app.mouse_x
+    let my = app.mouse_y
+
+    draw_header(gfx, mut hits, app, w, mx, my)
+
+    let raw_tl_h = if app.collapse_timeline { SHELL_TL_COLLAPSED_H } else { app.timeline_h }
+    let max_tl_h = h - M_HEADER_H - 80.0
+    let tl_h = if raw_tl_h > max_tl_h { if max_tl_h > SHELL_TL_COLLAPSED_H { max_tl_h } else { SHELL_TL_COLLAPSED_H } } else { raw_tl_h }
+    let body_h = h - M_HEADER_H - tl_h
+
+    draw_icon_rail(gfx, mut hits, app, 0.0, M_HEADER_H, body_h)
+    sh_add_static_zone(mut hits, "options-rail", "rail", "Options rail", 0.0, M_HEADER_H, M_ICON_RAIL_W, body_h)
+
+    let stage_x = if app.collapse_media {
+        M_ICON_RAIL_W
+    } else {
+        draw_left_panel(gfx, mut hits, mut app, M_ICON_RAIL_W, M_HEADER_H, app.media_w, body_h)
+        sh_add_static_zone(mut hits, "left-panel", "panel", "Left panel", M_ICON_RAIL_W, M_HEADER_H, app.media_w, body_h)
+        M_ICON_RAIL_W + app.media_w
     }
+
+    draw_stage(gfx, mut hits, mut app, stage_x, M_HEADER_H, w - stage_x, body_h, mut preview)
+    draw_timeline(gfx, mut hits, mut app, 0.0, h - tl_h, w, tl_h)
+    sh_add_static_zone(mut hits, "timeline", "region", "Timeline", 0.0, h - tl_h, w, tl_h)
+
+    draw_overlays(gfx, mut hits, mut app, w, h, now_ms)
 }
 
-pub fn AppState.new_demo(width: u32, height: u32) -> AppState {
-    let project = sf_core.create_demo_project()
-    AppState.from_project(project, sf_storage.BundlePaths.new("."), .None, width, height)
-}
+// -- Interactive Click / Drag / Keyboard Dispatch ------------------------------------------------
 
-pub fn AppState.resize(mut a: AppState, width: u32, height: u32) {
-    let nw = if width < 320 { 320 } else { width }
-    let nh = if height < 240 { 240 } else { height }
-    if nw != a.width || nh != a.height {
-        a.width = nw
-        a.height = nh
-        a.dirty = true
-    }
-}
-
-pub fn AppState.step(mut a: AppState, dt_s: f64) {
-    a.tick_count += 1
-    let now_s = a.tick_count.to_f64() * dt_s
-    if a.transport.is_playing() {
-        let _ = a.transport.advance(dt_s)
-        a.dirty = true
-    }
-    let rphase = a.recording.phase()
-    if rphase == .Countdown || rphase == .Recording {
-        a.recording.tick(now_s)
-        a.dirty = true
-    }
-}
-
-pub fn AppState.set_toast(mut a: AppState, msg: str) {
-    a.toast_message = msg.clone()
-    a.dirty = true
-}
-
-priv fn AppState.sync_duration(mut a: AppState) {
-    let dur = a.store.project().duration()
-    a.transport.set_duration(if dur < 1.0 { 1.0 } else { dur })
-}
-
-pub fn AppState.split_at_playhead(mut a: AppState) -> bool {
-    let t = a.transport.time()
-    let proj = a.store.project()
-    let target: Option<str> = match a.selected_clip_id {
-        .Some(cid) => {
-            match proj.find_clip(cid) {
-                .Some(c) if t > c.start + 0.05 && t < c.start + c.duration - 0.05 => .Some(cid.clone()),
-                _ => find_clip_at_time(proj, t),
-            }
+priv fn sh_pick_media_file() -> str needs { WinExRaw, std.sys.Env } {
+    provide { std.mem.Arena } {
+        let title = std.ffi.CStr.from_str("Import media") catch {
+            std.Malformed { .. } => return ""
         }
-        .None => find_clip_at_time(proj, t),
+        let home = std.sys.Env.var("HOME") ?? ""
+        let initial_dir = if home.is_empty() { "" } else { "${home}/" }
+        let def_name = std.ffi.CStr.from_str(initial_dir) catch {
+            std.Malformed { .. } => return ""
+        }
+        let buf = Vec.filled<u8>(4096u64, 0u8)
+        let n = WinExRaw.file_dialog(DLG_OPEN_MEDIA, title, def_name, mut buf.view_of_mut())
+        if n <= 0 {
+            return ""
+        }
+        let len: u64 = if n > 4095 { 4095u64 } else { n.to_u64() }
+        return std.text.from_utf8_lossy(buf.view_of()[0..len])
     }
-    let .Some(clip_id) = target else {
-        a.set_toast("Move playhead inside a clip to split")
+}
+
+priv fn sh_tick_countdown(mut app: EditorApp, now_ms: f64) -> bool needs { std.sys.Fs, std.sys.Clock, sf_io.CapRaw, sf_io.AudioRaw } {
+    if app.recorder_ui.countdown_end_ms > 0.0 && app.recorder_ui.countdown_end_ms <= now_ms {
+        app.recorder_ui.countdown_end_ms = 0.0
+        app.start_live_recording(now_ms)
+        return true
+    }
+    false
+}
+
+priv fn sh_scrub_transport_to(mut app: EditorApp, track_x: f32, track_w: f32, mx: f32) needs { sf_io.AudioRaw } {
+    let frac = if track_w > 0.0 { sh_clampf((mx - track_x) / track_w, 0.0, 1.0) } else { 0.0 }
+    let dur = app.transport.duration()
+    let target = dur * frac.to_f64()
+    app.seek(target)
+    app.dirty_preview = true
+}
+
+pub fn shell_dispatch_click_id(
+    mut app: EditorApp,
+    hit_id: str,
+    mx: f32,
+    my: f32,
+    now_ms: f64,
+) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, sf_media.FfRaw, sf_render.GpuRaw, sf_io.AudioRaw, sf_io.CapRaw, WinExRaw } {
+    app.mouse_x = mx
+    app.mouse_y = my
+    let _ = sh_tick_countdown(mut app, now_ms)
+
+    // Header buttons.
+    if hit_id == "hdr/project-menu" {
+        app.project_menu_open = !app.project_menu_open
+        app.add_menu_open = false
+        return true
+    }
+    if hit_id == "hdr/toggle-media" {
+        app.collapse_media = !app.collapse_media
+        return true
+    }
+    if hit_id == "hdr/undo" {
+        app.undo()
+        return true
+    }
+    if hit_id == "hdr/redo" {
+        app.redo()
+        return true
+    }
+    if hit_id == "hdr/cheatsheet" {
+        let next_open = !app.cheatsheet_open
+        sh_close_dialogs(mut app)
+        app.cheatsheet_open = next_open
+        return true
+    }
+    if hit_id == "hdr/record" {
+        let next_open = !app.recorder_ui.setup_open
+        sh_close_dialogs(mut app)
+        app.recorder_ui.setup_open = next_open
+        return true
+    }
+    if hit_id == "hdr/export" {
+        if sh_count_clips(app.store.project()) > 0 {
+            let next_open = !app.export_ui.open
+            sh_close_dialogs(mut app)
+            app.export_ui.open = next_open
+            return true
+        }
         return false
     }
-    let next = sf_core.split_clip(proj, clip_id, t)
-    if a.store.replace("Split clip", next) {
-        a.sync_duration()
-        a.set_toast("Split clip at ${format_secs_short(t)}")
-        true
-    } else {
-        a.set_toast("Could not split clip at ${format_secs_short(t)}")
-        false
-    }
-}
 
-pub fn AppState.delete_selected(mut a: AppState) -> bool {
-    let sel_copy = a.selected_clip_id.clone()
-    let .Some(clip_id) = sel_copy else {
-        a.set_toast("No clip selected")
+    // Preview header, transport, direct manipulation, and welcome actions.
+    if hit_id == "preview/fill" {
+        app.preview_fill_selected()
+        return true
+    }
+    if hit_id == "preview/center" {
+        app.preview_center_selected()
+        return true
+    }
+    if hit_id == "transport/play" {
+        app.toggle_play()
+        return true
+    }
+    if hit_id == "transport/scrub" {
+        let (tx, tw): (f32, f32) = match app.slider_rects.lookup("transport/scrub") {
+            .Some(r) => (r.x, r.w),
+            .None => (mx - 100.0, 200.0),
+        }
+        app.audio_player.pause()
+        app.transport.pause()
+        sh_scrub_transport_to(mut app, tx, tw, mx)
+        app.drag = DragKind.Slider { id: "transport/scrub", track_x: tx, track_w: tw }
+        return true
+    }
+    if hit_id.starts_with(PREV_HANDLE_PREFIX) {
+        let tail = hit_id[PREV_HANDLE_PREFIX.len()..hit_id.len()].clone()
+        let idx = (try { std.num.parse_u64(tail)? } catch { std.Malformed { .. } | std.Overflow { .. } => 99 }).to_i32()
+        if idx < 0 || idx > 7 {
+            return false
+        }
+        let cid = sh_selected_clip_id(app)
+        if cid.is_empty() {
+            return false
+        }
+        if app.store.project().find_clip(cid) is .Some(c) {
+            let (px, py, pw, ph) = sh_placed_rect(c)
+            if app.store.in_transaction() {
+                app.store.commit_transaction()
+            }
+            app.store.begin_transaction("Resize clip")
+            app.drag = DragKind.ResizePreviewClip {
+                clip_id: cid,
+                handle: idx,
+                start_x: mx,
+                start_y: my,
+                orig_x: px,
+                orig_y: py,
+                orig_w: pw,
+                orig_h: ph,
+            }
+            return true
+        }
         return false
     }
-    let next = sf_core.remove_clip(a.store.project(), clip_id)
-    if a.store.replace("Remove clip", next) {
-        let next_sel = first_clip_id(a.store.project())
-        a.selected_clip_id = next_sel.clone()
-        a.store.select_clip(next_sel)
-        a.sync_duration()
-        a.set_toast("Removed clip $clip_id")
-        true
-    } else {
-        false
+    if hit_id.starts_with(PREV_CLIP_PREFIX) {
+        let cid = hit_id[PREV_CLIP_PREFIX.len()..hit_id.len()].clone()
+        if app.store.project().find_clip(cid) is .Some(c) {
+            app.select_context(.Some(.Clip(cid.clone())))
+            if app.store.in_transaction() {
+                app.store.commit_transaction()
+            }
+            app.store.begin_transaction("Move clip")
+            app.drag = DragKind.MovePreviewClip {
+                clip_id: cid,
+                start_x: mx,
+                start_y: my,
+                orig_x: c.transform.x,
+                orig_y: c.transform.y,
+            }
+            return true
+        }
+        return false
+    }
+    if hit_id == "welcome/record" {
+        sh_close_dialogs(mut app)
+        app.recorder_ui.setup_open = true
+        return true
+    }
+    if hit_id == "welcome/import" {
+        let path = sh_pick_media_file()
+        if !path.is_empty() {
+            let _ = app.import_media_file(path, true, now_ms)
+        }
+        return true
+    }
+    if hit_id == "welcome/demo" {
+        app.open_demo(now_ms)
+        return true
+    }
+    if hit_id.starts_with("bg/wall/") {
+        let preset_id = hit_id[8..hit_id.len()].clone()
+        return sh_apply_wallpaper_by_id(mut app, preset_id, now_ms)
+    }
+    if hit_id == "panel/media-splitter" {
+        app.drag = DragKind.ResizeMedia { start_x: mx, orig_w: app.media_w }
+        return true
+    }
+
+    // Sliders (left panel inspector sliders have a stored track rect in app.slider_rects).
+    if hit_id != "sl/tl/zoom" {
+        match app.slider_rects.lookup(hit_id) {
+            .Some(r) => {
+                if r.w > 0.0 {
+                    let frac = sh_clampf((mx - r.x) / r.w, 0.0, 1.0)
+                    let _ = handle_left_slider(mut app, hit_id, frac)
+                    app.drag = DragKind.Slider { id: hit_id.clone(), track_x: r.x, track_w: r.w }
+                    return true
+                }
+            },
+            .None => (),
+        }
+    }
+
+    // Timeline hit zones have their own drag setup.
+    if hit_id.starts_with("tl/") || hit_id == "sl/tl/zoom" {
+        return handle_timeline_mousedown(mut app, hit_id, mx, my, now_ms)
+    }
+
+    // Dialogs, menus, palette commands, recorder live strip, toasts.
+    if handle_overlay_click(mut app, hit_id, now_ms) {
+        return true
+    }
+    if handle_left_click(mut app, hit_id, now_ms) {
+        return true
+    }
+    handle_timeline_mousedown(mut app, hit_id, mx, my, now_ms)
+}
+
+pub fn shell_handle_mousedown(
+    mut app: EditorApp,
+    hits: HitList,
+    mx: f32,
+    my: f32,
+    button: i32,
+    now_ms: f64,
+) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, sf_media.FfRaw, sf_render.GpuRaw, sf_io.AudioRaw, sf_io.CapRaw, WinExRaw } {
+    if button != 1 {
+        return false
+    }
+    match hits.hit_test(mx, my) {
+        .Some(id) => shell_dispatch_click_id(mut app, id, mx, my, now_ms),
+        .None => {
+            app.mouse_x = mx
+            app.mouse_y = my
+            if app.context.is_some() && mx >= app.preview_stage_rect.x && my >= app.preview_stage_rect.y {
+                let pcr = app.preview_content_rect
+                if !is_hovered(mx, my, pcr.x, pcr.y, pcr.w, pcr.h) {
+                    app.select_context(.None)
+                    return true
+                }
+            }
+            false
+        },
     }
 }
 
-pub fn AppState.toggle_recording(mut a: AppState) -> bool {
-    let now_s = a.tick_count.to_f64() / 60.0
-    match a.recording.phase() {
-        .Idle | .Stopped | .Cancelled => {
-            let opts = sf_io.capture.RecordingOptions {
-                countdown_seconds: 0.0,
-                mic: true,
-                webcam: false,
-                system_audio: false,
-                surface_width: a.width,
-                surface_height: a.height,
-                source_id: "screen:x11:0",
-            }
-            let started = try {
-                a.recording.start(opts, now_s)?
-                true
-            } catch {
-                err => {
-                    a.set_toast(err.message())
-                    false
-                }
-            }
-            if started {
-                a.set_toast("Recording started")
-            }
-            started
+pub fn shell_handle_mouseup(mut app: EditorApp, mx: f32, my: f32) needs { sf_io.AudioRaw } {
+    app.mouse_x = mx
+    app.mouse_y = my
+    if app.store.in_transaction() {
+        app.store.commit_transaction()
+    }
+    match app.drag {
+        .ScrubPlayhead => {
+            app.audio_player.seek(app.transport.time())
+        },
+        _ => (),
+    }
+    app.drag = DragKind.None
+    app.snap_guide_x = .None
+}
+
+priv fn sh_handle_resize_preview_drag(
+    mut app: EditorApp,
+    clip_id: str,
+    handle: i32,
+    start_x: f32,
+    start_y: f32,
+    orig_x: f64,
+    orig_y: f64,
+    orig_w: f64,
+    orig_h: f64,
+    mx: f32,
+    my: f32,
+    now_ms: f64,
+) {
+    let pcr = app.preview_content_rect
+    let proj = app.store.project_cloned()
+    let cw = proj.canvas.width.to_f64()
+    let ch = proj.canvas.height.to_f64()
+    let sx_scale = if pcr.w > 1.0 { cw / pcr.w.to_f64() } else { 1.0 }
+    let sy_scale = if pcr.h > 1.0 { ch / pcr.h.to_f64() } else { 1.0 }
+    let dx = (mx - start_x).to_f64() * sx_scale
+    let dy = (my - start_y).to_f64() * sy_scale
+
+    let is_left = handle == 0 || handle == 6 || handle == 7
+    let is_right = handle == 2 || handle == 3 || handle == 4
+    let is_top = handle == 0 || handle == 1 || handle == 2
+    let is_bottom = handle == 4 || handle == 5 || handle == 6
+
+    let nx: f64 = orig_x
+    let ny: f64 = orig_y
+    let nw: f64 = orig_w
+    let nh: f64 = orig_h
+    if is_left { nw = orig_w - dx; nx = orig_x + dx }
+    if is_right { nw = orig_w + dx }
+    if is_top { nh = orig_h - dy; ny = orig_y + dy }
+    if is_bottom { nh = orig_h + dy }
+
+    let min_sz: f64 = 16.0
+    if nw < min_sz {
+        nw = min_sz
+        if is_left { nx = orig_x + orig_w - min_sz }
+    }
+    if nh < min_sz {
+        nh = min_sz
+        if is_top { ny = orig_y + orig_h - min_sz }
+    }
+
+    if app.shift_held && orig_w > 1.0 && orig_h > 1.0 {
+        let aspect = orig_w / orig_h
+        if handle == 1 || handle == 5 {
+            nw = nh * aspect
+            nx = orig_x + (orig_w - nw) * 0.5
+        } else if handle == 3 || handle == 7 {
+            nh = nw / aspect
+            ny = orig_y + (orig_h - nh) * 0.5
+        } else {
+            nh = nw / aspect
+            if is_top { ny = orig_y + orig_h - nh }
+            if is_left { nx = orig_x + orig_w - nw }
         }
-        .Countdown | .Recording | .Paused => {
-            let stopped = try {
-                let dur = a.recording.stop(now_s)?
-                a.set_toast("Recording stopped (${format_secs_short(dur)})")
-                true
-            } catch {
-                err => {
-                    a.set_toast(err.message())
-                    false
-                }
-            }
-            stopped
+    }
+
+    if proj.find_clip(clip_id) is .Some(c) {
+        let s = if c.transform.scale > 0.0 { c.transform.scale } else { 1.0 }
+        let new_tw = nw / s
+        let new_th = nh / s
+        let new_tx = nx - (new_tw - nw) * 0.5
+        let new_ty = ny - (new_th - nh) * 0.5
+        let patch = sf_core.TransformPatch {
+            x: .Some(new_tx),
+            y: .Some(new_ty),
+            width: .Some(new_tw),
+            height: .Some(new_th),
+            scale: .None,
+            rotation: .None,
+            opacity: .None,
+            radius: .None,
         }
-        .Stopping => false,
+        let next = sf_core.set_clip_transform(proj, clip_id, patch)
+        if app.store.replace("Resize clip", next) {
+            sh_touch_preview(mut app, now_ms)
+        }
     }
 }
 
-pub fn AppState.handle_key(mut a: AppState, keysym: i32, mods: i32) -> bool {
+priv fn sh_handle_move_preview_drag(
+    mut app: EditorApp,
+    clip_id: str,
+    start_x: f32,
+    start_y: f32,
+    orig_x: f64,
+    orig_y: f64,
+    mx: f32,
+    my: f32,
+    now_ms: f64,
+) {
+    let pcr = app.preview_content_rect
+    let proj = app.store.project_cloned()
+    let cw = proj.canvas.width.to_f64()
+    let ch = proj.canvas.height.to_f64()
+    let sx_scale = if pcr.w > 1.0 { cw / pcr.w.to_f64() } else { 1.0 }
+    let sy_scale = if pcr.h > 1.0 { ch / pcr.h.to_f64() } else { 1.0 }
+    let new_x = orig_x + (mx - start_x).to_f64() * sx_scale
+    let new_y = orig_y + (my - start_y).to_f64() * sy_scale
+    let patch = sf_core.TransformPatch {
+        x: .Some(new_x),
+        y: .Some(new_y),
+        width: .None,
+        height: .None,
+        scale: .None,
+        rotation: .None,
+        opacity: .None,
+        radius: .None,
+    }
+    let next = sf_core.set_clip_transform(proj, clip_id, patch)
+    if app.store.replace("Move clip", next) {
+        sh_touch_preview(mut app, now_ms)
+    }
+}
+
+pub fn shell_handle_drag(
+    mut app: EditorApp,
+    mx: f32,
+    my: f32,
+    mods: i32,
+    now_ms: f64,
+) -> bool needs { sf_io.AudioRaw } {
+    app.mouse_x = mx
+    app.mouse_y = my
+    app.shift_held = (mods & MOD_SHIFT) != 0
+    app.ctrl_held = (mods & MOD_CTRL) != 0
+
+    match app.drag {
+        .None => false,
+        .MovePreviewClip { clip_id, start_x, start_y, orig_x, orig_y } => {
+            sh_handle_move_preview_drag(mut app, clip_id, start_x, start_y, orig_x, orig_y, mx, my, now_ms)
+            true
+        },
+        .ResizePreviewClip { clip_id, handle, start_x, start_y, orig_x, orig_y, orig_w, orig_h } => {
+            sh_handle_resize_preview_drag(mut app, clip_id, handle, start_x, start_y, orig_x, orig_y, orig_w, orig_h, mx, my, now_ms)
+            true
+        },
+        .ResizeMedia { start_x, orig_w } => {
+            app.media_w = sh_clampf(orig_w + (mx - start_x), M_MEDIA_MIN, M_MEDIA_MAX)
+            true
+        },
+        .Slider { id, track_x, track_w } => {
+            if id == "transport/scrub" {
+                sh_scrub_transport_to(mut app, track_x, track_w, mx)
+                return true
+            }
+            if id == "sl/tl/zoom" {
+                return handle_timeline_drag(mut app, mx, my)
+            }
+            let frac = if track_w > 0.0 { sh_clampf((mx - track_x) / track_w, 0.0, 1.0) } else { 0.5 }
+            handle_left_slider(mut app, id, frac)
+        },
+        .ScrubPlayhead => {
+            let handled = handle_timeline_drag(mut app, mx, my)
+            app.audio_player.seek(app.transport.time())
+            handled
+        },
+        _ => handle_timeline_drag(mut app, mx, my),
+    }
+}
+
+pub fn shell_handle_mousemove(
+    mut app: EditorApp,
+    mx: f32,
+    my: f32,
+    mods: i32,
+    now_ms: f64,
+) -> bool needs { sf_io.AudioRaw } {
+    let idle = match app.drag { .None => true, _ => false }
+    if idle {
+        app.mouse_x = mx
+        app.mouse_y = my
+        app.shift_held = (mods & MOD_SHIFT) != 0
+        app.ctrl_held = (mods & MOD_CTRL) != 0
+        return true
+    }
+    shell_handle_drag(mut app, mx, my, mods, now_ms)
+}
+
+priv fn sh_drag_cursor(app: EditorApp) -> i32 {
+    match app.drag {
+        .ResizeMedia { .. } => CURSOR_EW_RESIZE,
+        .ResizeTimeline { .. } => CURSOR_NS_RESIZE,
+        .MovePreviewClip { .. } | .MoveClip { .. } => CURSOR_MOVE,
+        .Slider { .. } => CURSOR_EW_RESIZE,
+        .TrimClipLeft { .. } | .TrimClipRight { .. } => CURSOR_EW_RESIZE,
+        .ResizePreviewClip { handle, .. } => sh_handle_cursor(handle),
+        .ScrubPlayhead => CURSOR_EW_RESIZE,
+        _ => CURSOR_DEFAULT,
+    }
+}
+
+// Cycles curated studio wallpapers via `B` (or `"bg/wall/<id>"` hit id), keeping a gradient
+// preview-safe base and storing the resolved bundled image path in `background.url`.
+priv fn sh_apply_wallpaper_idx(mut app: EditorApp, idx: u64, now_ms: f64) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let wallpapers = curated_wallpapers()
+    if wallpapers.is_empty() {
+        return false
+    }
+    let item = wallpapers[idx % wallpapers.len()]
+    let bg = app.store.project().background
+    let next = app.store.project_cloned()
+    next.background.kind = sf_core.BackgroundType.Gradient
+    next.background.from = item.from_hex.clone()
+    next.background.to = item.to_hex.clone()
+    next.background.angle = item.angle
+    next.background.preset = .None
+    next.background.url = .Some(resolve_bundled_asset(item.asset_rel) ?? item.asset_rel)
+    if next.background == bg {
+        return false
+    }
+    if app.store.replace("Apply wallpaper", next) {
+        sh_touch_preview(mut app, now_ms)
+    }
+    app.toast_info("Wallpaper applied", item.label, now_ms)
+    true
+}
+
+priv fn sh_apply_wallpaper_by_id(mut app: EditorApp, preset_id: str, now_ms: f64) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let wallpapers = curated_wallpapers()
+    for i in 0..wallpapers.len() {
+        if wallpapers[i].id == preset_id {
+            return sh_apply_wallpaper_idx(mut app, i, now_ms)
+        }
+    }
+    false
+}
+
+priv fn sh_step_frame(mut app: EditorApp, direction: f64) needs { sf_io.AudioRaw } {
+    let proj = app.store.project()
+    let fps = if proj.canvas.fps.is_finite() && proj.canvas.fps > 0.0 { proj.canvas.fps } else { 60.0 }
+    app.audio_player.pause()
+    app.transport.pause()
+    let next_t = app.transport.time() + direction / fps
+    app.seek(next_t)
+    app.dirty_preview = true
+}
+
+pub fn shell_handle_key(
+    mut app: EditorApp,
+    keysym: i32,
+    mods: i32,
+    ch: i32,
+    now_ms: f64,
+) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, sf_media.FfRaw, sf_render.GpuRaw, sf_io.AudioRaw, sf_io.CapRaw, WinExRaw } {
     let ctrl = (mods & MOD_CTRL) != 0
     let shift = (mods & MOD_SHIFT) != 0
+    app.shift_held = shift
+    app.ctrl_held = ctrl
+
+    if app.recorder_ui.countdown_end_ms > 0.0 {
+        if keysym == KEY_ESCAPE {
+            app.recorder_ui.countdown_end_ms = 0.0
+            return true
+        }
+    }
+    let _ = sh_tick_countdown(mut app, now_ms)
+
+    if app.palette_ui.open {
+        return handle_palette_key(mut app, keysym, ch, now_ms)
+    }
+
     let lower = if keysym >= 65 && keysym <= 90 { keysym + 32 } else { keysym }
 
-    if lower == KEY_SPACE && !ctrl {
-        a.transport.toggle()
-        a.set_toast(if a.transport.is_playing() { "Playing" } else { "Paused" })
+    if keysym == KEY_SPACE && !ctrl {
+        app.toggle_play()
         return true
     }
     if lower == KEY_Z && ctrl && !shift {
-        if a.store.undo() {
-            a.sync_duration()
-            a.set_toast("Undid last edit")
-        } else {
-            a.set_toast("Nothing to undo")
-        }
+        app.undo()
         return true
     }
-    if ((lower == KEY_Z && ctrl && shift) || (lower == KEY_Y && ctrl)) {
-        if a.store.redo() {
-            a.sync_duration()
-            a.set_toast("Redid edit")
-        } else {
-            a.set_toast("Nothing to redo")
-        }
+    if (lower == KEY_Z && ctrl && shift) || (lower == KEY_Y && ctrl) {
+        app.redo()
         return true
     }
     if lower == KEY_S && !ctrl {
-        return a.split_at_playhead()
+        app.split_at_playhead()
+        return true
     }
     if keysym == KEY_DELETE || keysym == KEY_BACKSPACE {
-        return a.delete_selected()
+        app.delete_selected()
+        return true
     }
     if keysym == KEY_LEFT {
-        let fps = a.store.project().canvas.fps
-        let step = 1.0 / (if fps > 0.0 { fps } else { 60.0 })
-        a.transport.seek(a.transport.time() - step)
-        a.dirty = true
+        sh_step_frame(mut app, -1.0)
         return true
     }
     if keysym == KEY_RIGHT {
-        let fps = a.store.project().canvas.fps
-        let step = 1.0 / (if fps > 0.0 { fps } else { 60.0 })
-        a.transport.seek(a.transport.time() + step)
-        a.dirty = true
+        sh_step_frame(mut app, 1.0)
         return true
+    }
+    if ctrl && lower == KEY_K {
+        let next_open = !app.palette_ui.open
+        sh_close_dialogs(mut app)
+        app.palette_ui.open = next_open
+        app.palette_ui.query = ""
+        app.palette_ui.selected_idx = 0
+        return true
+    }
+    if (ctrl && lower == KEY_E) || (lower == KEY_E && !ctrl) {
+        if sh_count_clips(app.store.project()) > 0 {
+            let next_open = !app.export_ui.open
+            sh_close_dialogs(mut app)
+            app.export_ui.open = next_open
+            return true
+        }
+        return false
     }
     if lower == KEY_R && !ctrl {
-        a.active_panel = if a.active_panel == .Recorder { .Inspector } else { .Recorder }
-        a.set_toast("Switched to ${active_panel_name(a.active_panel)}")
+        let next_open = !app.recorder_ui.setup_open
+        sh_close_dialogs(mut app)
+        app.recorder_ui.setup_open = next_open
         return true
     }
-    if lower == KEY_E && !ctrl {
-        a.active_panel = if a.active_panel == .Export { .Inspector } else { .Export }
-        a.set_toast("Switched to ${active_panel_name(a.active_panel)}")
+    if lower == KEY_B && !ctrl {
+        let cur_from = sf_app.ascii_lower_str(app.store.project().background.from)
+        let wallpapers = curated_wallpapers()
+        let mut_idx: u64 = 0
+        for i in 0..wallpapers.len() {
+            if sf_app.ascii_lower_str(wallpapers[i].from_hex) == cur_from {
+                mut_idx = i + 1
+            }
+        }
+        return sh_apply_wallpaper_idx(mut app, mut_idx, now_ms)
+    }
+    if ch == 63 || keysym == 0x003f || (keysym == 0x002f && shift) {
+        let next_open = !app.cheatsheet_open
+        sh_close_dialogs(mut app)
+        app.cheatsheet_open = next_open
         return true
     }
-    if lower == KEY_K && !ctrl {
-        a.active_panel = if a.active_panel == .CommandPalette { .Inspector } else { .CommandPalette }
-        a.set_toast("Command palette")
+    if keysym == KEY_F12 {
+        app.perf_open = !app.perf_open
         return true
     }
     if keysym == KEY_ESCAPE {
-        a.active_panel = .Inspector
-        a.toast_message = ""
-        a.dirty = true
-        return true
-    }
-    false
-}
-
-priv fn compute_timeline_track_area(w: f32, h: f32) -> (f32, f32, f32, f32) {
-    let tl_y = h - TIMELINE_H
-    let content_x = TRACK_LABEL_W + 12.0
-    let content_w = w - content_x - 16.0
-    (content_x, tl_y + TIMELINE_BAR_H, if content_w < 80.0 { 80.0 } else { content_w }, h - (tl_y + TIMELINE_BAR_H))
-}
-
-pub fn AppState.handle_click(mut a: AppState, x: f32, y: f32, _button: i32) -> bool {
-    a.cursor_x = x
-    a.cursor_y = y
-    let tree = a.build_tree()
-    let .Some(hit_id) = tree.hit_test(x, y) else {
+        if app.export_ui.open || app.recorder_ui.setup_open || app.captions_ui.open || app.cheatsheet_open
+            || app.palette_ui.open || app.project_menu_open || app.add_menu_open {
+            sh_close_dialogs(mut app)
+            return true
+        }
+        if app.context.is_some() {
+            app.select_context(.None)
+            return true
+        }
         return false
     }
-    if hit_id == "btn-play" {
-        a.transport.toggle()
-        a.set_toast(if a.transport.is_playing() { "Playing" } else { "Paused" })
-        return true
-    }
-    if hit_id == "btn-step-back" {
-        return a.handle_key(KEY_LEFT, 0)
-    }
-    if hit_id == "btn-step-fwd" {
-        return a.handle_key(KEY_RIGHT, 0)
-    }
-    if hit_id == "btn-undo" {
-        return a.handle_key(KEY_Z, MOD_CTRL)
-    }
-    if hit_id == "btn-redo" {
-        return a.handle_key(KEY_Z, MOD_CTRL | MOD_SHIFT)
-    }
-    if hit_id == "btn-split" {
-        return a.split_at_playhead()
-    }
-    if hit_id == "btn-delete" {
-        return a.delete_selected()
-    }
-    if hit_id == "btn-zoom-in" {
-        a.zoom_level = std.num.clamp(a.zoom_level * 1.25, 0.25, 8.0)
-        a.set_toast("Zoom ${(a.zoom_level * 100.0).round().to_u64()}%")
-        return true
-    }
-    if hit_id == "btn-zoom-out" {
-        a.zoom_level = std.num.clamp(a.zoom_level / 1.25, 0.25, 8.0)
-        a.set_toast("Zoom ${(a.zoom_level * 100.0).round().to_u64()}%")
-        return true
-    }
-    if hit_id == "btn-panel-inspector" {
-        a.active_panel = .Inspector
-        a.dirty = true
-        return true
-    }
-    if hit_id == "btn-panel-export" {
-        a.active_panel = .Export
-        a.dirty = true
-        return true
-    }
-    if hit_id == "btn-panel-recorder" {
-        a.active_panel = .Recorder
-        a.dirty = true
-        return true
-    }
-    if hit_id == "btn-panel-palette" {
-        a.active_panel = .CommandPalette
-        a.dirty = true
-        return true
-    }
-    if hit_id == "btn-rec-toggle" {
-        return a.toggle_recording()
-    }
-    if hit_id == "btn-export-preset" {
-        a.export_preset = match a.export_preset {
-            "1080p60" => "4K60",
-            "4K60" => "720p30",
-            _ => "1080p60",
-        }
-        a.set_toast("Preset: ${a.export_preset}")
-        return true
-    }
-    if hit_id == "btn-export-format" {
-        a.export_format = match a.export_format {
-            "MP4" => "WEBM",
-            "WEBM" => "GIF",
-            _ => "MP4",
-        }
-        a.set_toast("Format: ${a.export_format}")
-        return true
-    }
-    if hit_id == "btn-export-start" {
-        a.set_toast("Ready: run screenfast export --preset ${a.export_preset}")
-        return true
-    }
-    if hit_id == "timeline-ruler" {
-        let (rx, _, rw, _) = compute_timeline_track_area(a.width.to_f32(), a.height.to_f32())
-        let ratio = ((x - rx) / rw).to_f64()
-        let clamped = sf_core.clamp_f64(ratio, 0.0, 1.0)
-        let target_t = clamped * a.transport.duration() / a.zoom_level
-        a.transport.seek(target_t)
-        a.dirty = true
-        return true
-    }
-    if hit_id.starts_with("clip:") {
-        let cid = hit_id[5..hit_id.len()].clone()
-        a.selected_clip_id = .Some(cid.clone())
-        a.store.select_clip(.Some(cid.clone()))
-        a.set_toast("Selected $cid")
-        return true
-    }
-    if hit_id == "cmd-play" {
-        return a.handle_key(KEY_SPACE, 0)
-    }
-    if hit_id == "cmd-split" {
-        return a.split_at_playhead()
-    }
-    if hit_id == "cmd-undo" {
-        return a.handle_key(KEY_Z, MOD_CTRL)
-    }
-    if hit_id == "cmd-export" {
-        a.active_panel = .Export
-        a.dirty = true
-        return true
-    }
-    if hit_id == "cmd-record" {
-        a.active_panel = .Recorder
-        a.dirty = true
-        return true
-    }
     false
 }
 
-priv fn push_button(
-    mut tree: UiTree,
-    id: str,
-    label: str,
-    rect: UiRect,
-    bg: u32,
-    border: u32,
-    fg: u32,
-    selected: bool,
-    z: i32,
-) {
-    let _ = tree.push(UiNode {
-        id: id.clone(),
-        kind: .Button,
-        label: label.clone(),
-        rect,
-        bg,
-        border,
-        fg,
-        radius: 5.0,
-        clickable: true,
-        selected,
-        z,
-    })
-}
+// -- Live GUI Loop -------------------------------------------------------------------------------
 
-priv fn push_label(mut tree: UiTree, id: str, label: str, rect: UiRect, fg: u32, z: i32) {
-    let _ = tree.push(UiNode {
-        id: id.clone(),
-        kind: .Label,
-        label: label.clone(),
-        rect,
-        bg: COL_TRANSPARENT,
-        border: COL_TRANSPARENT,
-        fg,
-        radius: 0.0,
-        clickable: false,
-        selected: false,
-        z,
-    })
-}
-
-/// Builds the complete retained UI tree for the current editor state.
-pub fn AppState.build_tree(a: AppState) -> UiTree {
-    let w = a.width.to_f32()
-    let h = a.height.to_f32()
-    let insp_w = if w < 900.0 { w * 0.34 } else { INSPECTOR_W }
-    let tl_h = if h < 520.0 { h * 0.34 } else { TIMELINE_H }
-    let mid_h = if h > HEADER_H + tl_h + 60.0 { h - HEADER_H - tl_h } else { 60.0 }
-    let preview_w = if w > insp_w + 160.0 { w - insp_w } else { 160.0 }
-
-    let tree = UiTree.new(a.width, a.height)
-    let project = a.store.project()
-    let fps = if project.canvas.fps > 0.0 { project.canvas.fps } else { 60.0 }
-    let dur = a.transport.duration()
-    let play_t = a.transport.time()
-
-    // Root canvas
-    tree.push(UiNode {
-        id: "root",
-        kind: .Root,
-        label: project.name.clone(),
-        rect: UiRect.new(0.0, 0.0, w, h),
-        bg: COL_CANVAS,
-        border: COL_TRANSPARENT,
-        fg: COL_TEXT,
-        radius: 0.0,
-        clickable: false,
-        selected: false,
-        z: 0,
-    })
-
-    // Header bar
-    tree.push(UiNode {
-        id: "header",
-        kind: .Panel,
-        label: "ScreenFast Studio",
-        rect: UiRect.new(0.0, 0.0, w, HEADER_H),
-        bg: COL_PANEL,
-        border: COL_BORDER,
-        fg: COL_TEXT,
-        radius: 0.0,
-        clickable: false,
-        selected: false,
-        z: 10,
-    })
-    tree.push(UiNode {
-        id: "brand-badge",
-        kind: .Badge,
-        label: "SCREENFAST",
-        rect: UiRect.new(12.0, 10.0, 96.0, 28.0),
-        bg: COL_ACCENT_SOFT,
-        border: COL_ACCENT,
-        fg: COL_ACCENT,
-        radius: 5.0,
-        clickable: false,
-        selected: false,
-        z: 12,
-    })
-    push_label(mut tree, "project-title", project.name.clone(), UiRect.new(118.0, 16.0, 220.0, 18.0), COL_TEXT, 12)
-
-    // Transport cluster (centered in header)
-    let tc_str = format_timecode(play_t, fps)
-    let play_lbl = if a.transport.is_playing() { "PAUSE" } else { "PLAY" }
-    let t_x = if w * 0.5 - 150.0 > 240.0 { w * 0.5 - 150.0 } else { 240.0 }
-    let t_rects = layout_row(UiRect.new(t_x, 9.0, 300.0, 30.0), [32.0, 68.0, 32.0, 96.0], 6.0)
-    push_button(mut tree, "btn-step-back", "<|", t_rects[0], COL_CONTROL, COL_BORDER, COL_TEXT, false, 15)
-    push_button(
-        mut tree,
-        "btn-play",
-        play_lbl,
-        t_rects[1],
-        if a.transport.is_playing() { COL_RED_SOFT } else { COL_ACCENT_SOFT },
-        if a.transport.is_playing() { COL_RED } else { COL_ACCENT },
-        if a.transport.is_playing() { COL_RED } else { COL_ACCENT },
-        a.transport.is_playing(),
-        15,
-    )
-    push_button(mut tree, "btn-step-fwd", "|>", t_rects[2], COL_CONTROL, COL_BORDER, COL_TEXT, false, 15)
-    tree.push(UiNode {
-        id: "timecode",
-        kind: .Badge,
-        label: tc_str,
-        rect: t_rects[3],
-        bg: COL_CANVAS,
-        border: COL_BORDER,
-        fg: COL_TEXT,
-        radius: 5.0,
-        clickable: false,
-        selected: false,
-        z: 14,
-    })
-
-    // Right-side panel switcher tabs
-    let tab_total = 4.0 * 66.0 + 3.0 * 6.0
-    let tab_x = if w - tab_total - 12.0 > t_x + 252.0 { w - tab_total - 12.0 } else { t_x + 252.0 }
-    let tabs = layout_row(UiRect.new(tab_x, 9.0, tab_total, 30.0), [66.0, 66.0, 66.0, 66.0], 6.0)
-    push_button(
-        mut tree,
-        "btn-panel-inspector",
-        "INSP",
-        tabs[0],
-        if a.active_panel == .Inspector { COL_ACCENT_SOFT } else { COL_CONTROL },
-        if a.active_panel == .Inspector { COL_ACCENT } else { COL_BORDER },
-        if a.active_panel == .Inspector { COL_ACCENT } else { COL_TEXT_MUTED },
-        a.active_panel == .Inspector,
-        15,
-    )
-    push_button(
-        mut tree,
-        "btn-panel-export",
-        "EXPORT",
-        tabs[1],
-        if a.active_panel == .Export { COL_ACCENT_SOFT } else { COL_CONTROL },
-        if a.active_panel == .Export { COL_ACCENT } else { COL_BORDER },
-        if a.active_panel == .Export { COL_ACCENT } else { COL_TEXT_MUTED },
-        a.active_panel == .Export,
-        15,
-    )
-    let rec_active = a.recording.phase() == .Recording
-    push_button(
-        mut tree,
-        "btn-panel-recorder",
-        if rec_active { "REC*" } else { "REC" },
-        tabs[2],
-        if a.active_panel == .Recorder || rec_active { COL_RED_SOFT } else { COL_CONTROL },
-        if a.active_panel == .Recorder || rec_active { COL_RED } else { COL_BORDER },
-        if a.active_panel == .Recorder || rec_active { COL_RED } else { COL_TEXT_MUTED },
-        a.active_panel == .Recorder,
-        15,
-    )
-    push_button(
-        mut tree,
-        "btn-panel-palette",
-        "CMD",
-        tabs[3],
-        if a.active_panel == .CommandPalette { COL_ACCENT_SOFT } else { COL_CONTROL },
-        if a.active_panel == .CommandPalette { COL_ACCENT } else { COL_BORDER },
-        if a.active_panel == .CommandPalette { COL_ACCENT } else { COL_TEXT_MUTED },
-        a.active_panel == .CommandPalette,
-        15,
-    )
-
-    // Preview stage
-    tree.push(UiNode {
-        id: "preview-stage",
-        kind: .Panel,
-        label: "Preview Stage",
-        rect: UiRect.new(0.0, HEADER_H, preview_w, mid_h),
-        bg: COL_CANVAS,
-        border: COL_BORDER,
-        fg: COL_TEXT,
-        radius: 0.0,
-        clickable: false,
-        selected: false,
-        z: 2,
-    })
-
-    // Inner 16:9 viewport inside preview stage
-    let pad = 24.0
-    let avail_w = if preview_w - pad * 2.0 > 64.0 { preview_w - pad * 2.0 } else { 64.0 }
-    let avail_h = if mid_h - pad * 2.0 - 24.0 > 36.0 { mid_h - pad * 2.0 - 24.0 } else { 36.0 }
-    let aspect: f32 = project.canvas.width.to_f32() / (if project.canvas.height > 0 { project.canvas.height.to_f32() } else { 1.0 })
-    let vp_w = avail_w
-    let vp_h = vp_w / aspect
-    if vp_h > avail_h {
-        vp_h = avail_h
-        vp_w = vp_h * aspect
-    }
-    let vp_x = (preview_w - vp_w) * 0.5
-    let vp_y = HEADER_H + (mid_h - 24.0 - vp_h) * 0.5
-    tree.push(UiNode {
-        id: "preview-viewport",
-        kind: .Preview,
-        label: "${project.canvas.width}x${project.canvas.height} @ ${fps.round().to_u64()}fps",
-        rect: UiRect.new(vp_x, vp_y, vp_w, vp_h),
-        bg: COL_PREVIEW_BG,
-        border: COL_BORDER,
-        fg: COL_TEXT_MUTED,
-        radius: 8.0,
-        clickable: false,
-        selected: false,
-        z: 4,
-    })
-
-    // Preview progress bar
-    let prog_y = HEADER_H + mid_h - 18.0
-    tree.push(UiNode {
-        id: "preview-meta",
-        kind: .Label,
-        label: "${project.canvas.width}x${project.canvas.height}  ${format_secs_short(play_t)} / ${format_secs_short(dur)}",
-        rect: UiRect.new(vp_x, prog_y - 4.0, vp_w, 16.0),
-        bg: COL_TRANSPARENT,
-        border: COL_TRANSPARENT,
-        fg: COL_TEXT_MUTED,
-        radius: 0.0,
-        clickable: false,
-        selected: false,
-        z: 5,
-    })
-
-    // Right panel (Inspector / Export / Recorder / CommandPalette)
-    let insp_x = preview_w
-    tree.push(UiNode {
-        id: "inspector-panel",
-        kind: .Panel,
-        label: active_panel_name(a.active_panel),
-        rect: UiRect.new(insp_x, HEADER_H, insp_w, mid_h),
-        bg: COL_PANEL,
-        border: COL_BORDER,
-        fg: COL_TEXT,
-        radius: 0.0,
-        clickable: false,
-        selected: false,
-        z: 10,
-    })
-    let px = insp_x + 16.0
-    let pw = if insp_w - 32.0 > 60.0 { insp_w - 32.0 } else { 60.0 }
-    let py = HEADER_H + 16.0
-    push_label(mut tree, "panel-title", active_panel_name(a.active_panel), UiRect.new(px, py, pw, 20.0), COL_TEXT, 12)
-    let cy = py + 28.0
-
-    match a.active_panel {
-        .Inspector => {
-            let sel_clip_opt: Option<sf_core.Clip> = match a.selected_clip_id {
-                .Some(cid) => project.find_clip(cid),
-                .None => .None,
-            }
-            match sel_clip_opt {
-                .Some(clip) => {
-                    tree.push(UiNode {
-                        id: "insp-card-clip",
-                        kind: .Panel,
-                        label: "CLIP: ${clip.name}",
-                        rect: UiRect.new(px, cy, pw, 92.0),
-                        bg: COL_CONTROL,
-                        border: COL_BORDER,
-                        fg: COL_TEXT,
-                        radius: 6.0,
-                        clickable: false,
-                        selected: false,
-                        z: 12,
-                    })
-                    push_label(mut tree, "insp-clip-id", "ID: ${clip.id}", UiRect.new(px + 10.0, cy + 28.0, pw - 20.0, 14.0), COL_TEXT_MUTED, 13)
-                    push_label(mut tree, "insp-clip-start", "START: ${format_secs_short(clip.start)}", UiRect.new(px + 10.0, cy + 48.0, pw - 20.0, 14.0), COL_TEXT, 13)
-                    push_label(mut tree, "insp-clip-dur", "LEN: ${format_secs_short(clip.duration)}", UiRect.new(px + 10.0, cy + 68.0, pw - 20.0, 14.0), COL_TEXT, 13)
-
-                    let ty = cy + 106.0
-                    tree.push(UiNode {
-                        id: "insp-card-xform",
-                        kind: .Panel,
-                        label: "TRANSFORM",
-                        rect: UiRect.new(px, ty, pw, 96.0),
-                        bg: COL_CONTROL,
-                        border: COL_BORDER,
-                        fg: COL_TEXT,
-                        radius: 6.0,
-                        clickable: false,
-                        selected: false,
-                        z: 12,
-                    })
-                    push_label(mut tree, "insp-xform-pos", "XY: ${clip.transform.x.round().to_i64()}, ${clip.transform.y.round().to_i64()}", UiRect.new(px + 10.0, ty + 28.0, pw - 20.0, 14.0), COL_TEXT, 13)
-                    push_label(mut tree, "insp-xform-size", "WH: ${clip.transform.width.round().to_i64()}x${clip.transform.height.round().to_i64()}", UiRect.new(px + 10.0, ty + 48.0, pw - 20.0, 14.0), COL_TEXT, 13)
-                    push_label(mut tree, "insp-xform-op", "OPAC: ${(clip.transform.opacity * 100.0).round().to_u64()}%  RAD: ${clip.transform.radius.round().to_u64()}", UiRect.new(px + 10.0, ty + 68.0, pw - 20.0, 14.0), COL_TEXT_MUTED, 13)
-
-                    let ay = ty + 112.0
-                    let act = layout_row(UiRect.new(px, ay, pw, 30.0), [(pw - 8.0) * 0.5, (pw - 8.0) * 0.5], 8.0)
-                    push_button(mut tree, "btn-split", "SPLIT [S]", act[0], COL_CONTROL_ALT, COL_BORDER, COL_TEXT, false, 15)
-                    push_button(mut tree, "btn-delete", "DEL", act[1], COL_RED_SOFT, COL_RED, COL_RED, false, 15)
-                }
-                .None => {
-                    push_label(mut tree, "insp-empty", "Select a clip on timeline", UiRect.new(px, cy + 12.0, pw, 18.0), COL_TEXT_MUTED, 13)
-                }
-            }
-            let sy = HEADER_H + mid_h - 46.0
-            if sy > cy + 250.0 {
-                let hist = layout_row(UiRect.new(px, sy, pw, 30.0), [(pw - 8.0) * 0.5, (pw - 8.0) * 0.5], 8.0)
-                push_button(mut tree, "btn-undo", "UNDO", hist[0], COL_CONTROL, COL_BORDER, if a.store.can_undo() { COL_TEXT } else { COL_TEXT_MUTED }, false, 15)
-                push_button(mut tree, "btn-redo", "REDO", hist[1], COL_CONTROL, COL_BORDER, if a.store.can_redo() { COL_TEXT } else { COL_TEXT_MUTED }, false, 15)
-            }
-        }
-        .Export => {
-            tree.push(UiNode {
-                id: "dialog-export",
-                kind: .Dialog,
-                label: "EXPORT VIDEO",
-                rect: UiRect.new(px, cy, pw, 180.0),
-                bg: COL_CONTROL,
-                border: COL_BORDER,
-                fg: COL_TEXT,
-                radius: 6.0,
-                clickable: false,
-                selected: false,
-                z: 12,
-            })
-            push_button(mut tree, "btn-export-preset", "PRESET: ${a.export_preset}", UiRect.new(px + 12.0, cy + 34.0, pw - 24.0, 32.0), COL_CONTROL_ALT, COL_BORDER, COL_TEXT, false, 15)
-            push_button(mut tree, "btn-export-format", "FORMAT: ${a.export_format}", UiRect.new(px + 12.0, cy + 76.0, pw - 24.0, 32.0), COL_CONTROL_ALT, COL_BORDER, COL_TEXT, false, 15)
-            push_button(mut tree, "btn-export-start", "EXPORT PROJECT", UiRect.new(px + 12.0, cy + 126.0, pw - 24.0, 34.0), COL_ACCENT_SOFT, COL_ACCENT, COL_ACCENT, true, 15)
-        }
-        .Recorder => {
-            let snap = a.recording.snapshot()
-            let is_rec = snap.phase == .Recording
-            tree.push(UiNode {
-                id: "dialog-recorder",
-                kind: .Dialog,
-                label: "CAPTURE SESSION",
-                rect: UiRect.new(px, cy, pw, 176.0),
-                bg: COL_CONTROL,
-                border: if is_rec { COL_RED } else { COL_BORDER },
-                fg: COL_TEXT,
-                radius: 6.0,
-                clickable: false,
-                selected: false,
-                z: 12,
-            })
-            push_label(mut tree, "rec-phase", "STATE: ${recording_phase_label(snap.phase)}", UiRect.new(px + 12.0, cy + 34.0, pw - 24.0, 16.0), if is_rec { COL_RED } else { COL_TEXT }, 13)
-            push_label(mut tree, "rec-elapsed", "TIME: ${format_secs_short(snap.elapsed)}", UiRect.new(px + 12.0, cy + 56.0, pw - 24.0, 16.0), COL_TEXT_MUTED, 13)
-            push_label(mut tree, "rec-src", "SRC: PRIMARY DISPLAY", UiRect.new(px + 12.0, cy + 78.0, pw - 24.0, 16.0), COL_TEXT_MUTED, 13)
-            push_button(
-                mut tree,
-                "btn-rec-toggle",
-                if is_rec { "STOP RECORDING" } else { "START RECORDING" },
-                UiRect.new(px + 12.0, cy + 122.0, pw - 24.0, 34.0),
-                COL_RED_SOFT,
-                COL_RED,
-                COL_RED,
-                is_rec,
-                15,
-            )
-        }
-        .CommandPalette => {
-            tree.push(UiNode {
-                id: "dialog-palette",
-                kind: .Dialog,
-                label: "COMMANDS",
-                rect: UiRect.new(px, cy, pw, 224.0),
-                bg: COL_CONTROL,
-                border: COL_ACCENT,
-                fg: COL_TEXT,
-                radius: 6.0,
-                clickable: false,
-                selected: false,
-                z: 12,
-            })
-            let cmd_rects = layout_col(UiRect.new(px + 12.0, cy + 32.0, pw - 24.0, 30.0), [30.0, 30.0, 30.0, 30.0, 30.0], 6.0)
-            push_button(mut tree, "cmd-play", "PLAY / PAUSE [SPC]", cmd_rects[0], COL_CONTROL_ALT, COL_BORDER, COL_TEXT, false, 15)
-            push_button(mut tree, "cmd-split", "SPLIT CLIP [S]", cmd_rects[1], COL_CONTROL_ALT, COL_BORDER, COL_TEXT, false, 15)
-            push_button(mut tree, "cmd-undo", "UNDO [CTRL+Z]", cmd_rects[2], COL_CONTROL_ALT, COL_BORDER, COL_TEXT, false, 15)
-            push_button(mut tree, "cmd-export", "OPEN EXPORT [E]", cmd_rects[3], COL_CONTROL_ALT, COL_BORDER, COL_TEXT, false, 15)
-            push_button(mut tree, "cmd-record", "OPEN RECORDER [R]", cmd_rects[4], COL_CONTROL_ALT, COL_BORDER, COL_TEXT, false, 15)
-        }
+pub fn launch_gui(project_path: Option<str>) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Stdio,
+    sf_media.FfRaw,
+    sf_render.GpuRaw,
+    sf_io.AudioRaw,
+    sf_io.CapRaw,
+    GfxRaw,
+    WinExRaw,
+    WinRaw,
+} {
+    if WinRaw.probe_display() == 0 {
+        std.sys.Stdio.eprintln("No X11 display is available; set DISPLAY or run headless commands (--tree, --snap, --script).")
+        return 1
     }
 
-    // Bottom Timeline Panel
-    let tl_y = h - tl_h
-    tree.push(UiNode {
-        id: "timeline-panel",
-        kind: .Panel,
-        label: "Timeline",
-        rect: UiRect.new(0.0, tl_y, w, tl_h),
-        bg: COL_PANEL,
-        border: COL_BORDER,
-        fg: COL_TEXT,
-        radius: 0.0,
-        clickable: false,
-        selected: false,
-        z: 10,
-    })
+    let win_w: u32 = 1440
+    let win_h: u32 = 900
+    let handle = WinRaw.open(c"ScreenFast", win_w, win_h)
+    if handle == 0 {
+        std.sys.Stdio.eprintln("Could not open native X11 window; verify your display server and try again.")
+        return 1
+    }
 
-    // Timeline toolbar
-    push_label(mut tree, "timeline-label", "TIMELINE", UiRect.new(14.0, tl_y + 10.0, 88.0, 14.0), COL_TEXT_MUTED, 12)
-    let tb_btns = layout_row(UiRect.new(112.0, tl_y + 5.0, 280.0, 24.0), [56.0, 56.0, 46.0, 46.0], 6.0)
-    push_button(mut tree, "btn-undo", "UNDO", tb_btns[0], COL_CONTROL, COL_BORDER, if a.store.can_undo() { COL_TEXT } else { COL_TEXT_MUTED }, false, 15)
-    push_button(mut tree, "btn-redo", "REDO", tb_btns[1], COL_CONTROL, COL_BORDER, if a.store.can_redo() { COL_TEXT } else { COL_TEXT_MUTED }, false, 15)
-    push_button(mut tree, "btn-zoom-out", "-", tb_btns[2], COL_CONTROL, COL_BORDER, COL_TEXT, false, 15)
-    push_button(mut tree, "btn-zoom-in", "+", tb_btns[3], COL_CONTROL, COL_BORDER, COL_TEXT, false, 15)
-    push_label(mut tree, "zoom-readout", "${(a.zoom_level * 100.0).round().to_u64()}%", UiRect.new(330.0, tl_y + 10.0, 64.0, 14.0), COL_TEXT_MUTED, 12)
+    let app = EditorApp.open_or_demo(project_path, false)
+    let gfx = gfx_create(win_w, win_h)
+    if !gfx_is_valid(gfx) {
+        app.destroy()
+        WinRaw.close(handle)
+        return 1
+    }
 
-    // Ruler
-    let content_x = TRACK_LABEL_W + 12.0
-    let content_w = if w - content_x - 16.0 > 80.0 { w - content_x - 16.0 } else { 80.0 }
-    let ruler_y = tl_y + TIMELINE_BAR_H
-    tree.push(UiNode {
-        id: "timeline-ruler",
-        kind: .Ruler,
-        label: "Ruler",
-        rect: UiRect.new(content_x, ruler_y, content_w, RULER_H),
-        bg: COL_RULER_BG,
-        border: COL_BORDER,
-        fg: COL_TEXT_MUTED,
-        radius: 0.0,
-        clickable: true,
-        selected: false,
-        z: 12,
-    })
+    let hits = HitList.new()
+    let preview = PreviewBuffer.new()
+    defer preview.close()
+    let ev_type: [i32; 1] = [0]
+    let ev_a: [i32; 1] = [0]
+    let ev_b: [i32; 1] = [0]
+    let ev_c: [i32; 1] = [0]
+    let ev_d: [i32; 1] = [0]
 
-    // Tracks & clips
-    let track_y = ruler_y + RULER_H + 6.0
-    let px_per_sec = (content_w / (if dur > 0.1 { dur.to_f32() } else { 1.0 })) * a.zoom_level.to_f32()
-    for ti in 0..project.tracks.len() {
-        let ty = track_y + ti.to_f32() * (TRACK_H + TRACK_GAP)
-        if ty + TRACK_H > h - 4.0 {
+    let running = true
+    let last_ns = std.sys.Clock.now()
+    let last_store_version = app.store.version()
+    let last_change_ms = sh_now_ms()
+    let last_frame_start_ms = WinExRaw.now_ms()
+
+    while running {
+        let frame_t0 = WinExRaw.now_ms()
+
+        // Pump all pending X11 events.
+        let _pump = WinExRaw.poll_event_ex(handle, mut ev_type, mut ev_a, mut ev_b, mut ev_c, mut ev_d)
+        while ev_type[0] != EV_EX_NONE {
+            let kind = ev_type[0]
+            ev_type[0] = EV_EX_NONE
+            let now_ms = sh_now_ms()
+            match kind {
+                EV_EX_CLOSE => {
+                    running = false
+                    break
+                },
+                EV_EX_RESIZE => {
+                    if ev_a[0] > 0 && ev_b[0] > 0 {
+                        let nw = ev_a[0].to_u32()
+                        let nh = ev_b[0].to_u32()
+                        if nw != gfx.width || nh != gfx.height {
+                            let resized_canvas = gfx
+                            if gfx_resize(mut resized_canvas, nw, nh) {
+                                gfx.width = nw
+                                gfx.height = nh
+                            }
+                        }
+                    }
+                },
+                EV_EX_MOUSE_DOWN => {
+                    let mx = ev_a[0].to_f32()
+                    let my = ev_b[0].to_f32()
+                    let btn = ev_c[0]
+                    let mods = ev_d[0]
+                    app.shift_held = (mods & MOD_SHIFT) != 0
+                    app.ctrl_held = (mods & MOD_CTRL) != 0
+                    let _ = shell_handle_mousedown(mut app, hits, mx, my, btn, now_ms)
+                },
+                EV_EX_MOUSE_UP => {
+                    shell_handle_mouseup(mut app, ev_a[0].to_f32(), ev_b[0].to_f32())
+                },
+                EV_EX_MOUSE_MOVE => {
+                    let mx = ev_a[0].to_f32()
+                    let my = ev_b[0].to_f32()
+                    let mods = ev_d[0]
+                    let _ = shell_handle_mousemove(mut app, mx, my, mods, now_ms)
+                    let is_dragging = match app.drag { .None => false, _ => true }
+                    let cursor = if is_dragging { sh_drag_cursor(app) } else { hits.hover_cursor(mx, my) }
+                    WinExRaw.set_cursor(handle, cursor)
+                },
+                EV_EX_SCROLL => {
+                    let sx = ev_a[0].to_f32()
+                    let sy = ev_b[0].to_f32()
+                    let dx = ev_c[0].to_f32()
+                    let dy = ev_d[0].to_f32()
+                    app.mouse_x = sx
+                    app.mouse_y = sy
+                    let left_edge = M_ICON_RAIL_W
+                    if !app.collapse_media && sx >= left_edge && sx < left_edge + app.media_w && sy > M_HEADER_H {
+                        let in_tl = app.collapse_timeline && sy > gfx.height.to_f32() - SHELL_TL_COLLAPSED_H
+                        if !in_tl && sy < gfx.height.to_f32() - app.timeline_h {
+                            app.left_scroll_y = sh_clampf(app.left_scroll_y - dy * 36.0, 0.0, 2400.0)
+                        } else {
+                            handle_timeline_scroll(mut app, dx * 40.0, dy * 40.0, app.ctrl_held)
+                        }
+                    } else {
+                        handle_timeline_scroll(mut app, dx * 40.0, dy * 40.0, app.ctrl_held)
+                    }
+                },
+                EV_EX_KEY_DOWN => {
+                    let _ = shell_handle_key(mut app, ev_a[0], ev_b[0], ev_c[0], now_ms)
+                },
+                EV_EX_KEY_UP => {
+                    app.shift_held = (ev_b[0] & MOD_SHIFT) != 0
+                    app.ctrl_held = (ev_b[0] & MOD_CTRL) != 0
+                },
+                _ => (),
+            }
+            if !running {
+                break
+            }
+            let _ = WinExRaw.poll_event_ex(handle, mut ev_type, mut ev_a, mut ev_b, mut ev_c, mut ev_d)
+        }
+        if !running {
             break
         }
-        let track = project.tracks[ti]
-        tree.push(UiNode {
-            id: "track-hdr:${track.id}",
-            kind: .Label,
-            label: if track.muted { "${track.name} [M]" } else { track.name.clone() },
-            rect: UiRect.new(10.0, ty, TRACK_LABEL_W - 8.0, TRACK_H),
-            bg: COL_CONTROL,
-            border: COL_BORDER,
-            fg: if track.muted { COL_TEXT_MUTED } else { COL_TEXT },
-            radius: 4.0,
-            clickable: false,
-            selected: false,
-            z: 11,
-        })
-        tree.push(UiNode {
-            id: "track:${track.id}",
-            kind: .Track,
-            label: track.name.clone(),
-            rect: UiRect.new(content_x, ty, content_w, TRACK_H),
-            bg: COL_TRACK_BG,
-            border: COL_BORDER,
-            fg: COL_TEXT_MUTED,
-            radius: 4.0,
-            clickable: false,
-            selected: false,
-            z: 11,
-        })
-        for clip in track.clips {
-            let cx = content_x + clip.start.to_f32() * px_per_sec
-            let cw = clip.duration.to_f32() * px_per_sec
-            if cx >= content_x + content_w || cx + cw <= content_x {
-                continue
-            }
-            let draw_x = if cx < content_x { content_x } else { cx }
-            let draw_r = if cx + cw > content_x + content_w { content_x + content_w } else { cx + cw }
-            let draw_w = draw_r - draw_x
-            if draw_w < 2.0 {
-                continue
-            }
-            let (cbg, cbd) = match clip.kind {
-                .Screen => (COL_CLIP_SCREEN, COL_CLIP_SCREEN_B),
-                .Webcam => (COL_CLIP_WEBCAM, COL_CLIP_WEBCAM_B),
-                .Audio => (COL_CLIP_AUDIO, COL_CLIP_AUDIO_B),
-                _ => (COL_CONTROL_ALT, COL_ACCENT),
-            }
-            let is_sel = match a.selected_clip_id {
-                .Some(sid) => sid == clip.id,
-                .None => false,
-            }
-            tree.push(UiNode {
-                id: "clip:${clip.id}",
-                kind: .Clip,
-                label: clip.name.clone(),
-                rect: UiRect.new(draw_x, ty + 3.0, draw_w, TRACK_H - 6.0),
-                bg: cbg,
-                border: if is_sel { COL_WHITE } else { cbd },
-                fg: COL_TEXT,
-                radius: 4.0,
-                clickable: true,
-                selected: is_sel,
-                z: 14,
-            })
-        }
-    }
 
-    // Playhead vertical line
-    let ph_x = content_x + play_t.to_f32() * px_per_sec
-    if ph_x >= content_x && ph_x <= content_x + content_w {
-        tree.push(UiNode {
-            id: "playhead",
-            kind: .Playhead,
-            label: format_secs_short(play_t),
-            rect: UiRect.new(ph_x - 1.0, ruler_y, 2.0, h - ruler_y - 4.0),
-            bg: COL_RED,
-            border: COL_RED,
-            fg: COL_WHITE,
-            radius: 0.0,
-            clickable: false,
-            selected: false,
-            z: 20,
-        })
-    }
+        let now_ms = sh_now_ms()
+        let now_ns = std.sys.Clock.now()
+        let dt_s = if now_ns > last_ns { (now_ns - last_ns).to_f64() / 1_000_000_000.0 } else { 1.0 / 60.0 }
+        last_ns = now_ns
+        let clamped_dt = sf_core.clamp_f64(dt_s, 0.0, 0.1)
 
-    // Toast notification
-    if !a.toast_message.is_empty() {
-        let tw: f32 = if a.toast_message.len().to_f32() * 7.0 + 28.0 < 360.0 {
-            a.toast_message.len().to_f32() * 7.0 + 28.0
-        } else {
-            360.0
-        }
-        tree.push(UiNode {
-            id: "toast",
-            kind: .Toast,
-            label: a.toast_message.clone(),
-            rect: UiRect.new(preview_w - tw - 16.0, tl_y - 40.0, tw, 30.0),
-            bg: COL_TOAST_BG,
-            border: COL_ACCENT,
-            fg: COL_TEXT,
-            radius: 6.0,
-            clickable: false,
-            selected: false,
-            z: 30,
-        })
-    }
+        let _ = sh_tick_countdown(mut app, now_ms)
 
-    tree
-}
-
-// -- Built-in 5x7 Bitmap ASCII Font -----------------------------------------------------------
-// Packs 7 rows of 5 bits (row 0 in bits 0..4, bit 4 is leftmost pixel of each row).
-
-priv fn p57(r0: u8, r1: u8, r2: u8, r3: u8, r4: u8, r5: u8, r6: u8) -> u64 {
-    r0.to_u64()
-        | (r1.to_u64() << 5)
-        | (r2.to_u64() << 10)
-        | (r3.to_u64() << 15)
-        | (r4.to_u64() << 20)
-        | (r5.to_u64() << 25)
-        | (r6.to_u64() << 30)
-}
-
-priv fn glyph_5x7(raw_ch: u8) -> u64 {
-    let ch = if raw_ch >= 97 && raw_ch <= 122 { raw_ch - 32 } else { raw_ch }
-    match ch {
-        32 => 0,
-        33 => p57(0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04), // !
-        34 => p57(0x0a, 0x0a, 0x00, 0x00, 0x00, 0x00, 0x00), // "
-        35 => p57(0x0a, 0x1f, 0x0a, 0x0a, 0x1f, 0x0a, 0x00), // #
-        36 => p57(0x04, 0x0f, 0x14, 0x0e, 0x05, 0x1e, 0x04), // $
-        37 => p57(0x18, 0x19, 0x02, 0x04, 0x08, 0x13, 0x03), // %
-        38 => p57(0x0c, 0x12, 0x14, 0x08, 0x15, 0x12, 0x0d), // &
-        39 => p57(0x04, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00), // '
-        40 => p57(0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02), // (
-        41 => p57(0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08), // )
-        42 => p57(0x00, 0x04, 0x15, 0x0e, 0x15, 0x04, 0x00), // *
-        43 => p57(0x00, 0x04, 0x04, 0x1f, 0x04, 0x04, 0x00), // +
-        44 => p57(0x00, 0x00, 0x00, 0x00, 0x0c, 0x04, 0x08), // ,
-        45 => p57(0x00, 0x00, 0x00, 0x1f, 0x00, 0x00, 0x00), // -
-        46 => p57(0x00, 0x00, 0x00, 0x00, 0x00, 0x0c, 0x0c), // .
-        47 => p57(0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10), // /
-        48 => p57(0x0e, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0e), // 0
-        49 => p57(0x04, 0x0c, 0x04, 0x04, 0x04, 0x04, 0x0e), // 1
-        50 => p57(0x0e, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1f), // 2
-        51 => p57(0x1f, 0x02, 0x04, 0x06, 0x01, 0x11, 0x0e), // 3
-        52 => p57(0x02, 0x06, 0x0a, 0x12, 0x1f, 0x02, 0x02), // 4
-        53 => p57(0x1f, 0x10, 0x1e, 0x01, 0x01, 0x11, 0x0e), // 5
-        54 => p57(0x06, 0x08, 0x10, 0x1e, 0x11, 0x11, 0x0e), // 6
-        55 => p57(0x1f, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08), // 7
-        56 => p57(0x0e, 0x11, 0x11, 0x0e, 0x11, 0x11, 0x0e), // 8
-        57 => p57(0x0e, 0x11, 0x11, 0x0f, 0x01, 0x02, 0x0c), // 9
-        58 => p57(0x00, 0x0c, 0x0c, 0x00, 0x0c, 0x0c, 0x00), // :
-        59 => p57(0x00, 0x0c, 0x0c, 0x00, 0x0c, 0x04, 0x08), // ;
-        60 => p57(0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02), // <
-        61 => p57(0x00, 0x00, 0x1f, 0x00, 0x1f, 0x00, 0x00), // =
-        62 => p57(0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08), // >
-        63 => p57(0x0e, 0x11, 0x01, 0x02, 0x04, 0x00, 0x04), // ?
-        64 => p57(0x0e, 0x11, 0x17, 0x15, 0x17, 0x10, 0x0e), // @
-        65 => p57(0x0e, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11), // A
-        66 => p57(0x1e, 0x11, 0x11, 0x1e, 0x11, 0x11, 0x1e), // B
-        67 => p57(0x0e, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0e), // C
-        68 => p57(0x1e, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1e), // D
-        69 => p57(0x1f, 0x10, 0x10, 0x1e, 0x10, 0x10, 0x1f), // E
-        70 => p57(0x1f, 0x10, 0x10, 0x1e, 0x10, 0x10, 0x10), // F
-        71 => p57(0x0e, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0f), // G
-        72 => p57(0x11, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11), // H
-        73 => p57(0x0e, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0e), // I
-        74 => p57(0x07, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0c), // J
-        75 => p57(0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11), // K
-        76 => p57(0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1f), // L
-        77 => p57(0x11, 0x1b, 0x15, 0x15, 0x11, 0x11, 0x11), // M
-        78 => p57(0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11), // N
-        79 => p57(0x0e, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0e), // O
-        80 => p57(0x1e, 0x11, 0x11, 0x1e, 0x10, 0x10, 0x10), // P
-        81 => p57(0x0e, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0d), // Q
-        82 => p57(0x1e, 0x11, 0x11, 0x1e, 0x14, 0x12, 0x11), // R
-        83 => p57(0x0f, 0x10, 0x10, 0x0e, 0x01, 0x01, 0x1e), // S
-        84 => p57(0x1f, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04), // T
-        85 => p57(0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0e), // U
-        86 => p57(0x11, 0x11, 0x11, 0x11, 0x11, 0x0a, 0x04), // V
-        87 => p57(0x11, 0x11, 0x11, 0x15, 0x15, 0x1b, 0x11), // W
-        88 => p57(0x11, 0x11, 0x0a, 0x04, 0x0a, 0x11, 0x11), // X
-        89 => p57(0x11, 0x11, 0x0a, 0x04, 0x04, 0x04, 0x04), // Y
-        90 => p57(0x1f, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1f), // Z
-        91 => p57(0x0e, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0e), // [
-        92 => p57(0x10, 0x08, 0x08, 0x04, 0x02, 0x02, 0x01), // backslash
-        93 => p57(0x0e, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0e), // ]
-        95 => p57(0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1f), // _
-        124 => p57(0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04), // |
-        _ => p57(0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00),
-    }
-}
-
-// -- Software RGBA8 Rasterizer ----------------------------------------------------------------
-
-priv fn blend_pixel(mut dst: Vec<u8>, idx: u64, color: u32) {
-    let sa = color & 0xff
-    if sa == 0 {
-        return
-    }
-    let sr = (color >> 24) & 0xff
-    let sg = (color >> 16) & 0xff
-    let sb = (color >> 8) & 0xff
-    if sa == 255 {
-        dst[idx] = sr.to_u8()
-        dst[idx + 1] = sg.to_u8()
-        dst[idx + 2] = sb.to_u8()
-        dst[idx + 3] = 255u8
-        return
-    }
-    let inv = 255 - sa
-    let dr = dst[idx].to_u32()
-    let dg = dst[idx + 1].to_u32()
-    let db = dst[idx + 2].to_u32()
-    dst[idx] = ((sr * sa + dr * inv) / 255).to_u8()
-    dst[idx + 1] = ((sg * sa + dg * inv) / 255).to_u8()
-    dst[idx + 2] = ((sb * sa + db * inv) / 255).to_u8()
-    dst[idx + 3] = 255u8
-}
-
-priv fn fill_rect_px(mut buf: Vec<u8>, sw: i32, sh: i32, x0: i32, y0: i32, w: i32, h: i32, color: u32) {
-    if (color & 0xff) == 0 || w <= 0 || h <= 0 {
-        return
-    }
-    let lx = if x0 < 0 { 0 } else { x0 }
-    let ly = if y0 < 0 { 0 } else { y0 }
-    let rx = if x0 + w > sw { sw } else { x0 + w }
-    let ry = if y0 + h > sh { sh } else { y0 + h }
-    if lx >= rx || ly >= ry {
-        return
-    }
-    let stride = sw.to_u64() * 4
-    let sa = color & 0xff
-    let sr = ((color >> 24) & 0xff).to_u8()
-    let sg = ((color >> 16) & 0xff).to_u8()
-    let sb = ((color >> 8) & 0xff).to_u8()
-    let y = ly
-    while y < ry {
-        let row_base = y.to_u64() * stride
-        let x = lx
-        if sa == 255 {
-            while x < rx {
-                let idx = row_base + x.to_u64() * 4
-                buf[idx] = sr
-                buf[idx + 1] = sg
-                buf[idx + 2] = sb
-                buf[idx + 3] = 255u8
-                x += 1
-            }
-        } else {
-            while x < rx {
-                blend_pixel(mut buf, row_base + x.to_u64() * 4, color)
-                x += 1
-            }
-        }
-        y += 1
-    }
-}
-
-priv fn corner_inset(dy: i32, r: i32) -> i32 {
-    if r <= 0 || dy >= r {
-        return 0
-    }
-    let y = r - dy - 1
-    let inside = (r * r - y * y).to_f64()
-    if inside <= 0.0 {
-        return r
-    }
-    let dx = inside.sqrt().to_i32()
-    let inset = r - dx
-    if inset < 0 { 0 } else { inset }
-}
-
-priv fn fill_rounded_rect_px(mut buf: Vec<u8>, sw: i32, sh: i32, x0: i32, y0: i32, w: i32, h: i32, radius: i32, color: u32) {
-    if (color & 0xff) == 0 || w <= 0 || h <= 0 {
-        return
-    }
-    let max_r = (if w < h { w } else { h }) / 2
-    let r = if radius > max_r { max_r } else if radius < 0 { 0 } else { radius }
-    if r == 0 {
-        fill_rect_px(mut buf, sw, sh, x0, y0, w, h, color)
-        return
-    }
-    let dy = 0
-    while dy < h {
-        let top_d = dy
-        let bot_d = h - 1 - dy
-        let d = if top_d < bot_d { top_d } else { bot_d }
-        let inset = corner_inset(d, r)
-        fill_rect_px(mut buf, sw, sh, x0 + inset, y0 + dy, w - inset * 2, 1, color)
-        dy += 1
-    }
-}
-
-priv fn stroke_rect_px(mut buf: Vec<u8>, sw: i32, sh: i32, x0: i32, y0: i32, w: i32, h: i32, color: u32) {
-    if (color & 0xff) == 0 || w <= 1 || h <= 1 {
-        return
-    }
-    fill_rect_px(mut buf, sw, sh, x0, y0, w, 1, color)
-    fill_rect_px(mut buf, sw, sh, x0, y0 + h - 1, w, 1, color)
-    fill_rect_px(mut buf, sw, sh, x0, y0, 1, h, color)
-    fill_rect_px(mut buf, sw, sh, x0 + w - 1, y0, 1, h, color)
-}
-
-priv fn draw_text_px(mut buf: Vec<u8>, sw: i32, sh: i32, x: i32, y: i32, max_w: i32, text: str, color: u32, scale: i32) {
-    if text.is_empty() || (color & 0xff) == 0 || scale <= 0 {
-        return
-    }
-    let adv = 6 * scale
-    let cx = x
-    let limit = if max_w > 0 { x + max_w } else { sw }
-    for i in 0..text.len() {
-        if cx + 5 * scale > limit {
-            break
-        }
-        let bits = glyph_5x7(text.byte(i))
-        if bits != 0 {
-            for row in 0..7u64 {
-                let row_bits = (bits >> (row * 5)) & 0x1f
-                if row_bits == 0 {
-                    continue
-                }
-                for col in 0..5u64 {
-                    if ((row_bits >> (4 - col)) & 1) != 0 {
-                        fill_rect_px(
-                            mut buf,
-                            sw,
-                            sh,
-                            cx + col.to_i32() * scale,
-                            y + row.to_i32() * scale,
-                            scale,
-                            scale,
-                            color,
-                        )
-                    }
+        // Monotonic playback advancing transport, kept in sync with the audio mixer clock.
+        if app.transport.is_playing() {
+            let still_playing = app.transport.advance(clamped_dt)
+            let apos = app.audio_player.position()
+            if app.audio_player.is_playing() && apos.is_finite() {
+                if (apos - app.transport.time()).abs() > 0.06 {
+                    app.transport.seek(apos)
                 }
             }
+            if !still_playing || app.transport.time() >= app.transport.duration() {
+                app.audio_player.pause()
+            }
+            app.dirty_preview = true
         }
-        cx += adv
+
+        app.prune_toasts(now_ms)
+
+        // 600ms debounced autosave driven by observed store versions & dirty flag.
+        let sv = app.store.version()
+        if sv != last_store_version {
+            last_store_version = sv
+            last_change_ms = now_ms
+        }
+        if app.dirty_save && (now_ms - last_change_ms) >= 600.0 {
+            app.save_now()
+            last_store_version = app.store.version()
+        }
+
+        let frame_t1 = WinExRaw.now_ms()
+        let frame_ms = frame_t1 - last_frame_start_ms
+        last_frame_start_ms = frame_t1
+        if frame_ms > 0.0 && frame_ms < 1000.0 {
+            app.perf_frame_ms = frame_ms.to_f32()
+            app.perf_fps = (1000.0 / frame_ms).to_f32()
+        }
+
+        render_ui_frame(gfx, mut hits, mut app, gfx.width, gfx.height, now_ms, mut preview)
+        let _ = gfx_present_to_window(gfx, handle)
+
+        // Pace to ~60fps while leaving headroom for input latency.
+        let spent_ms = WinExRaw.now_ms() - frame_t0
+        if spent_ms < 15.0 {
+            WinExRaw.sleep_ms(15u32)
+        }
     }
+
+    if app.store.in_transaction() {
+        app.store.commit_transaction()
+    }
+    if app.dirty_save {
+        app.save_now()
+    }
+    app.destroy()
+    gfx_destroy(mut gfx)
+    WinRaw.close(handle)
+    0
 }
 
-priv fn blit_rgba_scaled(
-    mut dst: Vec<u8>,
-    dw: i32,
-    dh: i32,
-    dx0: i32,
-    dy0: i32,
-    box_w: i32,
-    box_h: i32,
-    src: [u8],
-    sw: u32,
-    sh: u32,
-) {
-    if sw == 0 || sh == 0 || box_w <= 0 || box_h <= 0 {
-        return
-    }
-    let expected = sw.to_u64() * sh.to_u64() * 4
-    if src.len() < expected {
-        return
-    }
-    let lx = if dx0 < 0 { 0 } else { dx0 }
-    let ly = if dy0 < 0 { 0 } else { dy0 }
-    let rx = if dx0 + box_w > dw { dw } else { dx0 + box_w }
-    let ry = if dy0 + box_h > dh { dh } else { dy0 + box_h }
-    let y = ly
-    while y < ry {
-        let sy = ((y - dy0).to_u64() * sh.to_u64()) / box_h.to_u64()
-        let src_row = sy * sw.to_u64() * 4
-        let dst_row = y.to_u64() * dw.to_u64() * 4
-        let x = lx
-        while x < rx {
-            let sx = ((x - dx0).to_u64() * sw.to_u64()) / box_w.to_u64()
-            let si = src_row + sx * 4
-            let di = dst_row + x.to_u64() * 4
-            dst[di] = src[si]
-            dst[di + 1] = src[si + 1]
-            dst[di + 2] = src[si + 2]
-            dst[di + 3] = 255u8
-            x += 1
-        }
-        y += 1
-    }
+// -- Headless Entry Points ------------------------------------------------------------------------
+
+priv fn sh_headless_app_data() -> str needs { std.sys.Env } {
+    let tmp = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    std.path.join(tmp, "screenfast-headless-ui")
 }
 
-priv fn draw_clip_wave(mut buf: Vec<u8>, sw: i32, sh: i32, x0: i32, y0: i32, w: i32, h: i32, color: u32) {
-    let x = x0 + 4
-    let end_x = x0 + w - 4
-    let mid_y = y0 + h - 8
-    while x < end_x {
-        let phase = ((x * 37) % 11) + 2
-        let bh = if phase > h - 14 { h - 14 } else { phase }
-        if bh > 1 {
-            fill_rect_px(mut buf, sw, sh, x, mid_y - bh, 2, bh, color)
-        }
-        x += 4
-    }
+priv fn sh_new_demo_editor() -> EditorApp needs { std.sys.Env, sf_io.AudioRaw } {
+    let a = EditorApp.from_project(sf_core.create_demo_project(), sh_headless_app_data())
+    a.save_label = "Saved locally"
+    a.dirty_save = false
+    a.select_context(.Some(.Clip("clip-screen")))
+    a
 }
 
-/// Rasterizes the full retained UI tree into `out_rgba` (`width * height * 4` bytes).
-pub fn render_ui_frame(
-    tree: UiTree,
-    app: AppState,
-    preview_rgba: [u8],
-    preview_w: u32,
-    preview_h: u32,
-    mut out_rgba: Vec<u8>,
-) {
-    let sw = tree.width.to_i32()
-    let sh = tree.height.to_i32()
-    let need = tree.width.to_u64() * tree.height.to_u64() * 4
-    if out_rgba.len() != need {
-        out_rgba = Vec.filled<u8>(need, 0u8)
+priv fn sh_write_png_atomic(out_path: str, w: u32, h: u32, rgba: [u8]) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let png = sf_render.png.encode_rgba_png(w, h, rgba)
+    if png.is_empty() {
+        std.sys.Stdio.eprintln("Could not encode PNG ${w}x${h}.")
+        return false
     }
-
-    // Clear with studio canvas color
-    fill_rect_px(mut out_rgba, sw, sh, 0, 0, sw, sh, COL_CANVAS)
-
-    for n in tree.nodes {
-        let x = n.rect.x.round().to_i32()
-        let y = n.rect.y.round().to_i32()
-        let w = n.rect.w.round().to_i32()
-        let h = n.rect.h.round().to_i32()
-        let rad = n.radius.round().to_i32()
-
-        match n.kind {
-            .Root => (),
-            .Preview => {
-                fill_rounded_rect_px(mut out_rgba, sw, sh, x, y, w, h, rad, n.bg)
-                if preview_w > 0 && preview_h > 0 && !preview_rgba.is_empty() {
-                    blit_rgba_scaled(mut out_rgba, sw, sh, x + 1, y + 1, w - 2, h - 2, preview_rgba, preview_w, preview_h)
-                } else {
-                    draw_text_px(mut out_rgba, sw, sh, x + 16, y + h / 2 - 4, w - 32, n.label, n.fg, 1)
-                }
-                stroke_rect_px(mut out_rgba, sw, sh, x, y, w, h, n.border)
-            }
-            .Ruler => {
-                fill_rect_px(mut out_rgba, sw, sh, x, y, w, h, n.bg)
-                stroke_rect_px(mut out_rgba, sw, sh, x, y, w, h, n.border)
-                let dur = app.transport.duration()
-                let total_secs = if dur > 1.0 { dur.ceil().to_u64() } else { 1 }
-                let px_per_sec = (w.to_f64() / (if dur > 0.1 { dur } else { 1.0 })) * app.zoom_level
-                let step_s: u64 = if px_per_sec >= 55.0 { 1 } else if px_per_sec >= 25.0 { 2 } else { 5 }
-                let s: u64 = 0
-                while s <= total_secs {
-                    let tx = x + (s.to_f64() * px_per_sec).round().to_i32()
-                    if tx >= x + w - 2 {
-                        break
-                    }
-                    fill_rect_px(mut out_rgba, sw, sh, tx, y + h - 8, 1, 8, COL_BORDER)
-                    draw_text_px(mut out_rgba, sw, sh, tx + 3, y + 5, 40, "${s}s", COL_TEXT_MUTED, 1)
-                    s += step_s
-                }
-            }
-            .Playhead => {
-                fill_rect_px(mut out_rgba, sw, sh, x, y, w, h, COL_RED)
-                fill_rounded_rect_px(mut out_rgba, sw, sh, x - 5, y - 2, 12, 10, 2, COL_RED)
-            }
-            .Clip => {
-                fill_rounded_rect_px(mut out_rgba, sw, sh, x, y, w, h, rad, n.bg)
-                if n.bg == COL_CLIP_AUDIO {
-                    draw_clip_wave(mut out_rgba, sw, sh, x, y, w, h, 0x10b98170)
-                }
-                stroke_rect_px(mut out_rgba, sw, sh, x, y, w, h, n.border)
-                if n.selected {
-                    stroke_rect_px(mut out_rgba, sw, sh, x + 1, y + 1, w - 2, h - 2, COL_ACCENT)
-                }
-                draw_text_px(mut out_rgba, sw, sh, x + 6, y + 6, w - 12, n.label, n.fg, 1)
-            }
-            .Button | .Badge | .Toast => {
-                fill_rounded_rect_px(mut out_rgba, sw, sh, x, y, w, h, rad, n.bg)
-                stroke_rect_px(mut out_rgba, sw, sh, x, y, w, h, n.border)
-                let text_w = n.label.len().to_i32() * 6
-                let tx = if w > text_w + 8 { x + (w - text_w) / 2 } else { x + 4 }
-                let ty = y + (h - 7) / 2
-                draw_text_px(mut out_rgba, sw, sh, tx, ty, w - 6, n.label, n.fg, 1)
-            }
-            .Dialog => {
-                fill_rounded_rect_px(mut out_rgba, sw, sh, x, y, w, h, rad, n.bg)
-                stroke_rect_px(mut out_rgba, sw, sh, x, y, w, h, n.border)
-                draw_text_px(mut out_rgba, sw, sh, x + 12, y + 10, w - 24, n.label, COL_ACCENT, 1)
-            }
-            .Panel | .Track => {
-                fill_rounded_rect_px(mut out_rgba, sw, sh, x, y, w, h, rad, n.bg)
-                stroke_rect_px(mut out_rgba, sw, sh, x, y, w, h, n.border)
-                if n.id.starts_with("insp-card") {
-                    draw_text_px(mut out_rgba, sw, sh, x + 10, y + 8, w - 20, n.label, COL_ACCENT, 1)
-                }
-            }
-            .Label => {
-                if (n.bg & 0xff) != 0 {
-                    fill_rounded_rect_px(mut out_rgba, sw, sh, x, y, w, h, rad, n.bg)
-                    stroke_rect_px(mut out_rgba, sw, sh, x, y, w, h, n.border)
-                }
-                let ty = y + (h - 7) / 2
-                draw_text_px(mut out_rgba, sw, sh, x + 6, ty, w - 10, n.label, n.fg, 1)
-            }
-            _ => {
-                fill_rounded_rect_px(mut out_rgba, sw, sh, x, y, w, h, rad, n.bg)
-            }
+    let ok = try {
+        sf_storage.write_atomic_bytes(out_path, png)?
+        true
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("Could not write $out_path: ${err.message()}")
+            false
         }
     }
+    ok
 }
 
-priv fn compute_preview_size(tree: UiTree) -> (u32, u32) {
-    match tree.find("preview-viewport") {
-        .Some(n) => {
-            let pw = n.rect.w.round().to_u32()
-            let ph = n.rect.h.round().to_u32()
-            (if pw < 160 { 160 } else { pw }, if ph < 90 { 90 } else { ph })
-        }
-        .None => (640, 360),
+/// Dumps the settled 1440x900 Graphite & Bone UI hit tree as deterministic JSON to `out_path`.
+pub fn run_tree(out_path: str, settle: bool) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Stdio,
+    sf_media.FfRaw,
+    sf_render.GpuRaw,
+    sf_io.AudioRaw,
+    sf_io.CapRaw,
+    GfxRaw,
+} {
+    let app = sh_new_demo_editor()
+    let c = gfx_create(1440, 900)
+    let hits = HitList.new()
+    let preview = PreviewBuffer.new()
+    defer preview.close()
+    if settle {
+        app.mouse_x = 0.0
+        app.mouse_y = 0.0
     }
+    render_ui_frame(c, mut hits, mut app, 1440, 900, 10_000.0, mut preview)
+    let json = hits.to_tree_json(1440, 900, settle)
+    let ok = try {
+        sf_storage.write_atomic_text(out_path, json)?
+        true
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("Could not write UI tree to $out_path: ${err.message()}")
+            false
+        }
+    }
+    app.destroy()
+    gfx_destroy(mut c)
+    if ok { 0 } else { 1 }
 }
 
-priv fn load_app_state(project_path: Option<str>, width: u32, height: u32) -> AppState needs { std.sys.Fs, std.sys.Stdio } {
-    if project_path is .Some(p) {
-        let loaded: Option<(sf_core.Project, sf_storage.BundlePaths)> = try {
-            let bundle = sf_storage.Bundle.open(p)?
-            let proj = bundle.load()?
-            .Some((proj, bundle.paths()))
-        } catch {
-            err => {
-                std.sys.Stdio.eprintln("Could not open project $p: ${err.message()}; using demo project")
-                .None
-            }
-        }
-        if loaded is .Some((proj, paths)) {
-            return AppState.from_project(proj, paths, .Some(p.clone()), width, height)
-        }
-    }
-    AppState.new_demo(width, height)
+/// Renders the full Graphite & Bone editor with a live Vulkan-composited preview at `at_s` to a PNG.
+pub fn run_snap(out_path: str, at_s: f64, width: u32, height: u32) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Stdio,
+    sf_media.FfRaw,
+    sf_render.GpuRaw,
+    sf_io.AudioRaw,
+    sf_io.CapRaw,
+    GfxRaw,
+} {
+    let w = if width == 0 { 1280 } else { width }
+    let h = if height == 0 { 800 } else { height }
+    let app = sh_new_demo_editor()
+    app.seek(at_s)
+    app.dirty_preview = true
+
+    let c = gfx_create(w, h)
+    let hits = HitList.new()
+    let preview = PreviewBuffer.new()
+    defer preview.close()
+    render_ui_frame(c, mut hits, mut app, w, h, 10_000.0, mut preview)
+    let rgba = gfx_to_rgba_vec(c)
+    let ok = sh_write_png_atomic(out_path, w, h, rgba.view_of())
+
+    app.destroy()
+    gfx_destroy(mut c)
+    if ok { 0 } else { 1 }
 }
 
-// -- Script Runner Parsing --------------------------------------------------------------------
-
-priv fn parse_keysym_name(name: str) -> i32 {
+priv fn sh_parse_keysym_name(name: str) -> i32 {
     match name {
         "Space" | "space" | " " => KEY_SPACE,
         "Escape" | "Esc" | "esc" => KEY_ESCAPE,
@@ -1714,12 +1687,17 @@ priv fn parse_keysym_name(name: str) -> i32 {
         "Backspace" => KEY_BACKSPACE,
         "Left" | "ArrowLeft" => KEY_LEFT,
         "Right" | "ArrowRight" => KEY_RIGHT,
+        "Up" | "ArrowUp" => KEY_UP,
+        "Down" | "ArrowDown" => KEY_DOWN,
+        "Return" | "Enter" => KEY_RETURN,
         "R" | "r" => KEY_R,
         "E" | "e" => KEY_E,
         "K" | "k" => KEY_K,
         "S" | "s" => KEY_S,
         "Z" | "z" => KEY_Z,
         "Y" | "y" => KEY_Y,
+        "F12" => KEY_F12,
+        "?" => 0x003f,
         _ => if !name.is_empty() { name.byte(0).to_i32() } else { 0 },
     }
 }
@@ -1745,169 +1723,31 @@ priv fn json_str_opt(v: std.json.Value, key: str) -> str {
     }
 }
 
-// -- Public Entry Points (matching sf_app.ui contract) ----------------------------------------
-
-/// Launches the native X11 ScreenFast GUI shell and runs the interactive event/render loop.
-pub fn launch_gui(project_path: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, sf_media.FfRaw, sf_render.GpuRaw, WinRaw } {
-    if WinRaw.probe_display() == 0 {
-        std.sys.Stdio.eprintln("No X11 display is available; set DISPLAY or run headless commands (--tree, --snap, --script).")
-        return 1
-    }
-    let width: u32 = 1280
-    let height: u32 = 800
-    let handle = WinRaw.open(c"ScreenFast Studio", width, height)
-    if handle == 0 {
-        std.sys.Stdio.eprintln("Could not open native X11 window; verify your display server and try again.")
-        return 1
-    }
-
-    let app = load_app_state(project_path, width, height)
-    let ev_type: [i32; 1] = [0]
-    let ev_a: [i32; 1] = [0]
-    let ev_b: [i32; 1] = [0]
-    let ev_c: [i32; 1] = [0]
-    let frame_buf: Vec<u8> = Vec.filled<u8>(width.to_u64() * height.to_u64() * 4, 0u8)
-    let preview_rgba: Vec<u8> = []
-    let preview_w: u32 = 0
-    let preview_h: u32 = 0
-    let last_preview_t: f64 = -1.0
-    let last_ns = std.sys.Clock.now()
-
-    let running = true
-    while running {
-        // Pump pending non-blocking X11 events
-        let ev_kind = WinRaw.poll_event(handle, mut ev_type, mut ev_a, mut ev_b, mut ev_c)
-        while ev_kind != EV_NONE {
-            match ev_kind {
-                EV_CLOSE => {
-                    running = false
-                    break
-                }
-                EV_RESIZE => {
-                    let nw = if ev_a[0] > 0 { ev_a[0].to_u32() } else { width }
-                    let nh = if ev_b[0] > 0 { ev_b[0].to_u32() } else { height }
-                    app.resize(nw, nh)
-                }
-                EV_CLICK => {
-                    let _ = app.handle_click(ev_a[0].to_f32(), ev_b[0].to_f32(), ev_c[0])
-                }
-                EV_MOVE => {
-                    app.cursor_x = ev_a[0].to_f32()
-                    app.cursor_y = ev_b[0].to_f32()
-                }
-                EV_KEY => {
-                    let _ = app.handle_key(ev_a[0], ev_b[0])
-                }
-                _ => (),
-            }
-            ev_kind = WinRaw.poll_event(handle, mut ev_type, mut ev_a, mut ev_b, mut ev_c)
-        }
-        if !running {
-            break
-        }
-
-        let now_ns = std.sys.Clock.now()
-        let dt_s = if now_ns > last_ns { (now_ns - last_ns).to_f64() / 1_000_000_000.0 } else { 1.0 / 60.0 }
-        let clamped_dt = sf_core.clamp_f64(dt_s, 0.0, 0.1)
-        last_ns = now_ns
-        app.step(clamped_dt)
-
-        if app.dirty {
-            let tree = app.build_tree()
-            let (pw, ph) = compute_preview_size(tree)
-            let cur_t = app.transport.time()
-            if (cur_t - last_preview_t).abs() > 0.008 || preview_w != pw || preview_h != ph || preview_rgba.is_empty() {
-                let rendered = try {
-                    sf_app.render_project_frame_rgba(app.store.project(), app.bundle_paths, cur_t, pw, ph)?
-                } catch {
-                    sf_app.BridgeError { message } => {
-                        std.sys.Stdio.eprintln("Preview render failed: $message")
-                        []
-                    }
-                }
-                if !rendered.is_empty() {
-                    preview_rgba = rendered
-                    preview_w = pw
-                    preview_h = ph
-                    last_preview_t = cur_t
-                }
-            }
-            let need = app.width.to_u64() * app.height.to_u64() * 4
-            if frame_buf.len() != need {
-                frame_buf = Vec.filled<u8>(need, 0u8)
-            }
-            render_ui_frame(tree, app, preview_rgba.view_of(), preview_w, preview_h, mut frame_buf)
-            let _ = WinRaw.present_rgba(handle, frame_buf.view_of(), app.width, app.height)
-            app.dirty = false
+priv fn sh_script_point_for_ev(ev: std.json.Value, hits: HitList, mx: f32, my: f32) -> (f32, f32) {
+    let target = json_str_opt(ev, "target")
+    if !target.is_empty() {
+        if sh_find_zone(hits, target) is .Some(z) {
+            return (z.x + z.w * 0.5, z.y + z.h * 0.5)
         }
     }
-
-    WinRaw.close(handle)
-    0
+    let x_val = json_f64_opt(ev, "x")
+    let y_val = json_f64_opt(ev, "y")
+    (if x_val == 0.0 { mx } else { x_val.to_f32() }, if y_val == 0.0 { my } else { y_val.to_f32() })
 }
 
-/// Dumps the settled 1280x800 headless UI widget tree as deterministic JSON to `out_path`.
-pub fn run_tree(out_path: str, settle: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let app = AppState.new_demo(1280, 800)
-    if settle {
-        app.step(1.0 / 60.0)
-        app.step(1.0 / 60.0)
-    }
-    let tree = app.build_tree()
-    let json = tree.to_tree_json(settle)
-    let ok = try {
-        sf_storage.write_atomic_text(out_path, json)?
-        true
-    } catch {
-        err => {
-            std.sys.Stdio.eprintln("Could not write UI tree to $out_path: ${err.message()}")
-            false
-        }
-    }
-    if ok { 0 } else { 1 }
-}
-
-/// Renders the full headless editor UI with a live GPU-composited preview frame at `at_s` and writes a PNG to `out_path`.
-pub fn run_snap(out_path: str, at_s: f64, width: u32, height: u32) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, sf_media.FfRaw, sf_render.GpuRaw } {
-    let w = if width == 0 { 1280 } else { width }
-    let h = if height == 0 { 800 } else { height }
-    let app = AppState.new_demo(w, h)
-    app.transport.seek(at_s)
-    let tree = app.build_tree()
-    let (pw, ph) = compute_preview_size(tree)
-
-    let preview_rgba: Vec<u8> = try {
-        sf_app.render_project_frame_rgba(app.store.project(), app.bundle_paths, at_s, pw, ph)?
-    } catch {
-        err => {
-            std.sys.Stdio.eprintln("Preview render warning: ${err.message}")
-            []
-        }
-    }
-    let actual_pw = if preview_rgba.is_empty() { 0 } else { pw }
-    let actual_ph = if preview_rgba.is_empty() { 0 } else { ph }
-
-    let out_rgba: Vec<u8> = Vec.filled<u8>(w.to_u64() * h.to_u64() * 4, 0u8)
-    render_ui_frame(tree, app, preview_rgba.view_of(), actual_pw, actual_ph, mut out_rgba)
-    let png = sf_render.png.encode_rgba_png(w, h, out_rgba.view_of())
-    if png.is_empty() {
-        std.sys.Stdio.eprintln("Could not encode UI snapshot PNG for ${w}x${h}.")
-        return 1
-    }
-    let ok = try {
-        sf_storage.write_atomic_bytes(out_path, png)?
-        true
-    } catch {
-        err => {
-            std.sys.Stdio.eprintln("Could not write UI snapshot to $out_path: ${err.message()}")
-            false
-        }
-    }
-    if ok { 0 } else { 1 }
-}
-
-/// Runs a headless scripted UI session and writes a horizontal contact-sheet PNG strip to `strip_path`.
-pub fn run_script(script_path: str, frames: u32, every: u32, strip_path: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, sf_media.FfRaw, sf_render.GpuRaw } {
+/// Replays scripted click/move/up/key events and writes a horizontal contact-sheet PNG strip.
+pub fn run_script(script_path: str, frames: u32, every: u32, strip_path: str) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Stdio,
+    sf_media.FfRaw,
+    sf_render.GpuRaw,
+    sf_io.AudioRaw,
+    sf_io.CapRaw,
+    GfxRaw,
+    WinExRaw,
+} {
     let script_text = try {
         std.sys.Fs.read_text(script_path)?
     } catch {
@@ -1934,70 +1774,79 @@ pub fn run_script(script_path: str, frames: u32, every: u32, strip_path: str) ->
 
     let total_frames = if frames == 0 { 1 } else { frames }
     let step_every = if every == 0 { 1 } else { every }
-    let tile_w: u32 = 320
-    let tile_h: u32 = 200
-    let app_w: u32 = 640
-    let app_h: u32 = 400
-    let app = AppState.new_demo(app_w, app_h)
+    let app_w: u32 = 1280
+    let app_h: u32 = 800
+    let tile_w: u32 = 640
+    let tile_h: u32 = 400
+
+    let app = sh_new_demo_editor()
+    let gfx = gfx_create(app_w, app_h)
+    let tile_gfx = gfx_create(tile_w, tile_h)
+    let hits = HitList.new()
+    let preview = PreviewBuffer.new()
+    defer preview.close()
+
+    // Populate initial hit zones for frame-0 scripted events.
+    render_ui_frame(gfx, mut hits, mut app, app_w, app_h, 10_000.0, mut preview)
 
     let tiles: Vec<Vec<u8>> = []
-    let frame_rgba: Vec<u8> = Vec.filled<u8>(app_w.to_u64() * app_h.to_u64() * 4, 0u8)
-
     for fi in 0..total_frames {
         let f_u64 = fi.to_u64()
+        let now_ms = 10_000.0 + f_u64.to_f64() * (1000.0 / 60.0)
         for ei in 0..events.len() {
             let ev = events[ei]
             if json_u64_opt(ev, "frame") != f_u64 {
                 continue
             }
             let kind = json_str_opt(ev, "kind")
+            let (px, py) = sh_script_point_for_ev(ev, hits, app.mouse_x, app.mouse_y)
             if kind == "click" {
-                let x = json_f64_opt(ev, "x").to_f32()
-                let y = json_f64_opt(ev, "y").to_f32()
-                let _ = app.handle_click(x, y, 1)
+                let _ = shell_handle_mousedown(mut app, hits, px, py, 1, now_ms)
+                shell_handle_mouseup(mut app, px, py)
+            } else if kind == "down" || kind == "mousedown" {
+                let _ = shell_handle_mousedown(mut app, hits, px, py, 1, now_ms)
+            } else if kind == "move" || kind == "mousemove" {
+                let mods: i32 = if app.shift_held { MOD_SHIFT } else { 0 }
+                let _ = shell_handle_mousemove(mut app, px, py, mods, now_ms)
+            } else if kind == "up" || kind == "mouseup" {
+                shell_handle_mouseup(mut app, px, py)
             } else if kind == "key" {
                 let key_name = json_str_opt(ev, "key")
-                let ks = parse_keysym_name(key_name)
+                let ks = sh_parse_keysym_name(key_name)
                 let mods = json_u64_opt(ev, "mods").to_i32()
+                let ch_val = json_u64_opt(ev, "ch").to_i32()
+                let ch = if ch_val != 0 { ch_val } else if ks >= 32 && ks < 127 { ks } else { 0 }
                 if ks != 0 {
-                    let _ = app.handle_key(ks, mods)
+                    let _ = shell_handle_key(mut app, ks, mods, ch, now_ms)
                 }
             }
         }
-        app.step(1.0 / 60.0)
-        if (fi % step_every) == 0 {
-            let tree = app.build_tree()
-            let (pw, ph) = compute_preview_size(tree)
-            let preview_rgba: Vec<u8> = try {
-                sf_app.render_project_frame_rgba(app.store.project(), app.bundle_paths, app.transport.time(), pw, ph)?
-            } catch {
-                sf_app.BridgeError { message } => {
-                    std.sys.Stdio.eprintln("Preview render warning on frame $fi: $message")
-                    []
-                }
+
+        if app.transport.is_playing() {
+            let still = app.transport.advance(1.0 / 60.0)
+            if !still {
+                app.audio_player.pause()
             }
-            let apw = if preview_rgba.is_empty() { 0 } else { pw }
-            let aph = if preview_rgba.is_empty() { 0 } else { ph }
-            render_ui_frame(tree, app, preview_rgba.view_of(), apw, aph, mut frame_rgba)
-            let tile: Vec<u8> = Vec.filled<u8>(tile_w.to_u64() * tile_h.to_u64() * 4, 0u8)
-            blit_rgba_scaled(
-                mut tile,
-                tile_w.to_i32(),
-                tile_h.to_i32(),
-                0,
-                0,
-                tile_w.to_i32(),
-                tile_h.to_i32(),
-                frame_rgba.view_of(),
-                app_w,
-                app_h,
-            )
-            tiles.push(tile)
+            app.dirty_preview = true
+        }
+        let _ = sh_tick_countdown(mut app, now_ms)
+        app.prune_toasts(now_ms)
+
+        render_ui_frame(gfx, mut hits, mut app, app_w, app_h, now_ms, mut preview)
+
+        if (fi % step_every) == 0 {
+            let full_rgba = gfx_to_rgba_vec(gfx)
+            gfx_clear(tile_gfx, PAL_CANVAS)
+            gfx_blit_rgba(tile_gfx, 0.0, 0.0, tile_w.to_f32(), tile_h.to_f32(), full_rgba.view_of(), app_w, app_h, 0.0)
+            tiles.push(gfx_to_rgba_vec(tile_gfx))
         }
     }
 
     if tiles.is_empty() {
         std.sys.Stdio.eprintln("Script produced no captured frames.")
+        app.destroy()
+        gfx_destroy(mut gfx)
+        gfx_destroy(mut tile_gfx)
         return 1
     }
 
@@ -2018,19 +1867,9 @@ pub fn run_script(script_path: str, frames: u32, every: u32, strip_path: str) ->
         }
     }
 
-    let png = sf_render.png.encode_rgba_png(strip_w, strip_h, strip_rgba.view_of())
-    if png.is_empty() {
-        std.sys.Stdio.eprintln("Could not encode contact sheet PNG for ${strip_w}x${strip_h}.")
-        return 1
-    }
-    let ok = try {
-        sf_storage.write_atomic_bytes(strip_path, png)?
-        true
-    } catch {
-        err => {
-            std.sys.Stdio.eprintln("Could not write contact sheet to $strip_path: ${err.message()}")
-            false
-        }
-    }
+    let ok = sh_write_png_atomic(strip_path, strip_w, strip_h, strip_rgba.view_of())
+    app.destroy()
+    gfx_destroy(mut gfx)
+    gfx_destroy(mut tile_gfx)
     if ok { 0 } else { 1 }
 }

@@ -1,0 +1,133 @@
+namespace sf_app.ui
+
+priv fn thumb_non_black_count(t: ThumbRgba) -> u64 {
+    let count: u64 = 0
+    let total = t.width.to_u64() * t.height.to_u64()
+    for i in 0..total {
+        let p = i * 4
+        if t.pixels[p] != 0 || t.pixels[p + 1] != 0 || t.pixels[p + 2] != 0 {
+            count += 1
+        }
+    }
+    count
+}
+
+test "decode_media_thumb image and video fit within max bounds" {
+    provide { std.sys.Host, sf_media.FfRaw } {
+        let img_opt = resolve_bundled_asset("assets/test-media/image.png")
+        assert img_opt is .Some(_)
+        let img_path = img_opt ?? ""
+        let img_thumb = decode_media_thumb(img_path, 240, 136)
+        assert img_thumb is .Some(_)
+        if img_thumb is .Some(t) {
+            assert t.width > 0 && t.height > 0
+            assert t.width <= 240 && t.height <= 136
+            assert t.pixels.len() == t.width.to_u64() * t.height.to_u64() * 4
+            assert thumb_non_black_count(t) > 0
+        }
+
+        let vid_opt = resolve_bundled_asset("assets/test-media/video.mp4")
+        assert vid_opt is .Some(_)
+        let vid_path = vid_opt ?? ""
+        let vid_thumb = decode_media_thumb(vid_path, 240, 136)
+        assert vid_thumb is .Some(_)
+        if vid_thumb is .Some(t) {
+            assert t.width > 0 && t.height > 0
+            assert t.width <= 240 && t.height <= 136
+            assert t.pixels.len() == t.width.to_u64() * t.height.to_u64() * 4
+            assert thumb_non_black_count(t) > 0
+        }
+
+        // Smaller bounding box downscales preserving aspect ratio (160x90 -> 80x45).
+        let small = decode_media_thumb(vid_path, 80, 80)
+        assert small is .Some(_)
+        if small is .Some(t) {
+            assert t.width <= 80 && t.height <= 80
+            assert t.width == 80 && t.height == 45
+        }
+
+        // Invalid inputs fail cleanly with None.
+        assert decode_media_thumb(vid_path, 0, 100) is .None
+        assert decode_media_thumb("/nonexistent/media-file.mp4", 100, 100) is .None
+    }
+}
+
+test "extract_waveform_peaks produces normalized buckets" {
+    provide { std.sys.Host, sf_media.FfRaw } {
+        let wav_opt = resolve_bundled_asset("assets/test-media/audio.wav")
+        assert wav_opt is .Some(_)
+        let wav_path = wav_opt ?? ""
+        let peaks = extract_waveform_peaks(wav_path, 0.5, 120)
+        assert peaks.len() == 120
+        let max_peak: f32 = 0.0
+        for p in peaks {
+            assert p >= 0.0 && p <= 1.0
+            if p > max_peak {
+                max_peak = p
+            }
+        }
+        assert max_peak > 0.0
+
+        assert extract_waveform_peaks(wav_path, 0.5, 0).is_empty()
+        let single = extract_waveform_peaks(wav_path, 0.5, 1)
+        assert single.len() == 1
+        assert single[0] >= 0.0 && single[0] <= 1.0
+        // Video audio track waveform extraction also works.
+        let vid_opt = resolve_bundled_asset("assets/test-media/video.mp4")
+        assert vid_opt is .Some(_)
+        let vid_peaks = extract_waveform_peaks(vid_opt ?? "", 1.0, 64)
+        assert vid_peaks.len() == 64
+    }
+}
+
+test "curated studio backgrounds catalogs are non-empty and valid" {
+    provide { std.sys.Host } {
+        let gradients = curated_gradients()
+        assert gradients.len() == 9
+        assert gradients[0].label == "Sage"
+        assert gradients[0].from_hex == "#0e2a24"
+        assert gradients[0].to_hex == "#070b12"
+        assert gradients[0].angle == 135.0
+
+        for g in gradients {
+            assert g.kind == "gradient"
+            assert !g.id.is_empty() && !g.label.is_empty()
+            assert g.from_hex.starts_with("#") && g.from_hex.len() == 7
+            assert g.to_hex.starts_with("#") && g.to_hex.len() == 7
+            assert g.angle >= 0.0 && g.angle <= 360.0
+            assert g.asset_rel.is_empty()
+        }
+
+        let shaders = curated_shaders()
+        assert shaders.len() == 6
+        let expected = ["aurora", "mesh", "waves", "plasma", "sunset", "silk"]
+        for i in 0..6 {
+            assert shaders[i].shader_preset == expected[i]
+            assert shaders[i].id == expected[i]
+            assert !shaders[i].label.is_empty()
+            assert shaders[i].from_hex.starts_with("#")
+        }
+
+        let wallpapers = curated_wallpapers()
+        assert wallpapers.len() == 12
+        let images: u64 = 0
+        let videos: u64 = 0
+        for w in wallpapers {
+            assert w.kind == "image" || w.kind == "video"
+            if w.kind == "image" {
+                images += 1
+                assert w.asset_rel.ends_with(".webp")
+            } else {
+                videos += 1
+                assert w.asset_rel.ends_with(".mp4")
+            }
+            assert w.from_hex.starts_with("#") && w.to_hex.starts_with("#")
+            let resolved = resolve_bundled_asset(w.asset_rel)
+            assert resolved is .Some(_)
+        }
+        assert images == 8 && videos == 4
+
+        assert resolve_bundled_asset("") is .None
+        assert resolve_bundled_asset("assets/does-not-exist-12345.webp") is .None
+    }
+}

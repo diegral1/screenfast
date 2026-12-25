@@ -9,6 +9,24 @@ pub extern service AudioRaw {
     fn open_playback(sample_rate: u32, channels: u16, buffer_frames: u32) -> i64 = "sf_audio_open_playback"
     fn write_f32(handle: i64, samples: [f32], frames: u64) -> i32 = "sf_audio_write_f32"
     fn close_playback(handle: i64) = "sf_audio_close_playback"
+    fn player_create(sample_rate: u32) -> u64 = "sf_audio_player_create"
+    fn player_destroy(handle: u64) = "sf_audio_player_destroy"
+    fn player_clear(handle: u64) = "sf_audio_player_clear"
+    fn player_add_clip(
+        handle: u64,
+        start_s: f64,
+        duration_s: f64,
+        volume: f32,
+        fade_in_s: f32,
+        fade_out_s: f32,
+        stereo_pcm: [f32],
+    ) -> i32 = "sf_audio_player_add_clip"
+    fn player_play(handle: u64, at_s: f64) -> i32 = "sf_audio_player_play"
+    fn player_pause(handle: u64) = "sf_audio_player_pause"
+    fn player_seek(handle: u64, at_s: f64) = "sf_audio_player_seek"
+    fn player_set_volume(handle: u64, master_vol: f32) = "sf_audio_player_set_volume"
+    fn player_position(handle: u64) -> f64 = "sf_audio_player_position"
+    fn player_is_playing(handle: u64) -> i32 = "sf_audio_player_is_playing"
 }
 
 /// Low-level C23 Linux capture probing service (V4L2, ALSA capture, X11/Wayland/PipeWire).
@@ -17,6 +35,23 @@ pub extern service CapRaw {
     fn probe_audio_devices() -> i32 = "sf_cap_probe_audio_devices"
     fn probe_display() -> i32 = "sf_cap_probe_display"
     fn grab_frame_stub(width: u32, height: u32, mut out_rgba: [u8]) -> i32 = "sf_cap_grab_frame_stub"
+    fn rec_start(
+        screen_out: std.ffi.CStr,
+        webcam_out: std.ffi.CStr,
+        mic_out: std.ffi.CStr,
+        sys_out: std.ffi.CStr,
+        telemetry_out: std.ffi.CStr,
+        fps: u32,
+        want_screen: i32,
+        want_webcam: i32,
+        want_mic: i32,
+        want_sys: i32,
+    ) -> u64 = "sf_cap_rec_start"
+    fn rec_elapsed(handle: u64) -> f64 = "sf_cap_rec_elapsed"
+    fn rec_pause(handle: u64, paused: i32) -> i32 = "sf_cap_rec_pause"
+    fn rec_is_active(handle: u64) -> i32 = "sf_cap_rec_is_active"
+    fn rec_stop(handle: u64) -> i32 = "sf_cap_rec_stop"
+    fn rec_cancel(handle: u64) -> i32 = "sf_cap_rec_cancel"
 }
 
 /// Low-level C23 evdev permission probe service.

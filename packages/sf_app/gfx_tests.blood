@@ -1,0 +1,162 @@
+namespace sf_app.ui
+
+test "gfx engine smoke card renders crisp fonts, icons, shadows, and primitives" {
+    provide { GfxRaw, WinExRaw, std.sys.Host } {
+        let t0 = WinExRaw.now_ms()
+        let c = gfx_create(640, 240)
+        assert gfx_is_valid(c)
+        defer gfx_destroy(mut c)
+
+        // Graphite & Bone studio palette
+        let col_bg: u32 = 0x080807ff
+        let col_surface: u32 = 0x111110ff
+        let col_elevated: u32 = 0x191917ff
+        let col_border: u32 = 0x2b2b27ff
+        let col_bone: u32 = 0xf4f2ebff
+        let col_muted: u32 = 0x9b988eff
+        let col_accent: u32 = 0x10b981ff
+
+        gfx_clear(c, col_bg)
+
+        // Header bar with ScreenFast logo + Geist wordmark + mono badge
+        gfx_fill_rect(c, 0.0, 0.0, 640.0, 52.0, 0.0, col_surface)
+        gfx_line(c, 0.0, 52.0, 640.0, 52.0, 1.0, col_border)
+        gfx_draw_icon(c, ICON_LOGO, 20.0, 12.0, 28.0, col_bone)
+        gfx_draw_text(c, "ScreenFast Studio", 58.0, 14.0, 260.0, FONT_GEIST, 16.0, WEIGHT_SEMIBOLD, col_bone, ALIGN_LEFT)
+        gfx_draw_text(c, "00:14.28 — 1920×1080", 240.0, 18.0, 200.0, FONT_MONO, 12.0, WEIGHT_MEDIUM, col_muted, ALIGN_LEFT)
+
+        // Primary rounded button with soft drop shadow in header right
+        gfx_shadow(c, 504.0, 13.0, 116.0, 28.0, 8.0, 10.0, 0x000000b0)
+        gfx_fill_rect(c, 504.0, 11.0, 116.0, 28.0, 8.0, col_bone)
+        gfx_draw_icon(c, ICON_DOWNLOAD, 518.0, 18.0, 14.0, col_bg)
+        gfx_draw_text(c, "Export ⌘E", 536.0, 18.0, 74.0, FONT_GEIST, 12.0, WEIGHT_SEMIBOLD, col_bg, ALIGN_LEFT)
+
+        // Elevated card with analytic shadow
+        gfx_shadow(c, 20.0, 74.0, 600.0, 144.0, 12.0, 18.0, 0x000000cc)
+        gfx_fill_rect(c, 20.0, 72.0, 600.0, 144.0, 12.0, col_elevated)
+        gfx_stroke_rect(c, 20.0, 72.0, 600.0, 144.0, 12.0, 1.0, col_border)
+
+        // Card title + UTF-8 symbols + truncation check
+        gfx_draw_text(
+            c,
+            "Vector UI Engine — FreeType2 + SVG + SDF",
+            40.0,
+            90.0,
+            400.0,
+            FONT_GEIST,
+            15.0,
+            WEIGHT_MEDIUM,
+            col_bone,
+            ALIGN_LEFT,
+        )
+        gfx_draw_text(
+            c,
+            "Shortcuts: ⌘K  ⌥S  ⇧Z  ✓  ▾  …",
+            40.0,
+            116.0,
+            340.0,
+            FONT_GEIST,
+            13.0,
+            WEIGHT_REGULAR,
+            col_muted,
+            ALIGN_LEFT,
+        )
+        gfx_draw_text(
+            c,
+            "This very long filename should truncate cleanly with an ellipsis",
+            390.0,
+            116.0,
+            210.0,
+            FONT_MONO,
+            12.0,
+            WEIGHT_REGULAR,
+            col_muted,
+            ALIGN_RIGHT,
+        )
+
+        // Accent status pill + circle indicator
+        gfx_fill_rect(c, 480.0, 88.0, 120.0, 22.0, 11.0, 0x064e3bff)
+        gfx_stroke_rect(c, 480.0, 88.0, 120.0, 22.0, 11.0, 1.0, col_accent)
+        gfx_fill_circle(c, 494.0, 99.0, 3.5, col_accent)
+        gfx_draw_text(c, "60 FPS READY", 502.0, 93.0, 92.0, FONT_MONO, 10.5, WEIGHT_SEMIBOLD, col_accent, ALIGN_CENTER)
+
+        // Row of 8 Lucide SVG icons in rounded wells
+        let icon_ids = [
+            ICON_PLAY,
+            ICON_SCISSORS,
+            ICON_SPARKLES,
+            ICON_CAPTIONS,
+            ICON_MIC,
+            ICON_MONITOR,
+            ICON_ZOOM_IN,
+            ICON_SETTINGS,
+        ]
+        for i in 0..8 {
+            let ix = 40.0 + i.to_f32() * 70.0
+            let iy = 152.0
+            gfx_fill_rect(c, ix, iy, 46.0, 46.0, 10.0, col_surface)
+            gfx_stroke_rect(c, ix, iy, 46.0, 46.0, 10.0, 1.0, col_border)
+            let tint = if i == 2 { col_accent } else { col_bone }
+            gfx_draw_icon(c, icon_ids[i], ix + 12.0, iy + 12.0, 22.0, tint)
+        }
+
+        // Verify measurement API & clip stack safety
+        let w_reg = gfx_measure_text(c, "ScreenFast", FONT_GEIST, 14.0, WEIGHT_REGULAR)
+        let w_mono = gfx_measure_text(c, "00:14.28", FONT_MONO, 14.0, WEIGHT_REGULAR)
+        assert w_reg > 30.0
+        assert w_mono > 30.0
+
+        gfx_push_clip(c, 10.0, 10.0, 100.0, 40.0)
+        gfx_push_clip(c, 30.0, 20.0, 20.0, 10.0)
+        gfx_pop_clip(c)
+        gfx_pop_clip(c)
+        gfx_pop_clip(c) // extra pop must be a safe no-op
+
+        // Verify bilinear blit with rounded clip
+        let src = Vec.with_capacity(16)
+        for _ in 0..4 {
+            src.push(0x10u8)
+            src.push(0xb9u8)
+            src.push(0x81u8)
+            src.push(0xffu8)
+        }
+        gfx_blit_rgba(c, 594.0, 169.0, 12.0, 12.0, src.view_of(), 2, 2, 3.0)
+
+        let rgba = gfx_to_rgba_vec(c)
+        assert rgba.len() == 640 * 240 * 4
+
+        let png = sf_render.png.encode_rgba_png(640, 240, rgba.view_of())
+        assert png.len() > 1000
+        std.sys.Fs.write("/tmp/sf_gfx_smoke.png", png)?
+
+        let t1 = WinExRaw.now_ms()
+        assert t1 >= t0
+    }
+}
+
+test "gfx resize reuses same dimensions and renders all 52 icons safely" {
+    provide { GfxRaw } {
+        let c = gfx_create(128, 128)
+        assert gfx_is_valid(c)
+        defer gfx_destroy(mut c)
+
+        assert gfx_resize(mut c, 128, 128)
+        assert gfx_resize(mut c, 96, 96)
+        gfx_clear(c, 0x080807ff)
+
+        for id in 0..ICON_COUNT {
+            gfx_draw_icon(c, id, 8.0, 8.0, 20.0, 0xf4f2ebff)
+        }
+        let rgba = gfx_to_rgba_vec(c)
+        assert rgba.len() == 96 * 96 * 4
+
+        // Confirm icons actually painted bright pixels onto the dark background
+        let lit = 0u64
+        for i in 0..(96u64 * 96u64) {
+            if rgba[i * 4] > 40u8 {
+                lit += 1
+            }
+        }
+        assert lit > 20
+    }
+}

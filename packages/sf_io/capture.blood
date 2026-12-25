@@ -743,3 +743,116 @@ pub fn canonical_telemetry_path(media_dir: str, asset_id: str) -> Option<str> {
     }
     .None
 }
+
+// -- Live Linux recorder (xdg-desktop-portal/PipeWire, FFmpeg, X11/evdev) ---------------------
+
+/// Configuration for a native Linux live recording take.
+@derive(Eq, Show)
+pub struct LiveRecorderConfig {
+    pub screen_out: str = "",
+    pub webcam_out: str = "",
+    pub mic_out: str = "",
+    pub sys_out: str = "",
+    pub telemetry_out: str = "",
+    pub fps: u32 = 30,
+    pub want_screen: bool = true,
+    pub want_webcam: bool = false,
+    pub want_mic: bool = false,
+    pub want_sys: bool = false,
+}
+
+pub fn LiveRecorderConfig.default() -> LiveRecorderConfig {
+    LiveRecorderConfig {}
+}
+
+/// Native Linux live recorder handle managing PipeWire/FFmpeg capture and input telemetry.
+@derive(Copy, Eq, Show)
+pub struct LiveRecorder {
+    priv handle: u64,
+}
+
+/// Returns an inactive recorder handle with no native resources allocated.
+pub fn LiveRecorder.idle() -> LiveRecorder {
+    LiveRecorder { handle: 0 }
+}
+
+/// Starts a live recording take using `xdg-desktop-portal` + PipeWire (with X11 `x11grab`
+/// fallback), optional V4L2 webcam, PulseAudio/ALSA mic & system audio, and 60 Hz X11/evdev
+/// pointer and keyboard telemetry.
+pub fn LiveRecorder.start(cfg: LiveRecorderConfig) -> LiveRecorder needs { sf_io.CapRaw } fails { CaptureError } {
+    let h: u64 = provide { std.mem.Arena } {
+        let c_screen = std.ffi.CStr.from_str(cfg.screen_out) catch {
+            std.Malformed { .. } => fail CaptureError.Start { message: "Invalid screen output path." },
+        }
+        let c_webcam = std.ffi.CStr.from_str(cfg.webcam_out) catch {
+            std.Malformed { .. } => fail CaptureError.Start { message: "Invalid webcam output path." },
+        }
+        let c_mic = std.ffi.CStr.from_str(cfg.mic_out) catch {
+            std.Malformed { .. } => fail CaptureError.Start { message: "Invalid mic output path." },
+        }
+        let c_sys = std.ffi.CStr.from_str(cfg.sys_out) catch {
+            std.Malformed { .. } => fail CaptureError.Start { message: "Invalid system audio output path." },
+        }
+        let c_tel = std.ffi.CStr.from_str(cfg.telemetry_out) catch {
+            std.Malformed { .. } => fail CaptureError.Start { message: "Invalid telemetry output path." },
+        }
+        sf_io.CapRaw.rec_start(
+            c_screen,
+            c_webcam,
+            c_mic,
+            c_sys,
+            c_tel,
+            cfg.fps,
+            if cfg.want_screen { 1 } else { 0 },
+            if cfg.want_webcam { 1 } else { 0 },
+            if cfg.want_mic { 1 } else { 0 },
+            if cfg.want_sys { 1 } else { 0 },
+        )
+    }
+    if h == 0 {
+        fail CaptureError.Start { message: "Failed to allocate live recorder." }
+    }
+    LiveRecorder { handle: h }
+}
+
+/// Returns active recording duration in seconds, excluding paused intervals.
+pub fn LiveRecorder.elapsed(r: LiveRecorder) -> f64 needs { sf_io.CapRaw } {
+    if r.handle == 0 {
+        return 0.0
+    }
+    sf_io.CapRaw.rec_elapsed(r.handle)
+}
+
+/// Pauses or resumes active capture and the pause-excluding elapsed clock.
+pub fn LiveRecorder.pause(r: LiveRecorder, paused: bool) -> i32 needs { sf_io.CapRaw } {
+    if r.handle == 0 {
+        return -1
+    }
+    sf_io.CapRaw.rec_pause(r.handle, if paused { 1 } else { 0 })
+}
+
+/// Returns `true` while the native recorder handle is active.
+pub fn LiveRecorder.is_active(r: LiveRecorder) -> bool needs { sf_io.CapRaw } {
+    r.handle != 0 && sf_io.CapRaw.rec_is_active(r.handle) != 0
+}
+
+/// Gracefully stops capture processes, flushes MP4/WAV headers, writes telemetry JSON,
+/// and invalidates this handle.
+pub fn LiveRecorder.stop(mut r: LiveRecorder) -> i32 needs { sf_io.CapRaw } {
+    if r.handle == 0 {
+        return -1
+    }
+    let h = r.handle
+    r.handle = 0
+    sf_io.CapRaw.rec_stop(h)
+}
+
+/// Stops capture processes, deletes partial output files, and invalidates this handle.
+pub fn LiveRecorder.cancel(mut r: LiveRecorder) -> i32 needs { sf_io.CapRaw } {
+    if r.handle == 0 {
+        return -1
+    }
+    let h = r.handle
+    r.handle = 0
+    sf_io.CapRaw.rec_cancel(h)
+}

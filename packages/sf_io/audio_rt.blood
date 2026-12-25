@@ -282,3 +282,104 @@ pub fn DecodeAhead.due(mut d: DecodeAhead, playhead: f64) -> Option<f64> {
         .None
     }
 }
+
+/// Background ALSA audio player synced to the timeline with wall-clock fallback when headless.
+@derive(Copy, Eq, Show)
+pub struct AudioPlayer {
+    priv handle: u64,
+    priv rate: u32,
+}
+
+/// Creates a stopped background audio player at `sample_rate` Hz (clamped to `8_000..=192_000`).
+pub fn AudioPlayer.new(sample_rate: u32) -> AudioPlayer needs { sf_io.AudioRaw } {
+    let rate = clamp_u32(sample_rate, MIN_SAMPLE_RATE, MAX_SAMPLE_RATE)
+    AudioPlayer {
+        handle: sf_io.AudioRaw.player_create(rate),
+        rate,
+    }
+}
+
+/// Returns the player's configured sample rate in Hz.
+pub fn AudioPlayer.sample_rate(p: AudioPlayer) -> u32 {
+    p.rate
+}
+
+/// Returns `true` when the native player handle is live.
+pub fn AudioPlayer.is_valid(p: AudioPlayer) -> bool {
+    p.handle != 0
+}
+
+/// Clears all scheduled timeline clips from the player.
+pub fn AudioPlayer.clear(p: AudioPlayer) needs { sf_io.AudioRaw } {
+    if p.handle != 0 {
+        sf_io.AudioRaw.player_clear(p.handle)
+    }
+}
+
+/// Copies interleaved stereo f32 PCM into a clip slot (max 32 clips).
+/// Returns the slot index (`0..=31`) on success, or a negative error code.
+pub fn AudioPlayer.add_clip(
+    p: AudioPlayer,
+    start_s: f64,
+    duration_s: f64,
+    volume: f32,
+    fade_in_s: f32,
+    fade_out_s: f32,
+    stereo_pcm: [f32],
+) -> i32 needs { sf_io.AudioRaw } {
+    if p.handle == 0 {
+        return -1
+    }
+    sf_io.AudioRaw.player_add_clip(p.handle, start_s, duration_s, volume, fade_in_s, fade_out_s, stereo_pcm)
+}
+
+/// Starts or resumes background playback from `at_s` seconds.
+/// Falls back cleanly to a monotonic wall-clock timer if ALSA cannot open.
+pub fn AudioPlayer.play(p: AudioPlayer, at_s: f64) -> i32 needs { sf_io.AudioRaw } {
+    if p.handle == 0 {
+        return -1
+    }
+    sf_io.AudioRaw.player_play(p.handle, at_s)
+}
+
+/// Pauses background playback and releases the ALSA device.
+pub fn AudioPlayer.pause(p: AudioPlayer) needs { sf_io.AudioRaw } {
+    if p.handle != 0 {
+        sf_io.AudioRaw.player_pause(p.handle)
+    }
+}
+
+/// Seeks the playback position to `at_s` seconds.
+pub fn AudioPlayer.seek(p: AudioPlayer, at_s: f64) needs { sf_io.AudioRaw } {
+    if p.handle != 0 {
+        sf_io.AudioRaw.player_seek(p.handle, at_s)
+    }
+}
+
+/// Sets the master output gain (clamped to `0.0..=4.0`).
+pub fn AudioPlayer.set_volume(p: AudioPlayer, master_vol: f32) needs { sf_io.AudioRaw } {
+    if p.handle != 0 {
+        sf_io.AudioRaw.player_set_volume(p.handle, master_vol)
+    }
+}
+
+/// Returns the current playback position in seconds.
+pub fn AudioPlayer.position(p: AudioPlayer) -> f64 needs { sf_io.AudioRaw } {
+    if p.handle == 0 {
+        return 0.0
+    }
+    sf_io.AudioRaw.player_position(p.handle)
+}
+
+/// Returns `true` while the background mixer loop is playing.
+pub fn AudioPlayer.is_playing(p: AudioPlayer) -> bool needs { sf_io.AudioRaw } {
+    p.handle != 0 && sf_io.AudioRaw.player_is_playing(p.handle) != 0
+}
+
+/// Stops the background thread, frees all clip buffers, and invalidates the handle.
+pub fn AudioPlayer.destroy(mut p: AudioPlayer) needs { sf_io.AudioRaw } {
+    if p.handle != 0 {
+        sf_io.AudioRaw.player_destroy(p.handle)
+        p.handle = 0
+    }
+}

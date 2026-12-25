@@ -1,6 +1,6 @@
 namespace sf_app.ui
 
-priv fn count_project_clips(project: sf_core.Project) -> u64 {
+priv fn test_count_clips(project: sf_core.Project) -> u64 {
     let total: u64 = 0
     for track in project.tracks {
         total += track.clips.len()
@@ -8,190 +8,410 @@ priv fn count_project_clips(project: sf_core.Project) -> u64 {
     total
 }
 
-test "ui tree layout and hit_test respect z order" {
-    let tree = UiTree.new(1280, 800)
-    tree.push(UiNode {
-        id: "back-panel",
-        kind: .Panel,
-        label: "Back",
-        rect: UiRect.new(10.0, 10.0, 200.0, 100.0),
-        bg: COL_PANEL,
-        border: COL_BORDER,
-        fg: COL_TEXT,
-        radius: 6.0,
-        clickable: true,
-        selected: false,
-        z: 1,
-    })
-    tree.push(UiNode {
-        id: "top-btn",
-        kind: .Button,
-        label: "Top",
-        rect: UiRect.new(50.0, 30.0, 80.0, 32.0),
-        bg: COL_ACCENT,
-        border: 0,
-        fg: COL_CANVAS,
-        radius: 4.0,
-        clickable: true,
-        selected: false,
-        z: 10,
-    })
-    tree.push(UiNode {
-        id: "non-click-overlay",
-        kind: .Label,
-        label: "Overlay",
-        rect: UiRect.new(50.0, 30.0, 80.0, 32.0),
-        bg: 0,
-        border: 0,
-        fg: COL_TEXT,
-        radius: 0.0,
-        clickable: false,
-        selected: false,
+priv fn test_has_zone(hits: HitList, id: str) -> bool {
+    for z in hits.zones {
+        if z.id == id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn test_zone_center(hits: HitList, id: str) -> (f32, f32) {
+    for z in hits.zones {
+        if z.id == id {
+            return (z.x + z.w * 0.5, z.y + z.h * 0.5)
+        }
+    }
+    (-1.0, -1.0)
+}
+
+test "hit list z order, hover cursor and timecode formatting" {
+    let hits = HitList.new()
+    hits.add_btn("base", "panel", "Base", 0.0, 0.0, 200.0, 200.0, 1, CURSOR_DEFAULT, false)
+    hits.add_btn("top", "button", "Top", 20.0, 20.0, 80.0, 40.0, 10, CURSOR_POINTER, false)
+    hits.add(HitZone {
+        id: "decor",
+        kind: "label",
+        label: "Label",
+        x: 20.0,
+        y: 20.0,
+        w: 80.0,
+        h: 40.0,
         z: 99,
+        cursor: CURSOR_TEXT,
+        selected: false,
+        clickable: false,
     })
+    assert hits.hit_test(50.0, 40.0) == .Some("top")
+    assert hits.hit_test(5.0, 5.0) == .Some("base")
+    assert hits.hit_test(500.0, 500.0) == .None
+    assert hits.hover_cursor(50.0, 40.0) == CURSOR_POINTER
+    assert is_hovered(10.0, 10.0, 0.0, 0.0, 20.0, 20.0)
 
-    assert tree.hit_test(60.0, 40.0) == .Some("top-btn")
-    assert tree.hit_test(20.0, 20.0) == .Some("back-panel")
-    assert tree.hit_test(500.0, 500.0) == .None
-
-    let row = layout_row(UiRect.new(0.0, 0.0, 320.0, 40.0), [100.0, 100.0, 100.0], 10.0)
-    assert row.len() == 3
-    assert row[0].x == 0.0
-    assert row[1].x == 110.0
-    assert row[2].x == 220.0
+    assert format_timecode_hhmmssff(0.0, 60.0) == "00:00:00:00"
+    assert format_timecode_hhmmssff(3661.25, 60.0) == "01:01:01:15"
 }
 
-test "shortcuts drive transport edits undo redo and panel switching" {
-    let app = AppState.new_demo(1280, 800)
-    assert !app.transport.is_playing()
-    assert app.active_panel == .Inspector
+test "graphite and bone shell renders header preview transport and handles" {
+    provide { std.sys.Host, GfxRaw, WinExRaw, sf_media.FfRaw, sf_render.GpuRaw, sf_io.AudioRaw, sf_io.CapRaw } {
+        let tmp = std.r#test.TempDir.with_prefix("sf-gnb-layout-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
 
-    // Space toggles play/pause
-    assert app.handle_key(KEY_SPACE, 0)
-    assert app.transport.is_playing()
-    assert app.handle_key(KEY_SPACE, 0)
-    assert !app.transport.is_playing()
+        let app = EditorApp.from_project(sf_core.create_demo_project(), tmp.path())
+        app.select_context(.Some(.Clip("clip-screen")))
+        let c = gfx_create(1280, 800)
+        assert gfx_is_valid(c)
+        let hits = HitList.new()
+        let preview = PreviewBuffer.new()
+        defer preview.close()
+        defer {
+            app.destroy()
+            gfx_destroy(mut c)
+        }
 
-    // Right / Left step frame
-    let t0 = app.transport.time()
-    assert app.handle_key(KEY_RIGHT, 0)
-    assert app.transport.time() > t0
-    assert app.handle_key(KEY_LEFT, 0)
-    assert (app.transport.time() - t0).abs() < 1e-4
+        render_ui_frame(c, mut hits, mut app, 1280, 800, 1_000.0, mut preview)
 
-    // Panel toggles: R, E, K, Escape
-    assert app.handle_key(KEY_R, 0)
-    assert app.active_panel == .Recorder
-    assert app.handle_key(KEY_E, 0)
-    assert app.active_panel == .Export
-    assert app.handle_key(KEY_K, 0)
-    assert app.active_panel == .CommandPalette
-    assert app.handle_key(KEY_ESCAPE, 0)
-    assert app.active_panel == .Inspector
+        assert app.preview_content_rect.w > 100.0 && app.preview_content_rect.h > 100.0
+        let ratio = app.preview_content_rect.w / app.preview_content_rect.h
+        assert (ratio - 16.0 / 9.0).abs() < 0.02
 
-    // Split clip at playhead, then undo and redo
-    app.transport.seek(5.0)
-    app.selected_clip_id = .Some("clip-screen")
-    let before = count_project_clips(app.store.project())
-    assert app.handle_key(KEY_S, 0)
-    assert count_project_clips(app.store.project()) == before + 1
-    assert app.handle_key(KEY_Z, MOD_CTRL)
-    assert count_project_clips(app.store.project()) == before
-    assert app.handle_key(KEY_Z, MOD_CTRL | MOD_SHIFT)
-    assert count_project_clips(app.store.project()) == before + 1
+        assert test_has_zone(hits, "header")
+        assert test_has_zone(hits, "preview-stage")
+        assert test_has_zone(hits, "left-panel")
+        assert test_has_zone(hits, "options-rail")
+        assert test_has_zone(hits, "timeline")
+        for id in [
+            "hdr/project-menu", "hdr/toggle-media", "hdr/undo", "hdr/redo", "hdr/cheatsheet",
+            "hdr/record", "hdr/export", "preview/fill", "preview/center", "transport/play",
+            "transport/scrub", "prev/clip/clip-screen", "prev/clip/clip-webcam",
+        ] {
+            assert test_has_zone(hits, id)
+        }
+        for h in 0..8 {
+            assert test_has_zone(hits, "prev/handle/$h")
+        }
 
-    // Delete selected clip and undo
-    assert app.handle_key(KEY_DELETE, 0)
-    assert count_project_clips(app.store.project()) == before
-    assert app.handle_key(KEY_Z, MOD_CTRL)
-    assert count_project_clips(app.store.project()) == before + 1
+        let (px, py) = test_zone_center(hits, "hdr/export")
+        assert hits.hit_test(px, py) == .Some("hdr/export")
+        let (tx, ty) = test_zone_center(hits, "transport/play")
+        assert hits.hit_test(tx, ty) == .Some("transport/play")
+        let (hx, hy) = test_zone_center(hits, "prev/handle/4")
+        assert hits.hit_test(hx, hy) == .Some("prev/handle/4")
+
+        // Preview frame was rendered into the cached GPU composited buffer.
+        assert !preview.rgba.is_empty()
+        assert preview.width > 0 && preview.height > 0
+        assert !app.dirty_preview
+    }
 }
 
-test "run_tree emits deterministic JSON with core editor regions" {
-    provide { std.sys.Host } {
-        let tmp = std.r#test.TempDir.with_prefix("sf-ui-tree-")?
+test "empty project welcome card actions and disabled export" {
+    provide { std.sys.Host, GfxRaw, WinExRaw, sf_media.FfRaw, sf_render.GpuRaw, sf_io.AudioRaw, sf_io.CapRaw } {
+        let tmp = std.r#test.TempDir.with_prefix("sf-gnb-welcome-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let app = EditorApp.from_project(sf_core.create_empty_project("Fresh"), tmp.path())
+        let c = gfx_create(1280, 800)
+        let hits = HitList.new()
+        let preview = PreviewBuffer.new()
+        defer preview.close()
+        defer {
+            app.destroy()
+            gfx_destroy(mut c)
+        }
+
+        render_ui_frame(c, mut hits, mut app, 1280, 800, 1_000.0, mut preview)
+        assert preview.rgba.is_empty()
+        for id in ["welcome/record", "welcome/import", "welcome/demo"] {
+            assert test_has_zone(hits, id)
+            let (x, y) = test_zone_center(hits, id)
+            assert hits.hit_test(x, y) == .Some(id.clone())
+        }
+        // Export is disabled with zero clips so its zone is not clickable in hit_test.
+        let (ex, ey) = test_zone_center(hits, "hdr/export")
+        assert hits.hit_test(ex, ey) != .Some("hdr/export")
+        let (fx, fy) = test_zone_center(hits, "preview/fill")
+        assert hits.hit_test(fx, fy) != .Some("preview/fill")
+
+        assert shell_dispatch_click_id(mut app, "welcome/demo", 0.0, 0.0, 1_100.0)
+        assert test_count_clips(app.store.project()) >= 3
+        assert app.store.project().name == "Demo — Ship faster"
+    }
+}
+
+test "header preview transport and direct manipulation interactions" {
+    provide { std.sys.Host, GfxRaw, WinExRaw, sf_media.FfRaw, sf_render.GpuRaw, sf_io.AudioRaw, sf_io.CapRaw } {
+        let tmp = std.r#test.TempDir.with_prefix("sf-gnb-interact-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let app = EditorApp.from_project(sf_core.create_demo_project(), tmp.path())
+        let c = gfx_create(1280, 800)
+        let hits = HitList.new()
+        let preview = PreviewBuffer.new()
+        defer preview.close()
+        defer {
+            app.destroy()
+            gfx_destroy(mut c)
+        }
+        render_ui_frame(c, mut hits, mut app, 1280, 800, 1_000.0, mut preview)
+
+        assert shell_dispatch_click_id(mut app, "hdr/project-menu", 0.0, 0.0, 1_010.0)
+        assert app.project_menu_open
+        assert shell_dispatch_click_id(mut app, "dlg/scrim", 0.0, 0.0, 1_020.0)
+        assert !app.project_menu_open
+
+        let before_collapse = app.collapse_media
+        assert shell_dispatch_click_id(mut app, "hdr/toggle-media", 0.0, 0.0, 1_030.0)
+        assert app.collapse_media != before_collapse
+        assert shell_dispatch_click_id(mut app, "hdr/toggle-media", 0.0, 0.0, 1_040.0)
+        assert app.collapse_media == before_collapse
+
+        assert !app.transport.is_playing()
+        assert shell_dispatch_click_id(mut app, "transport/play", 0.0, 0.0, 1_050.0)
+        assert app.transport.is_playing()
+        assert shell_dispatch_click_id(mut app, "transport/play", 0.0, 0.0, 1_060.0)
+        assert !app.transport.is_playing()
+
+        // Click on the webcam preview body selects it and drags with a single undo entry.
+        render_ui_frame(c, mut hits, mut app, 1280, 800, 1_100.0, mut preview)
+        let pcr = app.preview_content_rect
+        let cw_x = pcr.x + (1692.0 / 1920.0 * pcr.w.to_f64()).to_f32()
+        let cw_y = pcr.y + (852.0 / 1080.0 * pcr.h.to_f64()).to_f32()
+        assert hits.hit_test(cw_x, cw_y) == .Some("prev/clip/clip-webcam")
+        let now0 = 2_000.0
+        assert shell_handle_mousedown(mut app, hits, cw_x, cw_y, 1, now0)
+        match app.context {
+            .Some(panel) => match panel {
+                .Clip(cid) => assert cid == "clip-webcam",
+                _ => assert false,
+            },
+            .None => assert false,
+        }
+        let _ = shell_handle_mousemove(mut app, cw_x + 20.0, cw_y + 10.0, 0, now0 + 16.0)
+        shell_handle_mouseup(mut app, cw_x + 20.0, cw_y + 10.0)
+        match app.drag {
+            .None => (),
+            _ => assert false,
+        }
+        if app.store.project().find_clip("clip-webcam") is .Some(moved) {
+            let expected_x = 1512.0 + 20.0 * (1920.0 / pcr.w.to_f64())
+            assert (moved.transform.x - expected_x).abs() < 1.0
+        } else {
+            assert false
+        }
+        assert app.store.can_undo()
+        app.undo()
+        if app.store.project().find_clip("clip-webcam") is .Some(reverted) {
+            assert (reverted.transform.x - 1512.0).abs() < 0.001
+        }
+
+        // Shift-locked resize handle drag preserves aspect ratio.
+        app.select_context(.Some(.Clip("clip-webcam")))
+        render_ui_frame(c, mut hits, mut app, 1280, 800, 3_000.0, mut preview)
+        let (hx, hy) = test_zone_center(hits, "prev/handle/4")
+        assert shell_handle_mousedown(mut app, hits, hx, hy, 1, 3_010.0)
+        let _ = shell_handle_mousemove(mut app, hx + 24.0, hy + 4.0, MOD_SHIFT, 3_020.0)
+        shell_handle_mouseup(mut app, hx + 24.0, hy + 4.0)
+        if app.store.project().find_clip("clip-webcam") is .Some(resized) {
+            let new_ratio = resized.transform.width / resized.transform.height
+            assert (new_ratio - 1.0).abs() < 0.01
+        } else {
+            assert false
+        }
+        app.undo()
+
+        // Preview Fill and Center pills update the selected clip transform.
+        assert shell_dispatch_click_id(mut app, "preview/fill", 0.0, 0.0, 4_000.0)
+        if app.store.project().find_clip("clip-webcam") is .Some(filled) {
+            assert filled.transform.width == 1920.0 && filled.transform.height == 1080.0
+        }
+        assert shell_dispatch_click_id(mut app, "preview/center", 0.0, 0.0, 4_010.0)
+        if app.store.project().find_clip("clip-webcam") is .Some(centered) {
+            assert (centered.transform.x - 0.0).abs() < 0.01 || centered.transform.x >= 0.0
+            assert (centered.transform.x - (1920.0 - centered.transform.width) * 0.5).abs() < 0.01
+        }
+    }
+}
+
+test "keyboard shortcuts drive transport edits undo redo and dialogs" {
+    provide { std.sys.Host, GfxRaw, WinExRaw, sf_media.FfRaw, sf_render.GpuRaw, sf_io.AudioRaw, sf_io.CapRaw } {
+        let tmp = std.r#test.TempDir.with_prefix("sf-gnb-keys-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let app = EditorApp.from_project(sf_core.create_demo_project(), tmp.path())
+        app.select_context(.Some(.Clip("clip-screen")))
+        defer app.destroy()
+
+        assert shell_handle_key(mut app, KEY_SPACE, 0, 32, 1_000.0)
+        assert app.transport.is_playing()
+        assert shell_handle_key(mut app, KEY_SPACE, 0, 32, 1_010.0)
+        assert !app.transport.is_playing()
+
+        let t0 = app.transport.time()
+        assert shell_handle_key(mut app, KEY_RIGHT, 0, 0, 1_020.0)
+        assert app.transport.time() > t0
+        assert shell_handle_key(mut app, KEY_LEFT, 0, 0, 1_030.0)
+        assert (app.transport.time() - t0).abs() < 1e-4
+
+        app.seek(5.0)
+        let before = test_count_clips(app.store.project())
+        assert shell_handle_key(mut app, KEY_S, 0, 115, 1_040.0)
+        assert test_count_clips(app.store.project()) == before + 1
+        assert shell_handle_key(mut app, KEY_Z, MOD_CTRL, 122, 1_050.0)
+        assert test_count_clips(app.store.project()) == before
+        assert shell_handle_key(mut app, KEY_Z, MOD_CTRL | MOD_SHIFT, 122, 1_060.0)
+        assert test_count_clips(app.store.project()) == before + 1
+        assert shell_handle_key(mut app, KEY_Z, MOD_CTRL, 122, 1_070.0)
+        assert shell_handle_key(mut app, KEY_Y, MOD_CTRL, 121, 1_080.0)
+        assert test_count_clips(app.store.project()) == before + 1
+
+        assert shell_handle_key(mut app, KEY_DELETE, 0, 0, 1_090.0)
+        assert shell_handle_key(mut app, KEY_Z, MOD_CTRL, 122, 1_100.0)
+
+        assert shell_handle_key(mut app, KEY_K, MOD_CTRL, 107, 1_110.0)
+        assert app.palette_ui.open
+        let _ = shell_handle_key(mut app, 0x0078, 0, 120, 1_120.0)
+        assert app.palette_ui.query == "x"
+        assert shell_handle_key(mut app, KEY_ESCAPE, 0, 27, 1_130.0)
+        assert !app.palette_ui.open
+
+        assert shell_handle_key(mut app, KEY_E, MOD_CTRL, 101, 1_140.0)
+        assert app.export_ui.open
+        assert shell_handle_key(mut app, KEY_ESCAPE, 0, 27, 1_150.0)
+        assert !app.export_ui.open
+
+        assert shell_handle_key(mut app, KEY_R, 0, 114, 1_160.0)
+        assert app.recorder_ui.setup_open
+        assert shell_handle_key(mut app, KEY_ESCAPE, 0, 27, 1_170.0)
+        assert !app.recorder_ui.setup_open
+
+        assert shell_handle_key(mut app, 0x002f, MOD_SHIFT, 63, 1_180.0)
+        assert app.cheatsheet_open
+        assert shell_handle_key(mut app, KEY_ESCAPE, 0, 27, 1_190.0)
+        assert !app.cheatsheet_open
+
+        assert shell_handle_key(mut app, KEY_F12, 0, 0, 1_200.0)
+        assert app.perf_open
+
+        // Countdown cancellation via Escape prevents capture from starting.
+        app.recorder_ui.countdown_end_ms = 10_000.0
+        assert shell_handle_key(mut app, KEY_ESCAPE, 0, 27, 2_000.0)
+        assert app.recorder_ui.countdown_end_ms == 0.0
+        assert !app.recorder_ui.recording
+    }
+}
+
+test "run_tree emits 1440x900 JSON with Graphite & Bone regions" {
+    provide { std.sys.Host, GfxRaw, WinExRaw, sf_media.FfRaw, sf_render.GpuRaw, sf_io.AudioRaw, sf_io.CapRaw } {
+        let tmp = std.r#test.TempDir.with_prefix("sf-gnb-tree-")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let out_path = tmp.join("tree.json")?
 
-        let rc = run_tree(out_path, true)
-        assert rc == 0
-
+        assert run_tree(out_path, true) == 0
         let raw = std.sys.Fs.read_text(out_path)?
         let parsed = std.json.Value.parse(raw)?
+
+        assert parsed.get_view("width") is .Some(_)
+        assert (parsed.get_view("width") ?? std.json.Value.Null).as_u64() == .Some(1440)
+        assert (parsed.get_view("height") ?? std.json.Value.Null).as_u64() == .Some(900)
         let node_count = match parsed.get_view("nodeCount") {
             .Some(v) => v.as_u64() ?? 0,
             .None => 0,
         }
-        assert node_count >= 10
+        assert node_count >= 40
 
-        let found_header = false
-        let found_preview = false
-        let found_inspector = false
-        let found_timeline = false
+        let ids: Vec<str> = []
         if parsed.get_view("nodes") is .Some(arr) {
             if arr is .List { items } {
                 for idx in 0..items.len() {
                     let item = items[idx]
-                    let id = match item.get_view("id") {
-                        .Some(v) => v.as_str() ?? "",
-                        .None => "",
+                    if item.get_view("id") is .Some(v) {
+                        ids.push(v.as_str() ?? "")
                     }
-                    if id == "header" { found_header = true }
-                    if id == "preview-stage" { found_preview = true }
-                    if id == "inspector-panel" { found_inspector = true }
-                    if id == "timeline-panel" { found_timeline = true }
                 }
             }
         }
-        assert found_header
-        assert found_preview
-        assert found_inspector
-        assert found_timeline
+        let required = [
+            "header", "hdr/project-menu", "hdr/export", "hdr/record", "preview-stage",
+            "preview/fill", "preview/center", "transport/play", "transport/scrub",
+            "left-panel", "options-rail", "timeline",
+        ]
+        for want in required {
+            let mut_found = false
+            for got in ids {
+                if got == want {
+                    mut_found = true
+                }
+            }
+            assert mut_found
+        }
     }
 }
 
-test "run_snap renders valid 640x400 PNG with composited preview" {
-    provide { std.sys.Host, sf_media.FfRaw, sf_render.GpuRaw } {
-        let tmp = std.r#test.TempDir.with_prefix("sf-ui-snap-")?
+test "run_snap renders valid PNG with Graphite & Bone FreeType UI and preview" {
+    provide { std.sys.Host, GfxRaw, WinExRaw, sf_media.FfRaw, sf_render.GpuRaw, sf_io.AudioRaw, sf_io.CapRaw } {
+        let tmp = std.r#test.TempDir.with_prefix("sf-gnb-snap-")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let out_path = tmp.join("snap.png")?
 
-        let rc = run_snap(out_path, 0.4, 640, 400)
-        assert rc == 0
-
+        assert run_snap(out_path, 0.4, 1280, 800) == 0
         let bytes = std.sys.Fs.read(out_path)?
         assert bytes.len() > 100
-        assert sf_render.png.probe_png(bytes.view_of()) == .Some((640u32, 400u32))
+        assert sf_render.png.probe_png(bytes.view_of()) == .Some((1280u32, 800u32))
     }
 }
 
-test "run_script executes events and writes contact sheet PNG" {
-    provide { std.sys.Host, sf_media.FfRaw, sf_render.GpuRaw } {
-        let tmp = std.r#test.TempDir.with_prefix("sf-ui-script-")?
+test "PreviewRenderer renders 30 consecutive 960x540 frames with persistent GPU and media state" {
+    provide { std.sys.Host, GfxRaw, WinExRaw, sf_media.FfRaw, sf_render.GpuRaw, sf_io.AudioRaw, sf_io.CapRaw } {
+        let tmp = std.r#test.TempDir.with_prefix("sf-preview-bench-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let project = sf_core.create_demo_project()
+        let paths = sf_storage.BundlePaths.new(tmp.path())
+        let renderer = sf_app.PreviewRenderer.new()
+        defer renderer.close()
+
+        let out: Vec<u8> = []
+        assert renderer.render_into(project, paths, 0.4, 960, 540, mut out)
+        assert out.len() == 960u64 * 540u64 * 4
+        assert renderer.comp_w == 960 && renderer.comp_h == 540
+        assert renderer.compositor is .Some(_)
+
+        let t0 = std.sys.Clock.now()
+        for i in 0..30u64 {
+            let t = 0.4 + i.to_f64() / 60.0
+            assert renderer.render_into(project, paths, t, 960, 540, mut out)
+        }
+        let total_ms = (std.sys.Clock.now() - t0).to_f64() / 1_000_000.0
+        let avg_ms = total_ms / 30.0
+        assert out.len() == 960u64 * 540u64 * 4
+        assert renderer.engine.cache_byte_budget() == 67_108_864
+        dbg("PreviewRenderer 30 consecutive 960x540 frames: total_ms=$total_ms avg_ms=$avg_ms")
+        assert avg_ms < 100.0
+    }
+}
+
+test "run_script replays click and key events and writes contact sheet PNG" {
+    provide { std.sys.Host, GfxRaw, WinExRaw, sf_media.FfRaw, sf_render.GpuRaw, sf_io.AudioRaw, sf_io.CapRaw } {
+        let tmp = std.r#test.TempDir.with_prefix("sf-gnb-script-")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let script_path = tmp.join("events.json")?
         let strip_path = tmp.join("strip.png")?
 
         let script_json = """
             [
-                {"frame": 1, "kind": "click", "x": 100, "y": 24},
+                {"frame": 1, "kind": "click", "target": "transport/play"},
                 {"frame": 2, "kind": "key", "key": "Space"},
-                {"frame": 4, "kind": "key", "key": "E"}
+                {"frame": 3, "kind": "key", "key": "E"},
+                {"frame": 4, "kind": "click", "x": 40, "y": 400},
+                {"frame": 5, "kind": "key", "key": "Escape"}
             ]
             """
         std.sys.write_text(script_path, script_json)?
 
-        let rc = run_script(script_path, 6, 2, strip_path)
-        assert rc == 0
-
+        assert run_script(script_path, 6, 2, strip_path) == 0
         let bytes = std.sys.Fs.read(strip_path)?
         assert bytes.len() > 100
-        let dims = sf_render.png.probe_png(bytes.view_of())
-        assert dims is .Some(_)
-        if dims is .Some((w, h)) {
-            // 6 frames sampled every 2 frames => 3 tiles horizontally (640x400 each or 320x200 each)
-            assert w > h
-            assert h >= 180
-        }
+        assert sf_render.png.probe_png(bytes.view_of()) == .Some((1920u32, 400u32))
     }
 }

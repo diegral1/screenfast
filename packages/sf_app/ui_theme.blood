@@ -1,0 +1,603 @@
+namespace sf_app.ui
+
+// -- Graphite & Bone Palette (packed 0xRRGGBBAA) ----------------------------------------------
+
+pub const PAL_CANVAS: u32 = 0x080807FFu32
+pub const PAL_SURFACE: u32 = 0x0C0C0BFFu32
+pub const PAL_PANEL: u32 = 0x10100FFFu32
+pub const PAL_PANEL_RAISED: u32 = 0x151513FFu32
+pub const PAL_RAISED: u32 = 0x1B1B18FFu32
+pub const PAL_HOVER: u32 = 0x22221FFFu32
+pub const PAL_OVERLAY: u32 = 0x262521FFu32
+pub const PAL_FIELD: u32 = 0x0A0A09FFu32
+pub const PAL_SUNKEN: u32 = 0x090908FFu32
+pub const PAL_SCRIM: u32 = 0x050504CCu32
+pub const PAL_LINE: u32 = 0xFFFFFF0Fu32
+pub const PAL_LINE_STRONG: u32 = 0xFFFFFF1Cu32
+pub const PAL_LINE_CONTROL: u32 = 0x6B6459FFu32
+pub const PAL_LINE_ACCENT: u32 = 0xA9BCC93Du32
+pub const PAL_INK: u32 = 0xF2EFE9FFu32
+pub const PAL_MUTED: u32 = 0xADA79DFFu32
+pub const PAL_FAINT: u32 = 0x827C72FFu32
+pub const PAL_GHOST: u32 = 0x5A544BFFu32
+pub const PAL_BONE: u32 = 0xE9E4D8FFu32
+pub const PAL_BONE_HOVER: u32 = 0xF4F0E6FFu32
+pub const PAL_BONE_INK: u32 = 0x141310FFu32
+pub const PAL_STEEL: u32 = 0xA9BCC9FFu32
+pub const PAL_STEEL_BRIGHT: u32 = 0xC4D4DEFFu32
+pub const PAL_STEEL_DIM: u32 = 0x8598A6FFu32
+pub const PAL_STEEL_INK: u32 = 0x0B1014FFu32
+pub const PAL_STEEL_SOFT: u32 = 0xA9BCC91Fu32
+pub const PAL_DANGER: u32 = 0xC97A6BFFu32
+pub const PAL_DANGER_INK: u32 = 0xE0A396FFu32
+pub const PAL_DANGER_SOFT: u32 = 0xC97A6B1Fu32
+pub const PAL_WARNING: u32 = 0xC9A25FFFu32
+pub const PAL_WARNING_SOFT: u32 = 0xC9A25F1Fu32
+pub const PAL_SUCCESS: u32 = 0x8FAE96FFu32
+pub const PAL_SUCCESS_SOFT: u32 = 0x8FAE961Fu32
+pub const PAL_INFO: u32 = 0x93A9B8FFu32
+pub const PAL_LANE_WEBCAM: u32 = 0x073B2FFFu32
+pub const PAL_ACCENT_WEBCAM: u32 = 0x2FE0A5FFu32
+pub const PAL_LANE_CAPTION: u32 = 0x0B364EFFu32
+pub const PAL_ACCENT_CAPTION: u32 = 0x7DD3FCFFu32
+pub const PAL_LANE_ZOOM: u32 = 0x574006FFu32
+pub const PAL_ACCENT_ZOOM: u32 = 0xFFCF3FFFu32
+pub const PAL_LANE_BLUR: u32 = 0x57091DFFu32
+pub const PAL_ACCENT_BLUR: u32 = 0xFF3355FFu32
+pub const PAL_LANE_KEYS: u32 = 0x0A4A2AFFu32
+pub const PAL_ACCENT_KEYS: u32 = 0x63F2B3FFu32
+pub const PAL_LANE_SFX: u32 = 0x5C0E44FFu32
+pub const PAL_ACCENT_SFX: u32 = 0xFF4FD8FFu32
+
+pub const PAL_TRANSPARENT: u32 = 0x00000000u32
+
+pub fn with_alpha(rgba: u32, alpha: u8) -> u32 {
+    (rgba & 0xFFFFFF00u32) | alpha.to_u32()
+}
+
+pub fn video_lane_color(idx: u64) -> u32 {
+    match idx % 4 {
+        0 => 0x172B63FFu32,
+        1 => PAL_LANE_WEBCAM,
+        2 => 0x06374AFFu32,
+        _ => 0x2A2160FFu32,
+    }
+}
+
+pub fn video_accent_color(idx: u64) -> u32 {
+    match idx % 4 {
+        0 => 0x5B9DFFFFu32,
+        1 => PAL_ACCENT_WEBCAM,
+        2 => 0x38D9F5FFu32,
+        _ => 0x9A8CFFFFu32,
+    }
+}
+
+pub fn audio_lane_color(idx: u64) -> u32 {
+    match idx % 4 {
+        0 => 0x3A1A63FFu32,
+        1 => 0x5E2A05FFu32,
+        2 => 0x5E1224FFu32,
+        _ => 0x2E4A07FFu32,
+    }
+}
+
+pub fn audio_accent_color(idx: u64) -> u32 {
+    match idx % 4 {
+        0 => 0xC77DFFFFu32,
+        1 => 0xFF9E45FFu32,
+        2 => 0xFF6B7AFFu32,
+        _ => 0xA3E635FFu32,
+    }
+}
+
+// -- Layout Metrics ----------------------------------------------------------------------------
+
+pub const M_HEADER_H: f32 = 48.0
+pub const M_PANEL_HEADER_H: f32 = 34.0
+pub const M_TRANSPORT_H: f32 = 34.0
+pub const M_TOOLBAR_H: f32 = 34.0
+pub const M_RULER_H: f32 = 26.0
+pub const M_ICON_RAIL_W: f32 = 68.0
+pub const M_MEDIA_W: f32 = 360.0
+pub const M_MEDIA_MIN: f32 = 300.0
+pub const M_MEDIA_MAX: f32 = 460.0
+pub const M_TIMELINE_H: f32 = 304.0
+pub const M_TIMELINE_MIN: f32 = 168.0
+pub const M_TIMELINE_MAX: f32 = 520.0
+pub const M_TRACK_HEADER_W: f32 = 180.0
+
+// -- Hit-Testing & Tree JSON Registry ----------------------------------------------------------
+
+pub struct HitZone {
+    pub id: str,
+    pub kind: str,
+    pub label: str,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub z: i32,
+    pub cursor: i32,
+    pub selected: bool,
+    pub clickable: bool,
+}
+
+pub struct HitList {
+    pub zones: Vec<HitZone>,
+}
+
+pub fn HitList.new() -> HitList {
+    HitList { zones: Vec.with_capacity(128) }
+}
+
+pub fn HitList.clear(mut h: HitList) {
+    h.zones.clear()
+}
+
+pub fn HitList.add(mut h: HitList, move z: HitZone) {
+    h.zones.push(move z)
+}
+
+pub fn HitList.add_btn(
+    mut h: HitList,
+    id: str,
+    kind: str,
+    label: str,
+    x: f32,
+    y: f32,
+    w: f32,
+    bh: f32,
+    z: i32,
+    cursor: i32,
+    selected: bool,
+) {
+    h.zones.push(HitZone {
+        id: id.clone(),
+        kind: kind.clone(),
+        label: label.clone(),
+        x,
+        y,
+        w,
+        h: bh,
+        z,
+        cursor,
+        selected,
+        clickable: true,
+    })
+}
+
+priv fn uiw_zone_contains(zone: HitZone, px: f32, py: f32) -> bool {
+    px >= zone.x && py >= zone.y && px < zone.x + zone.w && py < zone.y + zone.h
+}
+
+/// Highest `z` clickable zone wins; ties go to the last registered zone.
+pub fn HitList.hit_test(h: HitList, px: f32, py: f32) -> Option<str> {
+    let found = false
+    let best_z: i32 = -2_147_483_648
+    let best_id: str = ""
+    for zone in h.zones {
+        if !zone.clickable {
+            continue
+        }
+        if !uiw_zone_contains(zone, px, py) {
+            continue
+        }
+        if !found || zone.z >= best_z {
+            found = true
+            best_z = zone.z
+            best_id = zone.id.clone()
+        }
+    }
+    if found { .Some(best_id) } else { .None }
+}
+
+pub fn HitList.hover_cursor(h: HitList, px: f32, py: f32) -> i32 {
+    let found = false
+    let best_z: i32 = -2_147_483_648
+    let cursor: i32 = CURSOR_DEFAULT
+    for zone in h.zones {
+        if !zone.clickable {
+            continue
+        }
+        if !uiw_zone_contains(zone, px, py) {
+            continue
+        }
+        if !found || zone.z >= best_z {
+            found = true
+            best_z = zone.z
+            cursor = zone.cursor
+        }
+    }
+    cursor
+}
+
+pub fn is_hovered(px: f32, py: f32, x: f32, y: f32, w: f32, h: f32) -> bool {
+    px >= x && py >= y && px < x + w && py < y + h
+}
+
+pub fn HitList.to_tree_json(h: HitList, width: u32, height: u32, settled: bool) -> str {
+    let w = std.json.Writer.with_capacity(4096)
+    w.begin_object()
+    w.field_u64("nodeCount", h.zones.len())
+    w.field_u64("width", width.to_u64())
+    w.field_u64("height", height.to_u64())
+    w.field_bool("settled", settled)
+    w.key("nodes")
+    w.begin_array()
+    for zone in h.zones {
+        w.begin_object()
+        w.field_str("id", zone.id)
+        w.field_str("kind", zone.kind)
+        w.field_str("label", zone.label)
+        w.field_f64("x", zone.x.to_f64())
+        w.field_f64("y", zone.y.to_f64())
+        w.field_f64("w", zone.w.to_f64())
+        w.field_f64("h", zone.h.to_f64())
+        w.field_bool("clickable", zone.clickable)
+        w.field_bool("selected", zone.selected)
+        w.field_i64("z", zone.z.to_i64())
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+// -- Vector Widgets (Graphite & Bone) ----------------------------------------------------------
+
+priv fn uiw_text_y(y: f32, h: f32, size_px: f32) -> f32 {
+    y + (h - size_px) * 0.5 - 1.0
+}
+
+priv fn uiw_fill_border(gfx: GfxCanvas, x: f32, y: f32, w: f32, h: f32, r: f32, fill: u32, border: u32) needs { GfxRaw } {
+    if (fill & 0xff) != 0 {
+        gfx_fill_rect(gfx, x, y, w, h, r, fill)
+    }
+    if (border & 0xff) != 0 {
+        gfx_stroke_rect(gfx, x, y, w, h, r, 1.0, border)
+    }
+}
+
+/// variant: 0=primary bone, 1=secondary raised, 2=ghost, 3=danger.
+priv fn uiw_variant_style(variant: i32, hovered: bool, enabled: bool) -> (u32, u32, u32) {
+    if !enabled {
+        let bg = if variant == 0 {
+            with_alpha(PAL_BONE, 0x50u8)
+        } else if variant == 3 {
+            with_alpha(PAL_DANGER_SOFT, 0x60u8)
+        } else {
+            with_alpha(PAL_RAISED, 0x80u8)
+        }
+        return (bg, PAL_GHOST, PAL_TRANSPARENT)
+    }
+    if variant == 0 {
+        return (if hovered { PAL_BONE_HOVER } else { PAL_BONE }, PAL_BONE_INK, PAL_TRANSPARENT)
+    }
+    if variant == 1 {
+        return (
+            if hovered { PAL_HOVER } else { PAL_RAISED },
+            PAL_INK,
+            if hovered { PAL_LINE_CONTROL } else { PAL_LINE_STRONG },
+        )
+    }
+    if variant == 3 {
+        return (
+            if hovered { PAL_DANGER } else { PAL_DANGER_SOFT },
+            if hovered { PAL_BONE_INK } else { PAL_DANGER_INK },
+            if hovered { PAL_TRANSPARENT } else { with_alpha(PAL_DANGER, 0x38u8) },
+        )
+    }
+    (if hovered { PAL_RAISED } else { PAL_TRANSPARENT }, if hovered { PAL_INK } else { PAL_MUTED }, PAL_TRANSPARENT)
+}
+
+pub fn w_button(
+    gfx: GfxCanvas,
+    mut hits: HitList,
+    id: str,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    icon_id: i32,
+    label: str,
+    variant: i32,
+    enabled: bool,
+    z: i32,
+    mx: f32,
+    my: f32,
+) needs { GfxRaw } {
+    let hovered = enabled && is_hovered(mx, my, x, y, w, h)
+    let (bg, fg, border) = uiw_variant_style(variant, hovered, enabled)
+    let radius = if h >= 34.0 { 9.0 } else { 7.0 }
+    uiw_fill_border(gfx, x, y, w, h, radius, bg, border)
+
+    let font_size = if h >= 34.0 { 13.0 } else { 11.5 }
+    let has_icon = icon_id >= 0
+    let has_label = !label.is_empty()
+    if has_icon && has_label {
+        let icon_sz = if h >= 34.0 { 15.0 } else { 13.0 }
+        let max_text_w = w - icon_sz - 22.0
+        if max_text_w > 0.0 {
+            let measured = gfx_measure_text(gfx, label, FONT_GEIST, font_size, WEIGHT_MEDIUM)
+            let text_w = if measured > max_text_w { max_text_w } else { measured }
+            let total_w = icon_sz + 6.0 + text_w
+            let start_x = x + (w - total_w) * 0.5
+            gfx_draw_icon(gfx, icon_id, start_x, y + (h - icon_sz) * 0.5, icon_sz, fg)
+            gfx_draw_text(
+                gfx,
+                label,
+                start_x + icon_sz + 6.0,
+                uiw_text_y(y, h, font_size),
+                max_text_w,
+                FONT_GEIST,
+                font_size,
+                WEIGHT_MEDIUM,
+                fg,
+                ALIGN_LEFT,
+            )
+        } else {
+            gfx_draw_icon(gfx, icon_id, x + (w - icon_sz) * 0.5, y + (h - icon_sz) * 0.5, icon_sz, fg)
+        }
+    } else if has_icon {
+        let icon_sz = if h >= 34.0 { 17.0 } else { 15.0 }
+        gfx_draw_icon(gfx, icon_id, x + (w - icon_sz) * 0.5, y + (h - icon_sz) * 0.5, icon_sz, fg)
+    } else if has_label {
+        let pad_x = if h >= 34.0 { 16.0 } else { 9.0 }
+        gfx_draw_text(
+            gfx,
+            label,
+            x + pad_x,
+            uiw_text_y(y, h, font_size),
+            w - pad_x * 2.0,
+            FONT_GEIST,
+            font_size,
+            WEIGHT_MEDIUM,
+            fg,
+            ALIGN_CENTER,
+        )
+    }
+
+    hits.add(HitZone {
+        id: id.clone(),
+        kind: "button",
+        label: label.clone(),
+        x,
+        y,
+        w,
+        h,
+        z,
+        cursor: if enabled { CURSOR_POINTER } else { CURSOR_DEFAULT },
+        selected: false,
+        clickable: enabled,
+    })
+}
+
+pub fn w_icon_btn(
+    gfx: GfxCanvas,
+    mut hits: HitList,
+    id: str,
+    x: f32,
+    y: f32,
+    size: f32,
+    icon_id: i32,
+    active: bool,
+    enabled: bool,
+    z: i32,
+    mx: f32,
+    my: f32,
+) needs { GfxRaw } {
+    let hovered = enabled && is_hovered(mx, my, x, y, size, size)
+    let bg = if !enabled {
+        PAL_TRANSPARENT
+    } else if active {
+        PAL_STEEL_SOFT
+    } else if hovered {
+        PAL_RAISED
+    } else {
+        PAL_TRANSPARENT
+    }
+    let border = if active && enabled { with_alpha(PAL_STEEL, 0x59u8) } else { PAL_TRANSPARENT }
+    let fg = if !enabled { PAL_GHOST } else if active { PAL_STEEL_BRIGHT } else if hovered { PAL_INK } else { PAL_MUTED }
+    uiw_fill_border(gfx, x, y, size, size, 7.0, bg, border)
+    let icon_sz = if size >= 34.0 { 17.0 } else { 15.0 }
+    gfx_draw_icon(gfx, icon_id, x + (size - icon_sz) * 0.5, y + (size - icon_sz) * 0.5, icon_sz, fg)
+
+    hits.add(HitZone {
+        id: id.clone(),
+        kind: "button",
+        label: "",
+        x,
+        y,
+        w: size,
+        h: size,
+        z,
+        cursor: if enabled { CURSOR_POINTER } else { CURSOR_DEFAULT },
+        selected: active,
+        clickable: enabled,
+    })
+}
+
+pub fn w_pill(
+    gfx: GfxCanvas,
+    mut hits: HitList,
+    id: str,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    label: str,
+    active: bool,
+    enabled: bool,
+    z: i32,
+    mx: f32,
+    my: f32,
+) needs { GfxRaw } {
+    let hovered = enabled && is_hovered(mx, my, x, y, w, h)
+    let bg = if active {
+        PAL_STEEL_SOFT
+    } else if hovered {
+        PAL_RAISED
+    } else {
+        PAL_TRANSPARENT
+    }
+    let border = if active {
+        with_alpha(PAL_STEEL, 0x59u8)
+    } else if hovered {
+        PAL_LINE
+    } else {
+        PAL_TRANSPARENT
+    }
+    let fg = if !enabled { PAL_GHOST } else if active { PAL_STEEL_BRIGHT } else if hovered { PAL_INK } else { PAL_MUTED }
+    let r = h * 0.5
+    uiw_fill_border(gfx, x, y, w, h, r, bg, border)
+    gfx_draw_text(gfx, label, x + 8.0, uiw_text_y(y, h, 11.5), w - 16.0, FONT_GEIST, 11.5, WEIGHT_MEDIUM, fg, ALIGN_CENTER)
+
+    hits.add(HitZone {
+        id: id.clone(),
+        kind: "button",
+        label: label.clone(),
+        x,
+        y,
+        w,
+        h,
+        z,
+        cursor: if enabled { CURSOR_POINTER } else { CURSOR_DEFAULT },
+        selected: active,
+        clickable: enabled,
+    })
+}
+
+pub fn w_toggle(
+    gfx: GfxCanvas,
+    mut hits: HitList,
+    id: str,
+    x: f32,
+    y: f32,
+    w: f32,
+    label: str,
+    checked: bool,
+    z: i32,
+    mx: f32,
+    my: f32,
+) needs { GfxRaw } {
+    let hovered = is_hovered(mx, my, x, y, w, 18.0)
+    let track_bg = if checked { PAL_STEEL } else if hovered { PAL_HOVER } else { PAL_RAISED }
+    let track_border = if checked { PAL_TRANSPARENT } else { PAL_LINE_CONTROL }
+    uiw_fill_border(gfx, x, y, 32.0, 18.0, 9.0, track_bg, track_border)
+
+    let knob_x = if checked { x + 16.0 } else { x + 2.0 }
+    let knob_col = if checked { PAL_BONE } else { PAL_MUTED }
+    gfx_fill_circle(gfx, knob_x + 7.0, y + 9.0, 7.0, knob_col)
+
+    gfx_draw_text(gfx, label, x + 40.0, uiw_text_y(y, 18.0, 12.0), w - 40.0, FONT_GEIST, 12.0, WEIGHT_REGULAR, PAL_INK, ALIGN_LEFT)
+
+    hits.add(HitZone {
+        id: id.clone(),
+        kind: "switch",
+        label: label.clone(),
+        x,
+        y,
+        w,
+        h: 18.0,
+        z,
+        cursor: CURSOR_POINTER,
+        selected: checked,
+        clickable: true,
+    })
+}
+
+/// Draws a label/value header + 3px track with 11px knob. Returns `(tx, ty, tw, th)` and
+/// registers hit zone `id` over a generous vertical band around the track for clean dragging.
+pub fn w_slider(
+    gfx: GfxCanvas,
+    mut hits: HitList,
+    id: str,
+    x: f32,
+    y: f32,
+    w: f32,
+    label: str,
+    value_text: str,
+    frac: f32,
+    z: i32,
+    mx: f32,
+    my: f32,
+) -> (f32, f32, f32, f32) needs { GfxRaw } {
+    gfx_draw_text(gfx, label, x, uiw_text_y(y, 16.0, 11.5), w * 0.6, FONT_GEIST, 11.5, WEIGHT_REGULAR, PAL_MUTED, ALIGN_LEFT)
+    gfx_draw_text(
+        gfx,
+        value_text,
+        x + w * 0.45,
+        uiw_text_y(y, 16.0, 11.0),
+        w * 0.55,
+        FONT_MONO,
+        11.0,
+        WEIGHT_REGULAR,
+        PAL_INK,
+        ALIGN_RIGHT,
+    )
+
+    let f = if frac < 0.0 { 0.0 } else if frac > 1.0 { 1.0 } else { frac }
+    let tx = x
+    let ty = y + 22.0
+    let tw = w
+    let th = 3.0
+    let row_h = 34.0
+    let hovered = is_hovered(mx, my, x, y, w, row_h)
+
+    gfx_fill_rect(gfx, tx, ty, tw, th, 2.0, PAL_RAISED)
+    let knob_cx = tx + 5.5 + f * (tw - 11.0)
+    let fill_w = knob_cx - tx
+    if fill_w > 0.5 {
+        gfx_fill_rect(gfx, tx, ty, fill_w, th, 1.5, PAL_STEEL)
+    }
+    gfx_fill_circle(gfx, knob_cx, ty + 1.5, if hovered { 6.0 } else { 5.5 }, PAL_STEEL_INK)
+    gfx_fill_circle(gfx, knob_cx, ty + 1.5, if hovered { 5.0 } else { 4.5 }, PAL_BONE)
+
+    hits.add(HitZone {
+        id: id.clone(),
+        kind: "slider",
+        label: label.clone(),
+        x: tx,
+        y: ty - 8.0,
+        w: tw,
+        h: 19.0,
+        z,
+        cursor: CURSOR_EW_RESIZE,
+        selected: false,
+        clickable: true,
+    })
+    (tx, ty, tw, th)
+}
+
+pub fn w_section_header(gfx: GfxCanvas, x: f32, y: f32, w: f32, icon_id: i32, title: str) needs { GfxRaw } {
+    if icon_id >= 0 {
+        gfx_draw_icon(gfx, icon_id, x, y + 6.5, 13.0, PAL_FAINT)
+        gfx_draw_text(gfx, title, x + 20.0, uiw_text_y(y, 26.0, 11.0), w - 20.0, FONT_GEIST, 11.0, WEIGHT_SEMIBOLD, PAL_MUTED, ALIGN_LEFT)
+    } else {
+        gfx_draw_text(gfx, title, x, uiw_text_y(y, 26.0, 11.0), w, FONT_GEIST, 11.0, WEIGHT_SEMIBOLD, PAL_MUTED, ALIGN_LEFT)
+    }
+}
+
+pub fn w_kv_card(gfx: GfxCanvas, x: f32, y: f32, w: f32, h: f32, label: str, value: str) needs { GfxRaw } {
+    uiw_fill_border(gfx, x, y, w, h, 8.0, PAL_PANEL_RAISED, PAL_LINE)
+    gfx_draw_text(gfx, label, x + 10.0, y + 7.0, w - 20.0, FONT_GEIST, 10.5, WEIGHT_MEDIUM, PAL_FAINT, ALIGN_LEFT)
+    let vy = if h >= 50.0 { y + 25.0 } else { y + 21.0 }
+    gfx_draw_text(gfx, value, x + 10.0, vy, w - 20.0, FONT_GEIST, 13.0, WEIGHT_SEMIBOLD, PAL_INK, ALIGN_LEFT)
+}
+
+pub fn w_badge(gfx: GfxCanvas, x: f32, y: f32, label: str, bg: u32, fg: u32) needs { GfxRaw } {
+    let measured = gfx_measure_text(gfx, label, FONT_GEIST, 10.0, WEIGHT_SEMIBOLD)
+    let bw = measured + 12.0
+    uiw_fill_border(gfx, x, y, bw, 18.0, 4.0, bg, PAL_TRANSPARENT)
+    gfx_draw_text(gfx, label, x + 6.0, y + 3.0, measured + 2.0, FONT_GEIST, 10.0, WEIGHT_SEMIBOLD, fg, ALIGN_LEFT)
+}
+
+pub fn w_v_divider(gfx: GfxCanvas, x: f32, y: f32, h: f32) needs { GfxRaw } {
+    gfx_fill_rect(gfx, x, y, 1.0, h, 0.0, PAL_LINE)
+}
+
+pub fn w_h_divider(gfx: GfxCanvas, x: f32, y: f32, w: f32) needs { GfxRaw } {
+    gfx_fill_rect(gfx, x, y, w, 1.0, 0.0, PAL_LINE)
+}
+

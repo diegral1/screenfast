@@ -11,8 +11,8 @@ Package {
         linux: Link {
             c_sources: ["c/sf_io.c"]
             include_dirs: ["c"]
-            c_flags: ["-std=c23", "-O3"]
-            libs: ["asound", "m", "dl", "pthread"]
+            c_flags: ["-std=c23", "-O3", "-I/usr/include/dbus-1.0", "-I/usr/lib/dbus-1.0/include", "-I/usr/include/pipewire-0.3", "-I/usr/include/spa-0.2"]
+            libs: ["asound", "X11", "dbus-1", "pipewire-0.3", "m", "dl", "pthread"]
         }
         macos: Link {
             c_sources: ["c/sf_io.c"]

@@ -565,6 +565,145 @@ priv fn build_gpu_layers_for_scene(
     decode_ms
 }
 
+// -- Persistent live preview renderer -----------------------------------------------------------
+
+/// Reuses the Vulkan compositor, FFmpeg decoders, 64 MiB LRU frame cache, and scene buffers
+/// across live preview and scrubbing frames.
+pub struct PreviewRenderer {
+    pub compositor: Option<sf_render.Compositor>,
+    pub comp_w: u32,
+    pub comp_h: u32,
+    pub engine: sf_media.MediaEngine,
+    pub asset_slots: Map<str, u64>,
+    pub slot_index: Map<str, u32>,
+    pub assets_sig: str,
+    pub builder: sf_engine.scene.SceneBuilder,
+    pub gpu_layers: Vec<sf_render.GpuLayer>,
+    pub blurs: Vec<sf_render.GpuBlurBlock>,
+}
+
+pub fn PreviewRenderer.new() -> PreviewRenderer {
+    PreviewRenderer {
+        compositor: .None,
+        comp_w: 0,
+        comp_h: 0,
+        engine: sf_media.MediaEngine.with_cache_bytes(67_108_864),
+        asset_slots: Map.new(),
+        slot_index: Map.new(),
+        assets_sig: "",
+        builder: sf_engine.scene.SceneBuilder.new(1920, 1080),
+        gpu_layers: Vec.with_capacity(8),
+        blurs: Vec.with_capacity(8),
+    }
+}
+
+/// Renders one preview frame into `out_rgba` without recreating Vulkan or reopening FFmpeg.
+/// Returns `false` if compositor creation, resize, or readback fails.
+pub fn PreviewRenderer.render_into(
+    mut r: PreviewRenderer,
+    project: sf_core.Project,
+    bundle_paths: sf_storage.BundlePaths,
+    at_s: f64,
+    width: u32,
+    height: u32,
+    mut out_rgba: Vec<u8>,
+) -> bool needs { std.sys.Fs, std.sys.Clock, sf_media.FfRaw, sf_render.GpuRaw } {
+    let w = if width == 0 { 1280 } else { width }
+    let h = if height == 0 { 720 } else { height }
+    let asset_count: u64 = match project.assets {
+        .Some(list) => list.len(),
+        .None => 0,
+    }
+    let root_path = bundle_paths.root_path
+    let sig = "${project.id}|$asset_count|$root_path"
+    if sig != r.assets_sig {
+        r.engine.close()
+        r.engine = sf_media.MediaEngine.with_cache_bytes(67_108_864)
+        r.asset_slots.clear()
+        r.slot_index.clear()
+        let warnings: Vec<str> = []
+        register_assets(project, bundle_paths, mut r.engine, mut r.asset_slots, mut r.slot_index, mut warnings)
+        r.assets_sig = sig.clone()
+    }
+
+    let old_comp = r.compositor.take()
+    let comp_opt: Option<sf_render.Compositor> = match move old_comp {
+        .Some(c) => .Some(c),
+        .None => try {
+            .Some(sf_render.Compositor.new(w, h)?)
+        } catch {
+            sf_render.RenderError.InitFailed { .. } => .None,
+            sf_render.RenderError.ResizeFailed { .. } | sf_render.RenderError.UploadFailed { .. } | sf_render.RenderError.RenderFailed | sf_render.RenderError.ReadbackFailed => .None,
+        },
+    }
+
+    match move comp_opt {
+        .Some(comp) => {
+            let ok = true
+            if r.comp_w != w || r.comp_h != h {
+                let resized = try {
+                    comp.resize(w, h)?
+                    true
+                } catch {
+                    sf_render.RenderError.ResizeFailed { .. } => false,
+                    sf_render.RenderError.InitFailed { .. } | sf_render.RenderError.UploadFailed { .. } | sf_render.RenderError.RenderFailed | sf_render.RenderError.ReadbackFailed => false,
+                }
+                if resized {
+                    r.comp_w = w
+                    r.comp_h = h
+                } else {
+                    ok = false
+                }
+            }
+
+            if ok {
+                let cw = std.num.max(project.canvas.width, 1).to_f64()
+                let ch = std.num.max(project.canvas.height, 1).to_f64()
+                let sx = w.to_f64() / cw
+                let sy = h.to_f64() / ch
+                let build_opts = sf_engine.scene.BuildSceneOptions.default()
+                r.builder.build_into(project, at_s, build_opts)
+                let scene = r.builder.scene
+
+                let _ = build_gpu_layers_for_scene(scene, comp, mut r.engine, r.asset_slots, r.slot_index, sx, sy, mut r.gpu_layers)
+                let bg = scene_to_gpu_background(scene.background, at_s, project.background.padding ?? 0.0)
+                let post = scene_to_gpu_post(scene, w, h, sx, sy)
+                scene_blurs_to_gpu(project, at_s, sx, sy, .None, .None, mut r.blurs)
+                let cur = sf_render.GpuCursor.hidden()
+
+                let byte_len = w.to_u64() * h.to_u64() * 4
+                std.Vec.resize_u8(mut out_rgba, byte_len, 0)
+                ok = try {
+                    let _ = comp.render(bg, r.gpu_layers.view_of(), post, cur, r.blurs.view_of())?
+                    comp.readback_rgba(mut out_rgba.view_of_mut())?
+                    true
+                } catch {
+                    sf_render.RenderError.RenderFailed | sf_render.RenderError.ReadbackFailed => false,
+                    sf_render.RenderError.InitFailed { .. } | sf_render.RenderError.ResizeFailed { .. } | sf_render.RenderError.UploadFailed { .. } => false,
+                }
+            }
+
+            let displaced = std.mem.replace(mut r.compositor, .Some(comp))
+            match move displaced {
+                .Some(extra) => extra.close(),
+                .None => (),
+            }
+            ok
+        },
+        .None => false,
+    }
+}
+
+/// Consumes the preview renderer, closing its compositor and decoder handles cleanly.
+pub fn PreviewRenderer.close(move r: PreviewRenderer) needs { sf_media.FfRaw, sf_render.GpuRaw } {
+    let PreviewRenderer { compositor, engine, .. } = r
+    match move compositor {
+        .Some(c) => c.close(),
+        .None => (),
+    }
+    engine.close()
+}
+
 /// Renders one project frame into an owned RGBA8 buffer of size `width * height * 4`.
 pub fn render_project_frame_rgba(
     project: sf_core.Project,

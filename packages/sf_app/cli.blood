@@ -427,6 +427,21 @@ pub fn should_run_cli(args: [str]) -> bool {
 
 // -- App-data, library, and project context ---------------------------------------------------
 
+/// Default app-data directory (`$XDG_DATA_HOME/ezdit` or `~/.local/share/ezdit`).
+pub fn default_app_data_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_DATA_HOME") is .Some(xdg) {
+        if !xdg.is_empty() {
+            return std.path.join(xdg, "ezdit")
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.is_empty() {
+            return std.path.join(std.path.join(home, ".local"), std.path.join("share", "ezdit"))
+        }
+    }
+    "/tmp/ezdit-data"
+}
+
 pub fn resolve_app_data(globals: Globals) -> str needs { std.sys.Env } {
     if globals.app_data is .Some(dir) {
         if !dir.is_empty() {
@@ -443,17 +458,7 @@ pub fn resolve_app_data(globals: Globals) -> str needs { std.sys.Env } {
             return dir
         }
     }
-    if std.sys.Env.var("XDG_DATA_HOME") is .Some(xdg) {
-        if !xdg.is_empty() {
-            return std.path.join(xdg, "screenfast")
-        }
-    }
-    if std.sys.Env.var("HOME") is .Some(home) {
-        if !home.is_empty() {
-            return std.path.join(std.path.join(home, ".local"), std.path.join("share", "screenfast"))
-        }
-    }
-    "/tmp/screenfast-data"
+    default_app_data_dir()
 }
 
 pub fn projects_root(app_data: str) -> str {

@@ -1,0 +1,1785 @@
+namespace sf_app.ui
+
+// -- Left tabs, context panels, media filter & active drag gesture ------------------------------
+
+@derive(Copy, Eq)
+pub enum LeftTab { Media, Canvas, Effects, Cursor, Audio, Text }
+
+@derive(Eq)
+pub enum ContextPanel { Clip(str), Zoom(str), Blur(str), CameraFocus(str), Caption(str), Keystroke(str) }
+
+@derive(Copy, Eq)
+pub enum MediaFilter { All, Video, Image, Audio }
+
+pub enum DragKind {
+    None
+    ScrubPlayhead
+    ResizeMedia { start_x: f32, orig_w: f32 }
+    ResizeTimeline { start_y: f32, orig_h: f32 }
+    MoveClip { clip_id: str, track_id: str, start_x: f32, orig_start: f64 }
+    TrimClipLeft { clip_id: str, start_x: f32, orig_start: f64, orig_dur: f64, orig_src_in: f64 }
+    TrimClipRight { clip_id: str, start_x: f32, orig_dur: f64 }
+    FadeInClip { clip_id: str, start_x: f32, orig_fade: f64 }
+    FadeOutClip { clip_id: str, start_x: f32, orig_fade: f64 }
+    DragZoom { zoom_id: str, start_x: f32, orig_start: f64, orig_end: f64 }
+    DragBlur { blur_id: str, start_x: f32, orig_start: f64 }
+    MovePreviewClip { clip_id: str, start_x: f32, start_y: f32, orig_x: f64, orig_y: f64 }
+    ResizePreviewClip { clip_id: str, handle: i32, start_x: f32, start_y: f32, orig_x: f64, orig_y: f64, orig_w: f64, orig_h: f64 }
+    Slider { id: str, track_x: f32, track_w: f32 }
+}
+
+// -- Sub-state structs -------------------------------------------------------------------------
+
+pub struct MediaBinItem {
+    pub id: str
+    pub name: str
+    pub kind: sf_core.MediaKind
+    pub path: str
+    pub duration: f64
+    pub width: u32
+    pub height: u32
+    pub file_size: u64
+    pub thumb: Option<ThumbRgba>
+    pub waveform: Vec<f32>
+}
+
+pub struct ExportUi {
+    pub open: bool = false
+    pub format_idx: i32 = 0
+    pub preset_idx: i32 = 0
+    pub fps_idx: i32 = 0
+    pub quality_idx: i32 = 2
+    pub captions_srt: bool = false
+    pub output_path: str = ""
+    pub status_msg: str = ""
+    pub last_out_path: str = ""
+    pub last_ok: bool = false
+}
+
+pub fn ExportUi.default() -> ExportUi {
+    ExportUi {}
+}
+
+pub struct RecorderUi {
+    pub setup_open: bool = false
+    pub want_screen: bool = true
+    pub want_webcam: bool = false
+    pub want_mic: bool = false
+    pub want_sys: bool = false
+    pub countdown_secs: i32 = 3
+    pub auto_zoom: bool = true
+    pub countdown_end_ms: f64 = 0.0
+    pub recording: bool = false
+    pub paused: bool = false
+    pub screen_path: str = ""
+    pub webcam_path: str = ""
+    pub mic_path: str = ""
+    pub sys_path: str = ""
+    pub telemetry_path: str = ""
+}
+
+pub fn RecorderUi.default() -> RecorderUi {
+    RecorderUi {}
+}
+
+pub struct CaptionsUi {
+    pub open: bool = false
+    pub hex_checked: bool = false
+    pub hex_available: bool = false
+    pub status_msg: str = ""
+}
+
+pub fn CaptionsUi.default() -> CaptionsUi {
+    CaptionsUi {}
+}
+
+pub struct PaletteUi {
+    pub open: bool = false
+    pub query: str = ""
+    pub selected_idx: u64 = 0
+}
+
+pub fn PaletteUi.default() -> PaletteUi {
+    PaletteUi {}
+}
+
+pub struct ToastItem {
+    pub title: str
+    pub detail: str
+    pub is_error: bool
+    pub expires_ms: f64
+}
+
+@derive(Copy, Eq)
+pub struct RectF {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+}
+
+pub fn RectF.default() -> RectF {
+    RectF {}
+}
+
+// -- Main editor state -------------------------------------------------------------------------
+
+pub struct EditorApp {
+    pub store: sf_core.Store
+    pub transport: sf_core.Transport
+    pub app_data: str
+    pub bundle_path: str
+    pub save_label: str
+    pub recent_projects: Vec<sf_storage.LibraryEntry>
+    pub left_tab: LeftTab
+    pub context: Option<ContextPanel>
+    pub collapse_media: bool
+    pub collapse_timeline: bool
+    pub media_w: f32
+    pub timeline_h: f32
+    pub media_filter: MediaFilter
+    pub media_bin: Vec<MediaBinItem>
+    pub left_scroll_y: f32
+    pub timeline_px_per_sec: f64
+    pub timeline_scroll_x: f64
+    pub snap_enabled: bool
+    pub add_menu_open: bool
+    pub project_menu_open: bool
+    pub cheatsheet_open: bool
+    pub settings_open: bool
+    pub perf_open: bool
+    pub perf_fps: f32
+    pub perf_frame_ms: f32
+    pub drag: DragKind
+    pub mouse_x: f32
+    pub mouse_y: f32
+    pub shift_held: bool
+    pub ctrl_held: bool
+    pub preview_stage_rect: RectF
+    pub preview_content_rect: RectF
+    pub timeline_canvas_rect: RectF
+    pub snap_guide_x: Option<f32>
+    pub export_ui: ExportUi
+    pub recorder_ui: RecorderUi
+    pub captions_ui: CaptionsUi
+    pub palette_ui: PaletteUi
+    pub toasts: Vec<ToastItem>
+    pub dirty_preview: bool
+    pub dirty_audio: bool
+    pub dirty_save: bool
+    pub last_edit_ms: f64
+    pub audio_player: sf_io.audio.AudioPlayer
+    pub live_recorder: sf_io.capture.LiveRecorder
+    pub slider_rects: Map<str, RectF>
+}
+
+// -- Small helpers ------------------------------------------------------------------------------
+
+priv fn clock_ms() -> f64 needs { std.sys.Clock } {
+    std.sys.Clock.now().to_f64() / 1_000_000.0
+}
+
+priv fn pad2_tc(n: u64) -> str {
+    if n < 10 { "0$n" } else { "$n" }
+}
+
+/// Formats `t` seconds as `HH:MM:SS:FF` at `fps` (falls back to 60 when `fps` is invalid).
+pub fn format_timecode_hhmmssff(t: f64, fps: f64) -> str {
+    let safe_fps = if fps.is_finite() && fps > 0.0 { fps } else { 60.0 }
+    let total = if t.is_finite() && t > 0.0 { t } else { 0.0 }
+    let whole = total.floor().to_u64()
+    let f_round = ((total - total.floor()) * safe_fps).round()
+    let f_val: u64 = if f_round < 0.0 { 0 } else { f_round.to_u64() }
+    let ceil_fps = safe_fps.ceil().to_u64()
+    let max_frame: u64 = if ceil_fps > 0 { ceil_fps - 1 } else { 0 }
+    let frame = if f_val > max_frame { max_frame } else { f_val }
+    let h = whole / 3600
+    let m = (whole % 3600) / 60
+    let s = whole % 60
+    "${pad2_tc(h)}:${pad2_tc(m)}:${pad2_tc(s)}:${pad2_tc(frame)}"
+}
+
+priv fn default_bundle_root(app_data: str, name: str) -> str {
+    std.path.join(sf_app.projects_root(app_data), "${sf_app.slugify_name(name)}.ezdit")
+}
+
+priv fn default_export_path(app_data: str, name: str, ext: str) -> str {
+    std.path.join(std.path.join(app_data, "exports"), "${sf_app.slugify_name(name)}.$ext")
+}
+
+priv fn bundle_paths_of(a: EditorApp) -> sf_storage.BundlePaths {
+    sf_storage.BundlePaths.new(a.bundle_path)
+}
+
+priv fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() {
+        return false
+    }
+    std.sys.Fs.exists(path) ?? false
+}
+
+priv fn normalize_bundle_root(path: str) -> str {
+    let trimmed = path.trim()
+    if trimmed.ends_with("project.json") {
+        return std.path.parent_in(std.path.host_flavor(), trimmed) ?? trimmed
+    }
+    trimmed.clone()
+}
+
+priv fn resolve_asset_file_path(paths: sf_storage.BundlePaths, asset: sf_core.ProjectAsset) -> str needs { std.sys.Fs } {
+    if asset.rel_path is .Some(rel) {
+        if !rel.is_empty() {
+            let p = paths.resolve_relative(rel)
+            if file_exists(p) {
+                return p
+            }
+        }
+    }
+    if asset.abs_path is .Some(abs) {
+        if !abs.is_empty() {
+            return abs.clone()
+        }
+    }
+    if asset.rel_path is .Some(rel) {
+        if !rel.is_empty() {
+            return paths.resolve_relative(rel)
+        }
+    }
+    ""
+}
+
+priv fn find_asset(assets: [sf_core.ProjectAsset], asset_id: str) -> Option<sf_core.ProjectAsset> {
+    for item in assets {
+        if item.id == asset_id {
+            return .Some(item.clone())
+        }
+    }
+    .None
+}
+
+priv fn is_image_ext(path: str) -> bool {
+    match sf_storage.extension_of(path) {
+        "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif" | "tif" | "tiff" => true,
+        _ => false,
+    }
+}
+
+priv fn meta_kind_for(path: str, m: sf_media.MediaMeta) -> sf_core.MediaKind {
+    if is_image_ext(path) {
+        sf_core.MediaKind.Image
+    } else if m.has_video {
+        sf_core.MediaKind.Video
+    } else {
+        sf_core.MediaKind.Audio
+    }
+}
+
+priv fn mime_for_path(path: str) -> str {
+    match sf_storage.extension_of(path) {
+        "mp4" => "video/mp4",
+        "mov" => "video/quicktime",
+        "webm" => "video/webm",
+        "mkv" => "video/x-matroska",
+        "gif" => "image/gif",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "wav" => "audio/wav",
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "flac" => "audio/flac",
+        "ogg" => "audio/ogg",
+        _ => "application/octet-stream",
+    }
+}
+
+priv fn asset_metadata_from_probe(path: str, m: sf_media.MediaMeta, file_size: u64, fallback_duration: f64) -> sf_core.AssetMetadata {
+    let kind = meta_kind_for(path, m)
+    let dur = if m.duration.is_finite() && m.duration > 0.0 {
+        m.duration
+    } else if kind == sf_core.MediaKind.Image {
+        5.0
+    } else if fallback_duration.is_finite() && fallback_duration > 0.0 {
+        fallback_duration
+    } else {
+        0.0
+    }
+    sf_core.AssetMetadata {
+        kind,
+        duration: dur,
+        width: m.width,
+        height: m.height,
+        fps: if m.fps > 0.0 { .Some(m.fps) } else { .None },
+        video_codec: if m.has_video { .Some("auto") } else { .None },
+        audio_codec: if m.has_audio { .Some("auto") } else { .None },
+        has_video: m.has_video,
+        has_audio: m.has_audio,
+        rotation: 0,
+        sample_rate: if m.sample_rate > 0 { .Some(m.sample_rate) } else { .None },
+        channels: if m.channels > 0 { .Some(m.channels) } else { .None },
+        bitrate: .None,
+        file_size,
+        mime_type: mime_for_path(path),
+    }
+}
+
+priv fn fresh_seed_id(tag: str, salt: u64) -> str needs { std.sys.Clock } {
+    let seed = std.sys.Clock.now() ^ (salt << 32) ^ sf_core.hash_str(tag)
+    sf_core.fresh_id_from(seed)
+}
+
+priv fn placement_for(asset: sf_core.ProjectAsset, clip_kind: Option<sf_core.ClipKind>, volume: Option<f64>) -> sf_engine.editor.PlacementAsset {
+    let dur: Option<f64> = if asset.metadata.duration.is_finite() && asset.metadata.duration > 0.0 { .Some(asset.metadata.duration) } else { .None }
+    let w: Option<u32> = if asset.metadata.width > 0 { .Some(asset.metadata.width) } else { .None }
+    let h: Option<u32> = if asset.metadata.height > 0 { .Some(asset.metadata.height) } else { .None }
+    sf_engine.editor.PlacementAsset {
+        id: asset.id.clone(),
+        name: asset.name.clone(),
+        kind: asset.metadata.kind,
+        clip_kind,
+        duration: dur,
+        start_offset: 0.0,
+        width: w,
+        height: h,
+        volume,
+    }
+}
+
+priv fn spread_words(text: str, start: f64, end: f64) -> Vec<sf_core.CaptionWord> {
+    let tokens: Vec<str> = []
+    for raw in text.split(" ") {
+        let t = raw.trim()
+        if !t.is_empty() {
+            tokens.push(t)
+        }
+    }
+    if tokens.is_empty() || end <= start {
+        return []
+    }
+    let step = (end - start) / tokens.len().to_f64()
+    let out: Vec<sf_core.CaptionWord> = []
+    for i in 0..tokens.len() {
+        out.push(sf_core.CaptionWord {
+            text: tokens[i].clone(),
+            start: start + i.to_f64() * step,
+            end: start + (i + 1).to_f64() * step,
+        })
+    }
+    out
+}
+
+priv fn mark_dirty_edit(mut a: EditorApp, now_ms: f64) {
+    a.dirty_preview = true
+    a.dirty_audio = true
+    a.dirty_save = true
+    a.last_edit_ms = now_ms
+    a.save_label = "Unsaved changes"
+    a.transport.set_duration(a.store.project().duration())
+}
+
+priv fn commit_project_edit(mut a: EditorApp, label: str, next: sf_core.Project, now_ms: f64) -> bool {
+    let changed = a.store.replace(label, next)
+    if changed {
+        mark_dirty_edit(mut a, now_ms)
+    }
+    changed
+}
+
+// -- Construction, library & bundle lifecycle ---------------------------------------------------
+
+/// Builds an `EditorApp` around an in-memory project without scanning disk or decoding thumbnails.
+pub fn EditorApp.from_project(project: sf_core.Project, app_data: str) -> EditorApp needs { sf_io.AudioRaw } {
+    let name = project.name.clone()
+    let dur = project.duration()
+    let default_out = default_export_path(app_data, name, "mp4")
+    let bundle_root = default_bundle_root(app_data, name)
+    EditorApp {
+        store: sf_core.Store.new(project),
+        transport: sf_core.Transport.new(dur),
+        app_data: app_data.clone(),
+        bundle_path: bundle_root,
+        save_label: "Saved locally",
+        recent_projects: [],
+        left_tab: .Media,
+        context: .None,
+        collapse_media: false,
+        collapse_timeline: false,
+        media_w: 360.0,
+        timeline_h: 304.0,
+        media_filter: .All,
+        media_bin: [],
+        left_scroll_y: 0.0,
+        timeline_px_per_sec: 100.0,
+        timeline_scroll_x: 0.0,
+        snap_enabled: true,
+        add_menu_open: false,
+        project_menu_open: false,
+        cheatsheet_open: false,
+        settings_open: false,
+        perf_open: false,
+        perf_fps: 0.0,
+        perf_frame_ms: 0.0,
+        drag: DragKind.None,
+        mouse_x: 0.0,
+        mouse_y: 0.0,
+        shift_held: false,
+        ctrl_held: false,
+        preview_stage_rect: RectF.default(),
+        preview_content_rect: RectF.default(),
+        timeline_canvas_rect: RectF.default(),
+        snap_guide_x: .None,
+        export_ui: ExportUi {
+            open: false,
+            format_idx: 0,
+            preset_idx: 0,
+            fps_idx: 0,
+            quality_idx: 2,
+            captions_srt: false,
+            output_path: default_out,
+            status_msg: "",
+            last_out_path: "",
+            last_ok: false,
+        },
+        recorder_ui: RecorderUi.default(),
+        captions_ui: CaptionsUi.default(),
+        palette_ui: PaletteUi.default(),
+        toasts: [],
+        dirty_preview: true,
+        dirty_audio: true,
+        dirty_save: false,
+        last_edit_ms: 0.0,
+        audio_player: sf_io.audio.AudioPlayer.new(sf_io.audio.MIXDOWN_SAMPLE_RATE),
+        live_recorder: sf_io.capture.LiveRecorder.idle(),
+        slider_rects: Map.new(),
+    }
+}
+
+/// Opens `project_path` (bundle folder, `project.json`, or library reference) or a new/demo project.
+pub fn EditorApp.open_or_demo(project_path: Option<str>, use_demo: bool) -> EditorApp needs { std.sys.Fs, std.sys.Env, std.sys.Clock, sf_media.FfRaw, sf_io.AudioRaw } {
+    let now_ms = clock_ms()
+    let app_data = sf_app.resolve_app_data(sf_app.Globals {})
+    let a = EditorApp.from_project(sf_core.create_empty_project("Untitled project"), app_data)
+    a.refresh_library()
+    a.open_initial_target(project_path, use_demo, now_ms)
+    a
+}
+
+priv fn EditorApp.open_initial_target(mut a: EditorApp, project_path: Option<str>, use_demo: bool, now_ms: f64) needs { std.sys.Fs, std.sys.Clock, sf_media.FfRaw, sf_io.AudioRaw } {
+    if project_path is .Some(raw) {
+        let reference = raw.trim()
+        if !reference.is_empty() {
+            if try_load_bundle_quiet(mut a, reference, now_ms) {
+                return
+            }
+            let resolved = try {
+                sf_app.resolve_project_root(a.app_data, .Some(reference.clone()))?
+            } catch {
+                err => {
+                    let _ = err
+                    ""
+                }
+            }
+            if !resolved.is_empty() {
+                if try_load_bundle_quiet(mut a, resolved, now_ms) {
+                    return
+                }
+            }
+            a.toast_error("Could not open requested project", reference, now_ms)
+        }
+    }
+    if use_demo {
+        a.open_demo(now_ms)
+        return
+    }
+    let lib_opt: Option<sf_storage.LibraryStore> = try {
+        .Some(sf_storage.LibraryStore.open(a.app_data)?)
+    } catch {
+        err => {
+            let _ = err
+            .None
+        }
+    }
+    if lib_opt is .Some(lib) {
+        if lib.last_opened() is .Some(last_id) {
+            for entry in lib.index().entries {
+                if entry.id == last_id && sf_storage.Bundle.exists(entry.path) {
+                    if try_load_bundle_quiet(mut a, entry.path, now_ms) {
+                        return
+                    }
+                }
+            }
+        }
+        for entry in lib.newest_first() {
+            if sf_storage.Bundle.exists(entry.path) {
+                if try_load_bundle_quiet(mut a, entry.path, now_ms) {
+                    return
+                }
+            }
+        }
+    }
+    a.new_project(now_ms)
+}
+
+priv fn try_load_bundle_quiet(mut a: EditorApp, root_path: str, now_ms: f64) -> bool needs { std.sys.Fs, std.sys.Clock, sf_media.FfRaw, sf_io.AudioRaw } {
+    let root = normalize_bundle_root(root_path)
+    if !sf_storage.Bundle.exists(root) {
+        return false
+    }
+    let bundle = try {
+        sf_storage.Bundle.open(root)?
+    } catch {
+        err => {
+            let _ = err
+            return false
+        }
+    }
+    let project = try {
+        bundle.load()?
+    } catch {
+        err => {
+            a.toast_error("Could not open project", err.message(), now_ms)
+            return false
+        }
+    }
+    apply_loaded_bundle(mut a, root, project, now_ms)
+    true
+}
+
+priv fn apply_loaded_bundle(mut a: EditorApp, root: str, project: sf_core.Project, now_ms: f64) needs { std.sys.Fs, std.sys.Clock, sf_media.FfRaw, sf_io.AudioRaw } {
+    let name = project.name.clone()
+    a.audio_player.pause()
+    a.recorder_ui.recording = false
+    a.recorder_ui.paused = false
+    a.bundle_path = root.clone()
+    a.store.load_project(project)
+    a.transport.pause()
+    a.transport.set_duration(a.store.project().duration())
+    a.transport.seek(0.0)
+    a.context = .None
+    a.drag = DragKind.None
+    a.media_bin = []
+    a.rebuild_media_bin()
+    a.sync_audio_clips()
+    a.dirty_preview = true
+    a.dirty_audio = false
+    a.dirty_save = false
+    a.last_edit_ms = now_ms
+    a.save_label = "Saved locally"
+    a.export_ui.output_path = default_export_path(a.app_data, name, "mp4")
+    record_opened_in_library(a.app_data, a.store.project_cloned(), root)
+    a.refresh_library()
+    a.toast_info("Opened project", name, now_ms)
+}
+
+priv fn record_opened_in_library(app_data: str, project: sf_core.Project, root: str) needs { std.sys.Fs, std.sys.Clock } {
+    let lib_opt: Option<sf_storage.LibraryStore> = try {
+        .Some(sf_storage.LibraryStore.open(app_data)?)
+    } catch {
+        err => {
+            let _ = err
+            .None
+        }
+    }
+    if lib_opt is .Some(lib) {
+        lib.record_saved(project, root, .None)
+        lib.mark_opened(project.id)
+        let saved = try {
+            lib.save()?
+            true
+        } catch {
+            err => {
+                let _ = err
+                false
+            }
+        }
+        let _ = saved
+    }
+}
+
+/// Reloads `recent_projects` from `<app_data>/library.json` (newest first).
+pub fn EditorApp.refresh_library(mut a: EditorApp) needs { std.sys.Fs } {
+    let lib_opt: Option<sf_storage.LibraryStore> = try {
+        .Some(sf_storage.LibraryStore.open(a.app_data)?)
+    } catch {
+        err => {
+            let _ = err
+            .None
+        }
+    }
+    match lib_opt {
+        .Some(lib) => a.recent_projects = lib.newest_first(),
+        .None => a.recent_projects = [],
+    }
+}
+
+/// Rebuilds `media_bin` from project assets, decoding thumbnails & waveforms once per asset path.
+pub fn EditorApp.rebuild_media_bin(mut a: EditorApp) needs { std.sys.Fs, std.sys.Clock, sf_media.FfRaw } {
+    let proj = a.store.project_cloned()
+    let assets = proj.assets ?? []
+    let paths = bundle_paths_of(a)
+    let out: Vec<MediaBinItem> = []
+    for asset in assets {
+        let path = resolve_asset_file_path(paths, asset)
+        let thumb: Option<ThumbRgba> = .None
+        let wave: Vec<f32> = []
+        let cached = false
+        for old in a.media_bin {
+            if old.id == asset.id && old.path == path && !cached {
+                thumb = old.thumb.clone()
+                wave = old.waveform.clone()
+                cached = true
+            }
+        }
+        let exists = file_exists(path)
+        if !cached {
+            if exists && asset.metadata.kind != sf_core.MediaKind.Audio {
+                thumb = decode_media_thumb(path, 320, 180)
+            }
+            if exists && (asset.metadata.kind == sf_core.MediaKind.Audio || asset.metadata.has_audio) {
+                wave = extract_waveform_peaks(path, asset.metadata.duration, 160)
+            }
+        }
+        out.push(MediaBinItem {
+            id: asset.id.clone(),
+            name: asset.name.clone(),
+            kind: asset.metadata.kind,
+            path: path.clone(),
+            duration: asset.metadata.duration,
+            width: asset.metadata.width,
+            height: asset.metadata.height,
+            file_size: asset.metadata.file_size,
+            thumb: thumb,
+            waveform: wave,
+        })
+    }
+    a.media_bin = out
+}
+
+/// Opens an existing `.ezdit` bundle folder (or `project.json` path) into the editor.
+pub fn EditorApp.load_bundle(mut a: EditorApp, path: str, now_ms: f64) needs { std.sys.Fs, std.sys.Clock, sf_media.FfRaw, sf_io.AudioRaw } {
+    if try_load_bundle_quiet(mut a, path, now_ms) {
+        return
+    }
+    a.toast_error("Could not open project", path, now_ms)
+}
+
+/// Resets the editor to a fresh empty project (unsaved until `save_now`).
+pub fn EditorApp.new_project(mut a: EditorApp, now_ms: f64) needs { std.sys.Fs, std.sys.Clock, sf_media.FfRaw, sf_io.AudioRaw } {
+    let project = sf_core.create_empty_project_at("Untitled project", sf_storage.now_iso8601())
+    let name = project.name.clone()
+    a.audio_player.pause()
+    a.recorder_ui.recording = false
+    a.recorder_ui.paused = false
+    let base = default_bundle_root(a.app_data, name)
+    a.bundle_path = pick_unused_bundle_root(base)
+    a.store.load_project(project)
+    a.transport.pause()
+    a.transport.set_duration(a.store.project().duration())
+    a.transport.seek(0.0)
+    a.context = .None
+    a.drag = DragKind.None
+    a.media_bin = []
+    a.rebuild_media_bin()
+    a.audio_player.clear()
+    a.dirty_preview = true
+    a.dirty_audio = true
+    a.dirty_save = true
+    a.last_edit_ms = now_ms
+    a.save_label = "Not saved yet"
+    a.export_ui.output_path = default_export_path(a.app_data, name, "mp4")
+    a.toast_info("New project", name, now_ms)
+}
+
+priv fn pick_unused_bundle_root(base: str) -> str needs { std.sys.Fs } {
+    if !sf_storage.Bundle.exists(base) {
+        return base.clone()
+    }
+    for i in 2..=1000u64 {
+        let candidate = "${base}-${i}"
+        if !sf_storage.Bundle.exists(candidate) {
+            return candidate
+        }
+    }
+    base.clone()
+}
+
+/// Loads the built-in 27-second demo project.
+pub fn EditorApp.open_demo(mut a: EditorApp, now_ms: f64) needs { std.sys.Fs, std.sys.Clock, sf_media.FfRaw, sf_io.AudioRaw } {
+    let project = sf_core.create_demo_project()
+    let name = project.name.clone()
+    a.audio_player.pause()
+    a.recorder_ui.recording = false
+    a.recorder_ui.paused = false
+    a.bundle_path = default_bundle_root(a.app_data, name)
+    a.store.load_project(project)
+    a.transport.pause()
+    a.transport.set_duration(a.store.project().duration())
+    a.transport.seek(0.0)
+    a.context = .None
+    a.drag = DragKind.None
+    a.media_bin = []
+    a.rebuild_media_bin()
+    a.audio_player.clear()
+    a.dirty_preview = true
+    a.dirty_audio = true
+    a.dirty_save = false
+    a.last_edit_ms = now_ms
+    a.save_label = "Demo project"
+    a.export_ui.output_path = default_export_path(a.app_data, name, "mp4")
+    a.toast_info("Demo loaded", name, now_ms)
+}
+
+/// Writes `project.json` atomically into `bundle_path` and updates `library.json`.
+pub fn EditorApp.save_now(mut a: EditorApp) needs { std.sys.Fs, std.sys.Clock } {
+    if a.bundle_path.trim().is_empty() {
+        a.bundle_path = default_bundle_root(a.app_data, a.store.project().name)
+    }
+    let now_ms = clock_ms()
+    let proj = a.store.project_cloned()
+    proj.updated_at = sf_storage.now_iso8601()
+    let paths = bundle_paths_of(a)
+    let bundle = sf_storage.Bundle { bundle_paths: paths.clone() }
+    let saved = try {
+        bundle.save(proj)?
+        true
+    } catch {
+        err => {
+            a.save_label = "Save failed"
+            a.toast_error("Save failed", err.message(), now_ms)
+            false
+        }
+    }
+    if saved {
+        sf_app.record_in_library(a.app_data, proj, paths.root())
+        a.refresh_library()
+        a.save_label = "Saved locally"
+        a.dirty_save = false
+        a.last_edit_ms = now_ms
+    }
+}
+
+// -- Toasts ------------------------------------------------------------------------------------
+
+pub fn EditorApp.toast_info(mut a: EditorApp, title: str, detail: str, now_ms: f64) {
+    a.toasts.push(ToastItem {
+        title: title.clone(),
+        detail: detail.clone(),
+        is_error: false,
+        expires_ms: now_ms + 4_500.0,
+    })
+    trim_toast_list(mut a)
+}
+
+pub fn EditorApp.toast_error(mut a: EditorApp, title: str, detail: str, now_ms: f64) {
+    a.toasts.push(ToastItem {
+        title: title.clone(),
+        detail: detail.clone(),
+        is_error: true,
+        expires_ms: now_ms + 8_000.0,
+    })
+    trim_toast_list(mut a)
+}
+
+priv fn trim_toast_list(mut a: EditorApp) {
+    while a.toasts.len() > 4 {
+        let kept: Vec<ToastItem> = []
+        for i in 1..a.toasts.len() {
+            kept.push(a.toasts[i].clone())
+        }
+        a.toasts = kept
+    }
+}
+
+pub fn EditorApp.prune_toasts(mut a: EditorApp, now_ms: f64) {
+    a.toasts.retain { t => t.expires_ms > now_ms }
+}
+
+// -- Media import & placement ------------------------------------------------------------------
+
+priv fn build_project_asset(
+    paths: sf_storage.BundlePaths,
+    source: str,
+    asset_id: str,
+    kind_hint: Option<sf_core.MediaKind>,
+    fallback_duration: f64,
+) -> Option<sf_core.ProjectAsset> needs { std.sys.Fs, sf_media.FfRaw } {
+    if !file_exists(source) {
+        return .None
+    }
+    let fsize: u64 = try {
+        std.sys.Fs.stat(source)?.len
+    } catch {
+        err => {
+            let _ = err
+            0
+        }
+    }
+    if fsize == 0 {
+        return .None
+    }
+    let engine = sf_media.MediaEngine.with_cache_bytes(16 * 1024 * 1024)
+    defer engine.close()
+    let probed: Option<sf_media.MediaMeta> = try {
+        .Some(engine.probe(source)?)
+    } catch {
+        err => {
+            let _ = err
+            .None
+        }
+    }
+    let .Some(meta) = probed else { return .None }
+
+    let layout_ok = try {
+        paths.ensure_layout()?
+        true
+    } catch {
+        err => {
+            let _ = err
+            false
+        }
+    }
+    if !layout_ok {
+        return .None
+    }
+    let dest = try {
+        sf_storage.copy_into_media(paths, source, asset_id)?
+    } catch {
+        err => {
+            let _ = err
+            ""
+        }
+    }
+    if dest.is_empty() {
+        return .None
+    }
+    let ext = sf_storage.extension_of(source)
+    let rel = "media/$asset_id.$ext"
+    let fp = try {
+        sf_storage.fingerprint_file(source)?
+    } catch {
+        err => {
+            let _ = err
+            ""
+        }
+    }
+    let metadata = asset_metadata_from_probe(source, meta, fsize, fallback_duration)
+    if kind_hint is .Some(ko) {
+        metadata.kind = ko
+    }
+    let name = std.path.file_name_in(std.path.host_flavor(), source) ?? source.clone()
+    .Some(sf_core.ProjectAsset {
+        id: asset_id.clone(),
+        name,
+        rel_path: .Some(rel),
+        abs_path: .None,
+        fingerprint: fp,
+        metadata,
+        extra: Map.new(),
+    })
+}
+
+priv fn place_asset(project: sf_core.Project, asset: sf_engine.editor.PlacementAsset, opts: sf_engine.editor.PlacementOptions) -> Option<(sf_core.Project, str, str)> {
+    match sf_engine.editor.insert_media_asset(project, asset, opts) {
+        .Some(res) => .Some((res.project, res.clip_id, res.track_id)),
+        .None => .None,
+    }
+}
+
+/// Probes, copies into bundle `media/`, registers the asset, decodes thumb/waveform, and optionally places a clip.
+pub fn EditorApp.import_media_file(mut a: EditorApp, path: str, place_on_timeline: bool, now_ms: f64) -> bool needs { std.sys.Fs, std.sys.Clock, sf_media.FfRaw } {
+    let trimmed = path.trim()
+    if trimmed.is_empty() || !file_exists(trimmed) {
+        a.toast_error("Import failed", "Media file not found: $path", now_ms)
+        return false
+    }
+    let paths = bundle_paths_of(a)
+    let seed: u64 = (a.store.project().tracks.len() * 131) ^ (now_ms.to_u64() & 0xffff)
+    let asset_id = fresh_seed_id("asset", seed)
+    let asset_opt = build_project_asset(paths, trimmed, asset_id, .None, 0.0)
+    let .Some(asset) = asset_opt else {
+        a.toast_error("Import failed", "Could not import media file: $path", now_ms)
+        return false
+    }
+    let name = asset.name.clone()
+    let next = a.store.project_cloned()
+    let assets = next.assets ?? []
+    assets.push(asset.clone())
+    next.assets = .Some(assets)
+
+    let placed_clip: Option<str> = .None
+    if place_on_timeline {
+        let opts = sf_engine.editor.PlacementOptions { at: a.transport.time(), canvas: next.canvas, track_id: .None }
+        let pa = placement_for(asset, .None, .None)
+        match place_asset(next, pa, opts) {
+            .Some((proj_after, clip_id, _)) => {
+                next = proj_after
+                placed_clip = .Some(clip_id)
+            }
+            .None => (),
+        }
+    }
+
+    let ok = commit_project_edit(mut a, "Import media", next, now_ms)
+    if ok {
+        if placed_clip is .Some(cid) {
+            a.store.select_clip(.Some(cid.clone()))
+            a.context = .Some(.Clip(cid.clone()))
+        }
+        a.collapse_media = false
+        a.rebuild_media_bin()
+        a.toast_info("Imported media", name, now_ms)
+    }
+    ok
+}
+
+/// Places an existing media bin asset onto a matching timeline track at the playhead.
+pub fn EditorApp.place_bin_asset(mut a: EditorApp, asset_id: str, now_ms: f64) {
+    let proj = a.store.project_cloned()
+    let assets = proj.assets ?? []
+    let asset_opt = find_asset(assets.view_of(), asset_id)
+    let .Some(asset) = asset_opt else {
+        a.toast_error("Could not insert", "That media is no longer in this project.", now_ms)
+        return
+    }
+    let name = asset.name.clone()
+    let opts = sf_engine.editor.PlacementOptions { at: a.transport.time(), canvas: proj.canvas, track_id: .None }
+    let pa = placement_for(asset, .None, .None)
+    match place_asset(proj, pa, opts) {
+        .Some((next, clip_id, _)) => {
+            if commit_project_edit(mut a, "Insert media", next, now_ms) {
+                a.store.select_clip(.Some(clip_id.clone()))
+                a.context = .Some(.Clip(clip_id))
+                a.toast_info("Placed on timeline", name, now_ms)
+            }
+        }
+        .None => a.toast_error("Could not insert", "There was no room for that clip.", now_ms),
+    }
+}
+
+// -- Audio & transport -------------------------------------------------------------------------
+
+/// Reloads decoded stereo audio from timeline clips into `audio_player`.
+pub fn EditorApp.sync_audio_clips(mut a: EditorApp) needs { std.sys.Fs, sf_media.FfRaw, sf_io.AudioRaw } {
+    a.audio_player.clear()
+    a.audio_player.set_volume(1.0f32)
+    let proj = a.store.project_cloned()
+    let paths = bundle_paths_of(a)
+    let assets = proj.assets ?? []
+    let engine = sf_media.MediaEngine.with_cache_bytes(16 * 1024 * 1024)
+    defer engine.close()
+    let sr = a.audio_player.sample_rate()
+    let added: u64 = 0
+    let stop = false
+    for track in proj.tracks {
+        if stop || track.muted {
+            continue
+        }
+        for clip in track.clips {
+            if added >= 32 {
+                stop = true
+                break
+            }
+            if clip.muted || clip.volume <= 0.0 || clip.duration <= 0.0 {
+                continue
+            }
+            if clip.media_id is .None {
+                continue
+            }
+            let media_id = clip.media_id ?? ""
+            let asset_opt = find_asset(assets.view_of(), media_id)
+            let .Some(asset) = asset_opt else { continue }
+            let path = resolve_asset_file_path(paths, asset)
+            if !file_exists(path) {
+                continue
+            }
+            let imported: Option<(u64, sf_media.MediaMeta)> = try {
+                .Some(engine.import(path)?)
+            } catch {
+                err => {
+                    let _ = err
+                    .None
+                }
+            }
+            let .Some((handle, meta)) = imported else { continue }
+            if !meta.has_audio {
+                continue
+            }
+            let src_dur = if meta.duration.is_finite() && meta.duration > 0.0 {
+                let rem = meta.duration - clip.source_in
+                if rem < clip.duration { rem } else { clip.duration }
+            } else {
+                clip.duration
+            }
+            if src_dur <= 0.0 {
+                continue
+            }
+            let decoded: Option<sf_media.AudioBuffer> = try {
+                .Some(engine.decode_audio(handle, clip.source_in, src_dur, sr)?)
+            } catch {
+                err => {
+                    let _ = err
+                    .None
+                }
+            }
+            match decoded {
+                .Some(buf) => {
+                    let slot = a.audio_player.add_clip(
+                        clip.start,
+                        clip.duration,
+                        clip.volume.to_f32(),
+                        clip.fade_in.to_f32(),
+                        clip.fade_out.to_f32(),
+                        buf.samples.view_of(),
+                    )
+                    if slot < 0 {
+                        stop = true
+                        break
+                    }
+                    added += 1
+                }
+                .None => (),
+            }
+        }
+    }
+    a.dirty_audio = false
+}
+
+pub fn EditorApp.toggle_play(mut a: EditorApp) needs { std.sys.Fs, sf_media.FfRaw, sf_io.AudioRaw } {
+    a.transport.toggle()
+    if a.transport.is_playing() {
+        if a.dirty_audio {
+            a.sync_audio_clips()
+        }
+        let _ = a.audio_player.play(a.transport.time())
+    } else {
+        a.audio_player.pause()
+    }
+}
+
+pub fn EditorApp.seek(mut a: EditorApp, t: f64) needs { sf_io.AudioRaw } {
+    a.transport.seek(t)
+    a.audio_player.seek(a.transport.time())
+}
+
+pub fn EditorApp.undo(mut a: EditorApp) needs { std.sys.Clock } {
+    if a.store.undo() {
+        a.transport.set_duration(a.store.project().duration())
+        mark_dirty_edit(mut a, clock_ms())
+    } else {
+        a.toast_info("Nothing to undo", "", clock_ms())
+    }
+}
+
+pub fn EditorApp.redo(mut a: EditorApp) needs { std.sys.Clock } {
+    if a.store.redo() {
+        a.transport.set_duration(a.store.project().duration())
+        mark_dirty_edit(mut a, clock_ms())
+    } else {
+        a.toast_info("Nothing to redo", "", clock_ms())
+    }
+}
+
+pub fn EditorApp.split_at_playhead(mut a: EditorApp) needs { std.sys.Clock } {
+    let t = a.transport.time()
+    let proj = a.store.project_cloned()
+    let candidates: Vec<str> = []
+    if a.store.selected_clip() is .Some(cid) {
+        candidates.push(cid)
+    } else {
+        for track in proj.tracks {
+            for clip in track.clips {
+                if t > clip.start && t < clip.start + clip.duration {
+                    candidates.push(clip.id.clone())
+                }
+            }
+        }
+    }
+    let ids = sf_engine.editor.splittable_clips_at_time(proj, candidates.view_of(), t)
+    if ids.is_empty() {
+        a.toast_info("Nothing to split", "Move the playhead over a clip.", clock_ms())
+        return
+    }
+    let next = sf_engine.editor.split_clips_at_time(proj, ids.view_of(), t)
+    let _ = commit_project_edit(mut a, "Split clip", next, clock_ms())
+}
+
+pub fn EditorApp.delete_selected(mut a: EditorApp) needs { std.sys.Clock } {
+    let proj = a.store.project_cloned()
+    let selected_clip = a.store.selected_clip()
+    let now_ms = clock_ms()
+    let changed = false
+    let next = proj.clone()
+    let label = "Delete"
+
+    match a.context {
+        .Some(ctx) => match ctx {
+            .Zoom(id) => {
+                let after = sf_engine.editor.remove_zoom(proj, id)
+                if after != proj {
+                    next = after
+                    changed = true
+                    label = "Delete zoom"
+                }
+            }
+            .Blur(id) => {
+                let kept: Vec<sf_core.BlurBlock> = []
+                for b in (proj.blurs ?? []) {
+                    if b.id != id {
+                        kept.push(b.clone())
+                    }
+                }
+                next.blurs = .Some(kept)
+                changed = true
+                label = "Delete blur"
+            }
+            .CameraFocus(id) => {
+                let kept: Vec<sf_core.CameraFocusSegment> = []
+                for seg in proj.camera_focus {
+                    if seg.id != id {
+                        kept.push(seg.clone())
+                    }
+                }
+                next.camera_focus = kept
+                changed = true
+                label = "Delete camera focus"
+            }
+            .Caption(id) => {
+                let after = sf_engine.editor.remove_caption(proj, id)
+                if after != proj {
+                    next = after
+                    changed = true
+                    label = "Delete caption"
+                }
+            }
+            .Keystroke(id) => {
+                let kept: Vec<sf_core.KeystrokeChip> = []
+                for k in (proj.keystrokes ?? []) {
+                    if k.id != id {
+                        kept.push(k.clone())
+                    }
+                }
+                next.keystrokes = .Some(kept)
+                changed = true
+                label = "Delete keystroke"
+            }
+            .Clip(id) => {
+                let after = sf_core.remove_clip(proj, id)
+                if after != proj {
+                    next = after
+                    changed = true
+                    label = "Delete clip"
+                }
+            }
+        },
+        .None => (),
+    }
+
+    if !changed {
+        if selected_clip is .Some(cid) {
+            let after = sf_core.remove_clip(proj, cid)
+            if after != proj {
+                next = after
+                changed = true
+                label = "Delete clip"
+            }
+        }
+    }
+
+    if changed {
+        a.context = .None
+        a.store.select_clip(.None)
+        let _ = commit_project_edit(mut a, label, next, now_ms)
+    }
+}
+
+// -- Selection & tabs --------------------------------------------------------------------------
+
+pub fn EditorApp.select_context(mut a: EditorApp, ctx: Option<ContextPanel>) {
+    a.context = ctx.clone()
+    match ctx {
+        .Some(panel) => match panel {
+            .Clip(id) => a.store.select_clip(.Some(id.clone())),
+            _ => a.store.select_clip(.None),
+        },
+        .None => a.store.select_clip(.None),
+    }
+}
+
+pub fn EditorApp.activate_left_tab(mut a: EditorApp, tab: LeftTab) {
+    a.context = .None
+    if a.left_tab == tab {
+        a.collapse_media = !a.collapse_media
+    } else {
+        a.left_tab = tab
+        a.collapse_media = false
+    }
+}
+
+// -- Add overlays & blocks at playhead ----------------------------------------------------------
+
+pub fn EditorApp.add_zoom_at_playhead(mut a: EditorApp) needs { std.sys.Clock } {
+    let proj = a.store.project_cloned()
+    let t = sf_core.clamp_f64(a.transport.time(), 0.0, a.transport.duration())
+    let id = fresh_seed_id("zoom", (proj.zooms ?? []).len())
+    let zoom = sf_engine.editor.create_zoom_segment(id, t, 4.0)
+    let next = sf_engine.editor.add_zoom(proj, zoom)
+    if commit_project_edit(mut a, "Add zoom", next, clock_ms()) {
+        a.context = .Some(.Zoom(id))
+    }
+}
+
+pub fn EditorApp.add_blur_at_playhead(mut a: EditorApp) needs { std.sys.Clock } {
+    let t = sf_core.clamp_f64(a.transport.time(), 0.0, a.transport.duration())
+    let id = fresh_seed_id("blur", (a.store.project().blurs ?? []).len())
+    let block = sf_core.BlurBlock {
+        id: id.clone(),
+        start: t,
+        duration: 3.0,
+        x: 0.5,
+        y: 0.5,
+        width: 0.28,
+        height: 0.22,
+        rotation: 0.0,
+        strength: 0.85,
+        feather: 0.12,
+        radius: .Some(0.22),
+        follow: sf_core.BlurFollowMode.Fixed,
+        fade: .None,
+        extra: Map.new(),
+    }
+    let next = a.store.project_cloned()
+    let list = next.blurs ?? []
+    list.push(block)
+    list.sort_by { (x: sf_core.BlurBlock, y: sf_core.BlurBlock) -> Ordering => sf_engine.autoedit.f64_cmp(x.start, y.start) }
+    next.blurs = .Some(list)
+    if commit_project_edit(mut a, "Add blur", next, clock_ms()) {
+        a.context = .Some(.Blur(id))
+    }
+}
+
+pub fn EditorApp.add_camera_focus_at_playhead(mut a: EditorApp) needs { std.sys.Clock } {
+    let t = sf_core.clamp_f64(a.transport.time(), 0.0, a.transport.duration())
+    let id = fresh_seed_id("camfocus", a.store.project().camera_focus.len())
+    let seg = sf_core.CameraFocusSegment {
+        id: id.clone(),
+        start: t,
+        end: t + sf_core.DEFAULT_CAMERA_FOCUS_DURATION,
+        transition_in: sf_core.DEFAULT_CAMERA_FOCUS_TRANSITION,
+        transition_out: sf_core.DEFAULT_CAMERA_FOCUS_TRANSITION,
+        extra: Map.new(),
+    }
+    let next = a.store.project_cloned()
+    next.camera_focus.push(seg)
+    next.camera_focus.sort_by { (x: sf_core.CameraFocusSegment, y: sf_core.CameraFocusSegment) -> Ordering => sf_engine.autoedit.f64_cmp(x.start, y.start) }
+    if commit_project_edit(mut a, "Add camera focus", next, clock_ms()) {
+        a.context = .Some(.CameraFocus(id))
+    }
+}
+
+pub fn EditorApp.add_caption_at_playhead(mut a: EditorApp) needs { std.sys.Clock } {
+    let t = sf_core.clamp_f64(a.transport.time(), 0.0, a.transport.duration())
+    let id = fresh_seed_id("caption", a.store.project().captions.len())
+    let cue = sf_engine.editor.create_caption(id, t, 2.0, "New caption")
+    cue.words = spread_words(cue.text, cue.start, cue.end)
+    let next = sf_engine.editor.add_caption(a.store.project(), cue)
+    if commit_project_edit(mut a, "Add caption", next, clock_ms()) {
+        a.context = .Some(.Caption(id))
+    }
+}
+
+pub fn EditorApp.add_keystroke_at_playhead(mut a: EditorApp) needs { std.sys.Clock } {
+    let t = sf_core.clamp_f64(a.transport.time(), 0.0, a.transport.duration())
+    let id = fresh_seed_id("key", (a.store.project().keystrokes ?? []).len())
+    let chip = sf_core.KeystrokeChip {
+        id: id.clone(),
+        start: t,
+        end: t + 1.2,
+        text: "Enter",
+        kind: sf_core.KeystrokeKind.Key,
+        keys: ["Enter"],
+        modifiers: sf_core.KeyModifiers.default(),
+        key_count: 1,
+        extra: Map.new(),
+    }
+    let next = a.store.project_cloned()
+    let list = next.keystrokes ?? []
+    list.push(chip)
+    list.sort_by { (x: sf_core.KeystrokeChip, y: sf_core.KeystrokeChip) -> Ordering => sf_engine.autoedit.f64_cmp(x.start, y.start) }
+    next.keystrokes = .Some(list)
+    let ks_style = next.keystroke_style ?? sf_core.KeystrokeOverlayStyle.default()
+    ks_style.enabled = true
+    next.keystroke_style = .Some(ks_style)
+    if commit_project_edit(mut a, "Add keystroke", next, clock_ms()) {
+        a.context = .Some(.Keystroke(id))
+    }
+}
+
+// -- Preview transform helpers -----------------------------------------------------------------
+
+pub fn EditorApp.preview_fill_selected(mut a: EditorApp) needs { std.sys.Clock } {
+    let .Some(cid) = a.store.selected_clip() else {
+        a.toast_info("No clip selected", "Select a clip on the timeline first.", clock_ms())
+        return
+    }
+    let proj = a.store.project_cloned()
+    let cw = proj.canvas.width.to_f64()
+    let ch = proj.canvas.height.to_f64()
+    let next = sf_core.set_clip_transform(proj, cid, sf_core.TransformPatch {
+        x: .Some(0.0),
+        y: .Some(0.0),
+        width: .Some(cw),
+        height: .Some(ch),
+        scale: .Some(1.0),
+        rotation: .None,
+        opacity: .None,
+        radius: .None,
+    })
+    let _ = commit_project_edit(mut a, "Fill canvas", next, clock_ms())
+}
+
+pub fn EditorApp.preview_center_selected(mut a: EditorApp) needs { std.sys.Clock } {
+    let .Some(cid) = a.store.selected_clip() else {
+        a.toast_info("No clip selected", "Select a clip on the timeline first.", clock_ms())
+        return
+    }
+    let proj = a.store.project_cloned()
+    let clip_opt = proj.find_clip(cid)
+    let .Some(clip) = clip_opt else { return }
+    let cw = proj.canvas.width.to_f64()
+    let ch = proj.canvas.height.to_f64()
+    let nx = (cw - clip.transform.width) * 0.5
+    let ny = (ch - clip.transform.height) * 0.5
+    let next = sf_core.set_clip_transform(proj, cid, sf_core.TransformPatch {
+        x: .Some(nx),
+        y: .Some(ny),
+        width: .None,
+        height: .None,
+        scale: .None,
+        rotation: .None,
+        opacity: .None,
+        radius: .None,
+    })
+    let _ = commit_project_edit(mut a, "Center clip", next, clock_ms())
+}
+
+// -- Live recording ----------------------------------------------------------------------------
+
+pub fn EditorApp.start_live_recording(mut a: EditorApp, now_ms: f64) needs { std.sys.Fs, std.sys.Clock, sf_io.CapRaw, sf_io.AudioRaw } {
+    if a.recorder_ui.recording || a.live_recorder.is_active() {
+        a.toast_info("Already recording", "Stop the current take first.", now_ms)
+        return
+    }
+    if !a.recorder_ui.want_screen && !a.recorder_ui.want_webcam && !a.recorder_ui.want_mic && !a.recorder_ui.want_sys {
+        a.toast_error("Nothing to record", "Enable screen, webcam, microphone, or system audio.", now_ms)
+        return
+    }
+    a.save_now()
+    let paths = bundle_paths_of(a)
+    let layout_ok = try {
+        paths.ensure_layout()?
+        true
+    } catch {
+        err => {
+            let _ = err
+            false
+        }
+    }
+    if !layout_ok {
+        a.toast_error("Recording failed", "Could not prepare the project media folder.", now_ms)
+        return
+    }
+    let rec_dir = std.path.join(a.app_data, "recordings")
+    let dir_ok = try {
+        sf_storage.ensure_dir(rec_dir)?
+        true
+    } catch {
+        err => {
+            let _ = err
+            false
+        }
+    }
+    if !dir_ok {
+        a.toast_error("Recording failed", "Could not create the recordings folder.", now_ms)
+        return
+    }
+    let stamp = (now_ms * 1000.0).to_u64() ^ std.sys.Clock.now()
+    let take_id = sf_core.fresh_id_from(stamp)
+    let take_dir = std.path.join(rec_dir, take_id)
+    let take_ok = try {
+        sf_storage.ensure_dir(take_dir)?
+        true
+    } catch {
+        err => {
+            let _ = err
+            false
+        }
+    }
+    if !take_ok {
+        a.toast_error("Recording failed", "Could not create a folder for this take.", now_ms)
+        return
+    }
+
+    let screen_out = std.path.join(take_dir, "screen.mp4")
+    let webcam_out = std.path.join(take_dir, "webcam.mp4")
+    let mic_out = std.path.join(take_dir, "mic.wav")
+    let sys_out = std.path.join(take_dir, "sys.wav")
+    let tel_out = std.path.join(take_dir, "telemetry.json")
+
+    let cfg = sf_io.capture.LiveRecorderConfig {
+        screen_out: screen_out.clone(),
+        webcam_out: webcam_out.clone(),
+        mic_out: mic_out.clone(),
+        sys_out: sys_out.clone(),
+        telemetry_out: tel_out.clone(),
+        fps: 30,
+        want_screen: a.recorder_ui.want_screen,
+        want_webcam: a.recorder_ui.want_webcam,
+        want_mic: a.recorder_ui.want_mic,
+        want_sys: a.recorder_ui.want_sys,
+    }
+
+    let rec_opt: Option<sf_io.capture.LiveRecorder> = try {
+        .Some(sf_io.capture.LiveRecorder.start(cfg)?)
+    } catch {
+        err => {
+            let msg = sf_io.capture.CaptureError.message(err)
+            a.toast_error("Recording failed to start", msg, now_ms)
+            .None
+        }
+    }
+    let .Some(rec) = rec_opt else { return }
+
+    a.audio_player.pause()
+    a.transport.pause()
+    a.live_recorder = rec
+    a.recorder_ui.screen_path = screen_out
+    a.recorder_ui.webcam_path = webcam_out
+    a.recorder_ui.mic_path = mic_out
+    a.recorder_ui.sys_path = sys_out
+    a.recorder_ui.telemetry_path = tel_out
+    a.recorder_ui.countdown_end_ms = 0.0
+    a.recorder_ui.recording = true
+    a.recorder_ui.paused = false
+    a.recorder_ui.setup_open = false
+    a.toast_info("Recording started", "Capture is running.", now_ms)
+}
+
+pub fn EditorApp.stop_live_recording(mut a: EditorApp, now_ms: f64) needs { std.sys.Fs, std.sys.Clock, sf_media.FfRaw, sf_io.CapRaw } {
+    if !a.recorder_ui.recording && !a.live_recorder.is_active() {
+        return
+    }
+    let take_secs = a.live_recorder.elapsed()
+    a.live_recorder.stop()
+    a.recorder_ui.recording = false
+    a.recorder_ui.paused = false
+    a.recorder_ui.countdown_end_ms = 0.0
+
+    let paths = bundle_paths_of(a)
+    let next = a.store.project_cloned()
+    let imported_clips: Vec<str> = []
+    let screen_asset_id: Option<str> = .None
+    let screen_clip_id: Option<str> = .None
+    let imported_count: u64 = 0
+
+    let sources: Vec<(str, sf_core.MediaKind, sf_core.ClipKind)> = [
+        (a.recorder_ui.screen_path.clone(), sf_core.MediaKind.Video, sf_core.ClipKind.Screen),
+        (a.recorder_ui.webcam_path.clone(), sf_core.MediaKind.Video, sf_core.ClipKind.Webcam),
+        (a.recorder_ui.mic_path.clone(), sf_core.MediaKind.Audio, sf_core.ClipKind.Audio),
+        (a.recorder_ui.sys_path.clone(), sf_core.MediaKind.Audio, sf_core.ClipKind.Audio),
+    ]
+
+    for entry in sources {
+        let path = entry.0
+        let mk = entry.1
+        let ck = entry.2
+        if path.is_empty() || !file_exists(path) {
+            continue
+        }
+        let aid = fresh_seed_id("rec-asset", imported_count)
+        let asset_opt = build_project_asset(paths, path, aid, .Some(mk), take_secs)
+        let .Some(asset) = asset_opt else { continue }
+        let asset_list = next.assets ?? []
+        asset_list.push(asset.clone())
+        next.assets = .Some(asset_list)
+
+        let dur_opt: Option<f64> = if asset.metadata.duration > 0.0 { .Some(asset.metadata.duration) } else { .None }
+        let pa = sf_engine.editor.PlacementAsset {
+            id: asset.id.clone(),
+            name: asset.name.clone(),
+            kind: asset.metadata.kind,
+            clip_kind: .Some(ck),
+            duration: dur_opt,
+            start_offset: 0.0,
+            width: if asset.metadata.width > 0 { .Some(asset.metadata.width) } else { .None },
+            height: if asset.metadata.height > 0 { .Some(asset.metadata.height) } else { .None },
+            volume: if ck == sf_core.ClipKind.Audio { .Some(1.0) } else { .None },
+        }
+        let opts = sf_engine.editor.PlacementOptions { at: 0.0, canvas: next.canvas, track_id: .None }
+        match place_asset(next, pa, opts) {
+            .Some((after, cid, _)) => {
+                next = after
+                imported_clips.push(cid.clone())
+                imported_count += 1
+                if ck == sf_core.ClipKind.Screen {
+                    screen_asset_id = .Some(asset.id.clone())
+                    screen_clip_id = .Some(cid)
+                }
+            }
+            .None => (),
+        }
+    }
+
+    let tel_track = load_recorded_telemetry(a.recorder_ui.telemetry_path, paths, screen_asset_id)
+    let zoom_added: u64 = 0
+    if a.recorder_ui.auto_zoom {
+        match tel_track {
+            .Some(track) => {
+                if screen_clip_id is .Some(cid) {
+                    let plan = sf_engine.autoedit.plan_auto_zoom(track, sf_engine.autoedit.AutoZoomOptions.default())
+                    let res_opt: Option<sf_engine.autoedit.AutoZoomApplyResult> = try {
+                        .Some(sf_engine.autoedit.apply_auto_zoom_with_options(next, cid, plan, sf_engine.autoedit.ApplyAutoZoomOptions.default())?)
+                    } catch {
+                        err => {
+                            let _ = err
+                            .None
+                        }
+                    }
+                    match res_opt {
+                        .Some(res) => {
+                            next = res.project
+                            zoom_added = res.added
+                        }
+                        .None => (),
+                    }
+                }
+            }
+            .None => (),
+        }
+    }
+
+    if imported_count > 0 {
+        next.updated_at = sf_storage.now_iso8601()
+        a.store.replace("Recording take", next)
+        if imported_clips.len() == 1 {
+            a.store.select_clip(.Some(imported_clips[0].clone()))
+        }
+        mark_dirty_edit(mut a, now_ms)
+        a.rebuild_media_bin()
+        if zoom_added > 0 {
+            a.toast_info("Recording added", "$imported_count source(s) on timeline · $zoom_added auto-zoom(s) added.", now_ms)
+        } else {
+            a.toast_info("Recording added", "$imported_count source(s) placed at 0:00.", now_ms)
+        }
+    } else {
+        a.toast_info("Recording finished", "No captured media files were produced.", now_ms)
+    }
+}
+
+priv fn load_recorded_telemetry(tel_path: str, paths: sf_storage.BundlePaths, screen_asset_id: Option<str>) -> Option<sf_core.TelemetryTrack> needs { std.sys.Fs } {
+    if tel_path.is_empty() || !file_exists(tel_path) {
+        return .None
+    }
+    let track_opt: Option<sf_core.TelemetryTrack> = try {
+        let text = sf_storage.read_text(tel_path)?
+        .Some(sf_storage.parse_telemetry_text(text)?)
+    } catch {
+        err => {
+            let _ = err
+            .None
+        }
+    }
+    let .Some(track) = track_opt else { return .None }
+    if screen_asset_id is .Some(aid) {
+        let saved = try {
+            sf_storage.save_telemetry(paths, aid, track)?
+        } catch {
+            err => {
+                let _ = err
+                ""
+            }
+        }
+        let _ = saved
+    }
+    .Some(track)
+}
+
+pub fn EditorApp.cancel_live_recording(mut a: EditorApp, now_ms: f64) needs { sf_io.CapRaw } {
+    a.recorder_ui.recording = false
+    a.recorder_ui.paused = false
+    a.recorder_ui.countdown_end_ms = 0.0
+    a.toast_info("Recording discarded", "Partial capture files were removed.", now_ms)
+}
+
+// -- Export ------------------------------------------------------------------------------------
+
+pub fn EditorApp.run_export_now(mut a: EditorApp, now_ms: f64) needs { std.sys.Fs, std.sys.Clock, sf_media.FfRaw, sf_render.GpuRaw } {
+    let proj = a.store.project_cloned()
+    let fmt_choice: sf_media.export.ExportFormat = match a.export_ui.format_idx {
+        1 => sf_media.export.ExportFormat.Webm,
+        2 => sf_media.export.ExportFormat.Gif,
+        _ => sf_media.export.ExportFormat.Mp4,
+    }
+    let preset_row = match a.export_ui.preset_idx {
+        1 => (sf_media.export.ExportPreset.P720, 1280u32, 720u32),
+        2 => (sf_media.export.ExportPreset.P4k, 3840u32, 2160u32),
+        3 => (sf_media.export.ExportPreset.Gif, 1280u32, 720u32),
+        _ => (sf_media.export.ExportPreset.P1080, 1920u32, 1080u32),
+    }
+    let preset = preset_row.0
+    let format = if preset == sf_media.export.ExportPreset.Gif { sf_media.export.ExportFormat.Gif } else { fmt_choice }
+    let fps = match a.export_ui.fps_idx {
+        1 => 60.0,
+        2 => 30.0,
+        3 => 24.0,
+        _ => if proj.canvas.fps > 0.0 { proj.canvas.fps } else { 60.0 },
+    }
+    let quality = match a.export_ui.quality_idx {
+        0 => "low",
+        1 => "medium",
+        3 => "lossless",
+        _ => "high",
+    }
+    let out_path = a.export_ui.output_path.trim()
+    if out_path.is_empty() {
+        a.export_ui.output_path = default_export_path(a.app_data, proj.name, format.extension())
+    } else {
+        a.export_ui.output_path = out_path.clone()
+    }
+    let opts = sf_app.ExportRunOptions {
+        output_path: a.export_ui.output_path.clone(),
+        format,
+        preset,
+        width: preset_row.1,
+        height: preset_row.2,
+        fps,
+        quality,
+        hw: "auto",
+        captions_srt: a.export_ui.captions_srt,
+        cache_bytes: 33_554_432,
+    }
+    a.export_ui.status_msg = "Exporting..."
+    let paths = bundle_paths_of(a)
+    let result: Option<sf_app.ExportRunStats> = try {
+        .Some(sf_app.export_project_to_file(proj, paths, opts)?)
+    } catch {
+        sf_app.BridgeError { message } => {
+            a.export_ui.status_msg = message.clone()
+            a.export_ui.last_ok = false
+            a.toast_error("Export failed", message, now_ms)
+            .None
+        }
+    }
+    match result {
+        .Some(stats) => {
+            a.export_ui.status_msg = "Exported ${stats.width}x${stats.height} (${stats.frames} frames) to ${stats.path}"
+            a.export_ui.last_out_path = stats.path.clone()
+            a.export_ui.last_ok = true
+            a.toast_info("Export complete", stats.path, now_ms)
+        }
+        .None => (),
+    }
+}
+
+// -- Teardown ----------------------------------------------------------------------------------
+
+pub fn EditorApp.destroy(mut a: EditorApp) needs { sf_io.AudioRaw, sf_io.CapRaw } {
+    a.audio_player.pause()
+    a.audio_player.destroy()
+    if a.recorder_ui.recording || a.live_recorder.is_active() {
+            a.recorder_ui.recording = false
+        a.recorder_ui.paused = false
+    }
+}
+
+test "ui state timecode formatting matches shell.rs HH:MM:SS:FF" {
+    assert format_timecode_hhmmssff(0.0, 60.0) == "00:00:00:00"
+    assert format_timecode_hhmmssff(3661.25, 60.0) == "01:01:01:15"
+    assert format_timecode_hhmmssff(-3.0, 30.0) == "00:00:00:00"
+    assert format_timecode_hhmmssff(59.999, 60.0) == "00:00:59:59"
+    assert format_timecode_hhmmssff(1.5, 0.0) == "00:00:01:30"
+}
+
+test "ui state editor actions, selection contexts, placement and toasts" {
+    provide { std.sys.Host, sf_io.AudioRaw, sf_io.CapRaw } {
+        let a = EditorApp.from_project(sf_core.create_demo_project(), "/tmp/ezdit-ui-state-unit")
+        assert a.media_w == 360.0
+        assert a.timeline_h == 304.0
+
+        a.activate_left_tab(.Effects)
+        assert a.left_tab == .Effects && !a.collapse_media && a.context.is_none()
+        a.activate_left_tab(.Effects)
+        assert a.collapse_media
+
+        a.add_zoom_at_playhead()
+        assert (a.store.project().zooms ?? []).len() == 1
+        a.add_blur_at_playhead()
+        assert (a.store.project().blurs ?? []).len() == 1
+        a.add_camera_focus_at_playhead()
+        assert a.store.project().camera_focus.len() == 1
+        a.add_caption_at_playhead()
+        assert a.store.project().captions.len() == 1
+        a.add_keystroke_at_playhead()
+        assert (a.store.project().keystrokes ?? []).len() == 1
+
+        // Context targets delete the selected non-clip overlay.
+        let last_key_id = match a.context {
+            .Some(ctx) => match ctx {
+                .Keystroke(kid) => kid,
+                _ => "",
+            },
+            .None => "",
+        }
+        assert !last_key_id.is_empty()
+        a.delete_selected()
+        assert (a.store.project().keystrokes ?? []).len() == 0
+
+        a.undo()
+        assert (a.store.project().keystrokes ?? []).len() == 1
+        a.redo()
+        assert (a.store.project().keystrokes ?? []).len() == 0
+
+        // Place a synthetic asset and exercise preview fill/center, split, and clip deletion.
+        let asset = sf_core.ProjectAsset {
+            id: "asset-unit",
+            name: "unit.mp4",
+            rel_path: .Some("media/asset-unit.mp4"),
+            abs_path: .None,
+            fingerprint: "",
+            metadata: sf_core.AssetMetadata {
+                kind: sf_core.MediaKind.Video,
+                duration: 10.0,
+                width: 1920,
+                height: 1080,
+                ..sf_core.AssetMetadata.default()
+            },
+            extra: Map.new(),
+        }
+        let p = a.store.project_cloned()
+        p.assets = .Some([asset])
+        let _ = a.store.replace("Seed asset", p)
+        a.place_bin_asset("asset-unit", 100.0)
+        let placed_id = a.store.selected_clip() ?? ""
+        assert !placed_id.is_empty()
+        a.preview_fill_selected()
+        match a.store.project().find_clip(placed_id) {
+            .Some(c) => assert c.transform.width == 1920.0 && c.transform.height == 1080.0,
+            .None => assert false,
+        }
+        a.seek(2.0)
+        a.split_at_playhead()
+        a.undo()
+        a.store.select_clip(.Some(placed_id.clone()))
+        a.select_context(.Some(.Clip(placed_id.clone())))
+        a.delete_selected()
+        assert a.store.project().find_clip(placed_id).is_none()
+
+        a.toasts = []
+        a.toast_info("Info", "detail", 1_000.0)
+        a.toast_error("Err", "bad", 1_000.0)
+        assert a.toasts.len() == 2
+        a.prune_toasts(6_000.0)
+        assert a.toasts.len() == 1
+        assert a.toasts[0].is_error
+        a.destroy()
+    }
+}

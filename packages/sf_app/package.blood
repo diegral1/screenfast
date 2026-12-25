@@ -12,15 +12,15 @@ Package {
         Dep { name: "sf_io", caps: [.Fs, .Net, .Process, .Clock, .Env, .Scheduler], allow_ffi: true }
     ]
     ffi: .Some { value: Ffi {
-        symbols: ["sf_win_*"]
+        symbols: ["sf_win_*", "sf_gfx_*"]
         linux: Link {
-            c_sources: ["c/sf_window.c"]
+            c_sources: ["c/sf_window.c", "c/sf_ui_gfx.c"]
             include_dirs: ["c"]
             c_flags: ["-std=c23", "-O3", "-I/usr/include/freetype2"]
-            libs: ["X11", "freetype", "m", "dl", "pthread"]
+            libs: ["X11", "Xext", "freetype", "m", "dl", "pthread"]
         }
         macos: Link {
-            c_sources: ["c/sf_window.c"]
+            c_sources: ["c/sf_window.c", "c/sf_ui_gfx.c"]
             include_dirs: ["c"]
             c_flags: ["-std=c23", "-O3"]
             libs: ["m"]

@@ -596,3 +596,125 @@ test "matte cache enforces preview and export byte budgets with LRU eviction" {
     let down = sf_io.ml.downsample_alpha([1.0f32; 16], 4, 4, 2)
     assert down.width == 2 && down.height == 2 && down.alpha.len() == 4 && down.alpha[0] == 255u8
 }
+
+// -- Background ALSA AudioPlayer & LiveRecorder tests -----------------------------------------
+
+test "audio player lifecycle, clip scheduling, seek, volume, and headless fallback" {
+    provide { AudioRaw } {
+        let p = sf_io.audio.AudioPlayer.new(48_000)
+        assert p.is_valid()
+        assert p.sample_rate() == 48_000
+        assert !p.is_playing()
+        assert std.f64.abs(p.position()) < 0.000001
+
+        // Build a short 440 Hz stereo sine wave clip (4800 frames = 0.1s).
+        let frames: u64 = 4_800
+        let pcm: Vec<f32> = Vec.with_capacity(frames * 2)
+        let two_pi: f64 = 6.283185307179586
+        for i in 0..frames {
+            let phase = two_pi * 440.0 * i.to_f64() / 48_000.0
+            let s = (std.f64.sin(phase) * 0.25).to_f32()
+            pcm.push(s)
+            pcm.push(s)
+        }
+
+        // Schedule clip and verify slot index.
+        let slot = p.add_clip(0.0, 0.1, 0.8f32, 0.01f32, 0.02f32, pcm.view_of())
+        assert slot == 0
+        // Invalid empty slice rejected.
+        assert p.add_clip(0.0, 0.1, 1.0f32, 0.0f32, 0.0f32, []) < 0
+
+        // Volume & seek before play.
+        p.set_volume(0.5f32)
+        p.seek(1.25)
+        assert std.f64.abs(p.position() - 1.25) < 0.000001
+
+        // Negative seek clamps to 0.
+        p.seek(-5.0)
+        assert std.f64.abs(p.position()) < 0.000001
+
+        // Play (uses ALSA if available, otherwise wall-clock fallback cleanly).
+        assert p.play(0.5) == 0
+        assert p.is_playing()
+        assert p.position() >= 0.499
+
+        p.seek(2.0)
+        assert std.f64.abs(p.position() - 2.0) < 0.5
+
+        p.pause()
+        assert !p.is_playing()
+
+        p.clear()
+        p.destroy()
+        assert !p.is_valid()
+        assert !p.is_playing()
+        assert p.play(0.0) < 0
+        // Double destroy is a safe no-op.
+        p.destroy()
+    }
+}
+
+test "live recorder guards, telemetry json output, pause, stop, and cancel" {
+    provide { CapRaw, std.sys.Host } {
+        // Idle handle guards.
+        let idle = sf_io.capture.LiveRecorder.idle()
+        assert !idle.is_active()
+        assert idle.elapsed() == 0.0
+        assert idle.pause(true) < 0
+        assert idle.stop() < 0
+        assert idle.cancel() < 0
+
+        // Start a telemetry-only session (no screen/cam/mic/sys FFmpeg children needed in CI).
+        let tel_path = "/tmp/sf_io_live_rec_test.json"
+        let cfg = sf_io.capture.LiveRecorderConfig {
+            screen_out: "",
+            webcam_out: "",
+            mic_out: "",
+            sys_out: "",
+            telemetry_out: tel_path.clone(),
+            fps: 30,
+            want_screen: false,
+            want_webcam: false,
+            want_mic: false,
+            want_sys: false,
+        }
+        let rec = sf_io.capture.LiveRecorder.start(cfg)?
+        assert rec.is_active()
+        assert rec.pause(true) == 0
+        let paused_el = rec.elapsed()
+        assert paused_el >= 0.0
+        assert rec.pause(false) == 0
+        assert rec.stop() == 0
+        assert !rec.is_active()
+        // Second stop is rejected cleanly because handle is invalidated.
+        assert rec.stop() < 0
+
+        // Verify telemetry JSON written atomically and decodes via sf_core.
+        let raw_json = std.sys.Fs.read_text(tel_path)?
+        let track = sf_core.decode_telemetry_track(raw_json)?
+        assert track.version == 1
+        assert track.width > 0 && track.height > 0
+        assert track.source == .Companion
+        std.sys.Fs.remove(tel_path)?
+
+        // Cancel removes partial telemetry file and invalidates handle.
+        let cancel_path = "/tmp/sf_io_live_rec_cancel.json"
+        let ccfg = sf_io.capture.LiveRecorderConfig {
+            screen_out: "",
+            webcam_out: "",
+            mic_out: "",
+            sys_out: "",
+            telemetry_out: cancel_path.clone(),
+            fps: 30,
+            want_screen: false,
+            want_webcam: false,
+            want_mic: false,
+            want_sys: false,
+        }
+        let crec = sf_io.capture.LiveRecorder.start(ccfg)?
+        assert crec.is_active()
+        assert crec.cancel() == 0
+        assert !crec.is_active()
+        assert !(std.sys.Fs.exists(cancel_path)?)
+    }
+}

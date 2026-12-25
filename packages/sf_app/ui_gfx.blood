@@ -1,0 +1,298 @@
+namespace sf_app.ui
+
+// -- Extended Native X11 Window Host FFI (keeps WinRaw in ui_shell.blood untouched) -----------
+
+pub extern service WinExRaw {
+    fn poll_event_ex(
+        handle: u64,
+        @ptr mut out_type: [i32],
+        @ptr mut out_a: [i32],
+        @ptr mut out_b: [i32],
+        @ptr mut out_c: [i32],
+        @ptr mut out_d: [i32],
+    ) -> i32 = "sf_win_poll_event_ex"
+    fn set_cursor(handle: u64, kind: i32) = "sf_win_set_cursor"
+    fn now_ms() -> f64 = "sf_win_now_ms"
+    fn sleep_ms(ms: u32) = "sf_win_sleep_ms"
+    fn file_dialog(
+        mode: i32,
+        title: std.ffi.CStr,
+        default_name: std.ffi.CStr,
+        mut out_path: [u8],
+    ) -> i32 = "sf_win_file_dialog"
+    fn open_path(path: std.ffi.CStr) -> i32 = "sf_win_open_path"
+}
+
+pub const EV_EX_NONE: i32 = 0
+pub const EV_EX_CLOSE: i32 = 1
+pub const EV_EX_RESIZE: i32 = 2
+pub const EV_EX_MOUSE_DOWN: i32 = 3
+pub const EV_EX_MOUSE_UP: i32 = 4
+pub const EV_EX_MOUSE_MOVE: i32 = 5
+pub const EV_EX_SCROLL: i32 = 6
+pub const EV_EX_KEY_DOWN: i32 = 7
+pub const EV_EX_KEY_UP: i32 = 8
+
+pub const CURSOR_DEFAULT: i32 = 0
+pub const CURSOR_POINTER: i32 = 1
+pub const CURSOR_EW_RESIZE: i32 = 2
+pub const CURSOR_NS_RESIZE: i32 = 3
+pub const CURSOR_MOVE: i32 = 4
+pub const CURSOR_TEXT: i32 = 5
+
+pub const DLG_OPEN_MEDIA: i32 = 0
+pub const DLG_SAVE_EXPORT: i32 = 1
+pub const DLG_SELECT_FOLDER: i32 = 2
+
+// -- FreeType2 + SVG + SDF 2D UI Graphics Engine FFI ------------------------------------------
+
+pub extern service GfxRaw {
+    fn create(w: u32, h: u32) -> u64 = "sf_gfx_create"
+    fn resize(handle: u64, w: u32, h: u32) -> i32 = "sf_gfx_resize"
+    fn destroy(handle: u64) = "sf_gfx_destroy"
+    fn clear(handle: u64, rgba: u32) = "sf_gfx_clear"
+    fn copy_rgba(handle: u64, mut out: [u8]) -> i32 = "sf_gfx_copy_rgba"
+    fn present_to_window(gfx_handle: u64, win_handle: u64) -> i32 = "sf_gfx_present_to_window"
+
+    fn push_clip(handle: u64, x: f32, y: f32, w: f32, h: f32) = "sf_gfx_push_clip"
+    fn pop_clip(handle: u64) = "sf_gfx_pop_clip"
+
+    fn fill_rect(handle: u64, x: f32, y: f32, w: f32, h: f32, radius: f32, rgba: u32) = "sf_gfx_fill_rect"
+    fn stroke_rect(
+        handle: u64,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radius: f32,
+        thickness: f32,
+        rgba: u32,
+    ) = "sf_gfx_stroke_rect"
+    fn fill_circle(handle: u64, cx: f32, cy: f32, r: f32, rgba: u32) = "sf_gfx_fill_circle"
+    fn line(handle: u64, x0: f32, y0: f32, x1: f32, y1: f32, thickness: f32, rgba: u32) = "sf_gfx_line"
+    fn shadow(handle: u64, x: f32, y: f32, w: f32, h: f32, radius: f32, blur: f32, rgba: u32) = "sf_gfx_shadow"
+    fn blit_rgba(
+        handle: u64,
+        dx: f32,
+        dy: f32,
+        dw: f32,
+        dh: f32,
+        src: [u8],
+        sw: u32,
+        sh: u32,
+        radius: f32,
+    ) = "sf_gfx_blit_rgba"
+
+    fn measure_text(
+        handle: u64,
+        utf8: std.ffi.CStr,
+        font_kind: i32,
+        size_px: f32,
+        weight: i32,
+    ) -> f32 = "sf_gfx_measure_text"
+    fn draw_text(
+        handle: u64,
+        utf8: std.ffi.CStr,
+        x: f32,
+        y: f32,
+        max_w: f32,
+        font_kind: i32,
+        size_px: f32,
+        weight: i32,
+        rgba: u32,
+        align: i32,
+    ) = "sf_gfx_draw_text"
+
+    fn draw_icon(handle: u64, icon_id: i32, x: f32, y: f32, size_px: f32, rgba: u32) = "sf_gfx_draw_icon"
+}
+
+pub const FONT_GEIST: i32 = 0
+pub const FONT_MONO: i32 = 1
+
+pub const WEIGHT_REGULAR: i32 = 400
+pub const WEIGHT_MEDIUM: i32 = 500
+pub const WEIGHT_SEMIBOLD: i32 = 600
+
+pub const ALIGN_LEFT: i32 = 0
+pub const ALIGN_CENTER: i32 = 1
+pub const ALIGN_RIGHT: i32 = 2
+
+// -- Safe Wrapper around GfxRaw Handle --------------------------------------------------------
+
+@derive(Copy)
+pub struct GfxCanvas {
+    pub handle: u64
+    pub width: u32
+    pub height: u32
+}
+
+pub fn gfx_create(w: u32, h: u32) -> GfxCanvas needs { GfxRaw } {
+    let cw = if w == 0 { 1u32 } else { w }
+    let ch = if h == 0 { 1u32 } else { h }
+    GfxCanvas {
+        handle: GfxRaw.create(cw, ch)
+        width: cw
+        height: ch
+    }
+}
+
+pub fn gfx_is_valid(c: GfxCanvas) -> bool {
+    c.handle != 0
+}
+
+pub fn gfx_resize(mut c: GfxCanvas, w: u32, h: u32) -> bool needs { GfxRaw } {
+    if c.handle == 0 || w == 0 || h == 0 {
+        return false
+    }
+    let ok = GfxRaw.resize(c.handle, w, h) != 0
+    if ok {
+        c.width = w
+        c.height = h
+    }
+    ok
+}
+
+pub fn gfx_destroy(mut c: GfxCanvas) needs { GfxRaw } {
+    if c.handle != 0 {
+        GfxRaw.destroy(c.handle)
+        c.handle = 0
+    }
+}
+
+pub fn gfx_clear(c: GfxCanvas, rgba: u32) needs { GfxRaw } {
+    if c.handle != 0 {
+        GfxRaw.clear(c.handle, rgba)
+    }
+}
+
+pub fn gfx_copy_rgba(c: GfxCanvas, mut out: [u8]) -> bool needs { GfxRaw } {
+    if c.handle == 0 {
+        return false
+    }
+    GfxRaw.copy_rgba(c.handle, mut out) != 0
+}
+
+pub fn gfx_to_rgba_vec(c: GfxCanvas) -> Vec<u8> needs { GfxRaw } {
+    let need = c.width.to_u64() * c.height.to_u64() * 4
+    let out = Vec.with_capacity(need)
+    for _ in 0..need {
+        out.push(0u8)
+    }
+    let _ = gfx_copy_rgba(c, mut out.view_of_mut())
+    out
+}
+
+pub fn gfx_present_to_window(c: GfxCanvas, win_handle: u64) -> bool needs { GfxRaw } {
+    if c.handle == 0 || win_handle == 0 {
+        return false
+    }
+    GfxRaw.present_to_window(c.handle, win_handle) != 0
+}
+
+pub fn gfx_push_clip(c: GfxCanvas, x: f32, y: f32, w: f32, h: f32) needs { GfxRaw } {
+    if c.handle != 0 {
+        GfxRaw.push_clip(c.handle, x, y, w, h)
+    }
+}
+
+pub fn gfx_pop_clip(c: GfxCanvas) needs { GfxRaw } {
+    if c.handle != 0 {
+        GfxRaw.pop_clip(c.handle)
+    }
+}
+
+pub fn gfx_fill_rect(c: GfxCanvas, x: f32, y: f32, w: f32, h: f32, radius: f32, rgba: u32) needs { GfxRaw } {
+    if c.handle != 0 {
+        GfxRaw.fill_rect(c.handle, x, y, w, h, radius, rgba)
+    }
+}
+
+pub fn gfx_stroke_rect(
+    c: GfxCanvas,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    radius: f32,
+    thickness: f32,
+    rgba: u32,
+) needs { GfxRaw } {
+    if c.handle != 0 {
+        GfxRaw.stroke_rect(c.handle, x, y, w, h, radius, thickness, rgba)
+    }
+}
+
+pub fn gfx_fill_circle(c: GfxCanvas, cx: f32, cy: f32, r: f32, rgba: u32) needs { GfxRaw } {
+    if c.handle != 0 {
+        GfxRaw.fill_circle(c.handle, cx, cy, r, rgba)
+    }
+}
+
+pub fn gfx_line(c: GfxCanvas, x0: f32, y0: f32, x1: f32, y1: f32, thickness: f32, rgba: u32) needs { GfxRaw } {
+    if c.handle != 0 {
+        GfxRaw.line(c.handle, x0, y0, x1, y1, thickness, rgba)
+    }
+}
+
+pub fn gfx_shadow(c: GfxCanvas, x: f32, y: f32, w: f32, h: f32, radius: f32, blur: f32, rgba: u32) needs { GfxRaw } {
+    if c.handle != 0 {
+        GfxRaw.shadow(c.handle, x, y, w, h, radius, blur, rgba)
+    }
+}
+
+pub fn gfx_blit_rgba(
+    c: GfxCanvas,
+    dx: f32,
+    dy: f32,
+    dw: f32,
+    dh: f32,
+    src: [u8],
+    sw: u32,
+    sh: u32,
+    radius: f32,
+) needs { GfxRaw } {
+    if c.handle != 0 {
+        GfxRaw.blit_rgba(c.handle, dx, dy, dw, dh, src, sw, sh, radius)
+    }
+}
+
+pub fn gfx_measure_text(c: GfxCanvas, text: str, font_kind: i32, size_px: f32, weight: i32) -> f32 needs { GfxRaw } {
+    if c.handle == 0 || text.is_empty() {
+        return 0.0f32
+    }
+    provide { std.mem.Arena } {
+        let cs = std.ffi.CStr.from_str(text) catch {
+            std.Malformed { .. } => return 0.0f32,
+        }
+        GfxRaw.measure_text(c.handle, cs, font_kind, size_px, weight)
+    }
+}
+
+pub fn gfx_draw_text(
+    c: GfxCanvas,
+    text: str,
+    x: f32,
+    y: f32,
+    max_w: f32,
+    font_kind: i32,
+    size_px: f32,
+    weight: i32,
+    rgba: u32,
+    align: i32,
+) needs { GfxRaw } {
+    if c.handle == 0 || text.is_empty() {
+        return
+    }
+    provide { std.mem.Arena } {
+        let cs = std.ffi.CStr.from_str(text) catch {
+            std.Malformed { .. } => return,
+        }
+        GfxRaw.draw_text(c.handle, cs, x, y, max_w, font_kind, size_px, weight, rgba, align)
+    }
+}
+
+pub fn gfx_draw_icon(c: GfxCanvas, icon_id: i32, x: f32, y: f32, size_px: f32, rgba: u32) needs { GfxRaw } {
+    if c.handle != 0 {
+        GfxRaw.draw_icon(c.handle, icon_id, x, y, size_px, rgba)
+    }
+}

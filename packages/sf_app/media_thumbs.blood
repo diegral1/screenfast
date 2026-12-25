@@ -1,0 +1,383 @@
+namespace sf_app.ui
+
+/// Downscaled RGBA8 thumbnail for media-bin cards and background pickers.
+pub struct ThumbRgba {
+    pub width: u32
+    pub height: u32
+    pub pixels: Vec<u8>
+}
+
+/// One curated studio background entry (gradient, animated shader, or bundled wallpaper/loop).
+pub struct BgPresetItem {
+    pub id: str
+    pub label: str
+    pub kind: str
+    pub from_hex: str
+    pub to_hex: str
+    pub angle: f64
+    pub shader_preset: str
+    pub asset_rel: str
+}
+
+priv fn is_still_image_path(path: str, meta: sf_media.MediaMeta) -> bool {
+    if meta.duration <= 0.0 || !meta.duration.is_finite() {
+        return true
+    }
+    path.ends_with(".png")
+        || path.ends_with(".jpg")
+        || path.ends_with(".jpeg")
+        || path.ends_with(".webp")
+        || path.ends_with(".bmp")
+        || path.ends_with(".tif")
+        || path.ends_with(".tiff")
+}
+
+priv fn clamp_channel(v: f64) -> u8 {
+    let r = v.round()
+    if r <= 0.0 {
+        0u8
+    } else if r >= 255.0 {
+        255u8
+    } else {
+        r.to_u64().to_u8()
+    }
+}
+
+/// Bilinear downscale (never upscales beyond 1:1) preserving aspect ratio inside `max_w x max_h`.
+priv fn shrink_rgba_bilinear(
+    pixels: [u8],
+    src_w: u32,
+    src_h: u32,
+    max_w: u32,
+    max_h: u32,
+) -> ThumbRgba {
+    let sw = src_w.to_u64()
+    let sh = src_h.to_u64()
+    let sx_max = max_w.to_f64() / src_w.to_f64()
+    let sy_max = max_h.to_f64() / src_h.to_f64()
+    let scale = if sx_max < sy_max { sx_max } else { sy_max }
+    let scale = if scale > 1.0 { 1.0 } else { scale }
+
+    let w_calc = (src_w.to_f64() * scale).round()
+    let h_calc = (src_h.to_f64() * scale).round()
+    let w_f: f64 = if w_calc < 1.0 { 1.0 } else if w_calc > max_w.to_f64() { max_w.to_f64() } else { w_calc }
+    let h_f: f64 = if h_calc < 1.0 { 1.0 } else if h_calc > max_h.to_f64() { max_h.to_f64() } else { h_calc }
+    let out_w = w_f.to_u64()
+    let out_h = h_f.to_u64()
+
+    let out = Vec.filled<u8>(out_w * out_h * 4, 0)
+    let max_x = (sw - 1).to_f64()
+    let max_y = (sh - 1).to_f64()
+
+    for y in 0..out_h {
+        let src_y = ((y.to_f64() + 0.5) * sh.to_f64() / out_h.to_f64()) - 0.5
+        let cy = if src_y < 0.0 { 0.0 } else if src_y > max_y { max_y } else { src_y }
+        let y0 = cy.floor().to_u64()
+        let y1 = if y0 + 1 < sh { y0 + 1 } else { y0 }
+        let fy = cy - y0.to_f64()
+
+        for x in 0..out_w {
+            let src_x = ((x.to_f64() + 0.5) * sw.to_f64() / out_w.to_f64()) - 0.5
+            let cx = if src_x < 0.0 { 0.0 } else if src_x > max_x { max_x } else { src_x }
+            let x0 = cx.floor().to_u64()
+            let x1 = if x0 + 1 < sw { x0 + 1 } else { x0 }
+            let fx = cx - x0.to_f64()
+
+            let i00 = ((y0 * sw) + x0) * 4
+            let i10 = ((y0 * sw) + x1) * 4
+            let i01 = ((y1 * sw) + x0) * 4
+            let i11 = ((y1 * sw) + x1) * 4
+            let w00 = (1.0 - fx) * (1.0 - fy)
+            let w10 = fx * (1.0 - fy)
+            let w01 = (1.0 - fx) * fy
+            let w11 = fx * fy
+
+            let dst = ((y * out_w) + x) * 4
+            for c in 0..4u64 {
+                let v = pixels[i00 + c].to_f64() * w00
+                    + pixels[i10 + c].to_f64() * w10
+                    + pixels[i01 + c].to_f64() * w01
+                    + pixels[i11 + c].to_f64() * w11
+                out[dst + c] = clamp_channel(v)
+            }
+        }
+    }
+
+    ThumbRgba {
+        width: out_w.to_u32()
+        height: out_h.to_u32()
+        pixels: out
+    }
+}
+
+/// Probes `path` with `sf_media.MediaEngine`, decodes a frame near `min(0.5, duration * 0.2)`
+/// (`0.0` for still images), and bilinearly downscales to fit `max_w x max_h`.
+pub fn decode_media_thumb(
+    path: str,
+    max_w: u32,
+    max_h: u32,
+) -> Option<ThumbRgba> needs { std.sys.Clock, sf_media.FfRaw } {
+    if path.is_empty() || max_w == 0 || max_h == 0 {
+        return .None
+    }
+    let engine = sf_media.MediaEngine.with_cache_bytes(64 * 1024 * 1024)
+    defer engine.close()
+
+    let imported: Option<(u64, sf_media.MediaMeta)> = try {
+        .Some(engine.import(path)?)
+    } catch {
+        err => {
+            let _ = err
+            .None
+        }
+    }
+    let .Some((asset, meta)) = imported else { return .None }
+    if !meta.has_video || meta.width == 0 || meta.height == 0 {
+        return .None
+    }
+
+    let time_s = if is_still_image_path(path, meta) || meta.duration <= 0.0 {
+        0.0
+    } else {
+        let t = meta.duration * 0.2
+        if t < 0.5 { t } else { 0.5 }
+    }
+
+    let decoded: Option<sf_media.FrameBuffer> = try {
+        .Some(engine.decode_frame(asset, time_s)?)
+    } catch {
+        err => {
+            let _ = err
+            .None
+        }
+    }
+    if decoded is .None && time_s > 0.0 {
+        decoded = try {
+            .Some(engine.decode_frame(asset, 0.0)?)
+        } catch {
+            err => {
+                let _ = err
+                .None
+            }
+        }
+    }
+
+    match decoded {
+        .Some(frame) => {
+            let expected = frame.width.to_u64() * frame.height.to_u64() * 4
+            if frame.width == 0 || frame.height == 0 || frame.pixels.len() < expected {
+                return .None
+            }
+            .Some(shrink_rgba_bilinear(frame.pixels.view_of(), frame.width, frame.height, max_w, max_h))
+        }
+        .None => .None,
+    }
+}
+
+/// Decodes audio PCM across `0..duration_s` and returns `buckets` peak magnitudes
+/// normalized to `[0.0, 1.0]` (loudest bucket maps to `1.0`; silence maps to all zeros).
+pub fn extract_waveform_peaks(
+    path: str,
+    duration_s: f64,
+    buckets: u64,
+) -> Vec<f32> needs { std.sys.Clock, sf_media.FfRaw } {
+    if buckets == 0 {
+        return Vec.new()
+    }
+    let out = Vec.filled<f32>(buckets, 0.0)
+    if path.is_empty() {
+        return out
+    }
+
+    let engine = sf_media.MediaEngine.with_cache_bytes(1024 * 1024)
+    defer engine.close()
+
+    let imported: Option<(u64, sf_media.MediaMeta)> = try {
+        .Some(engine.import(path)?)
+    } catch {
+        err => {
+            let _ = err
+            .None
+        }
+    }
+    let .Some((asset, meta)) = imported else { return out }
+    if !meta.has_audio {
+        return out
+    }
+
+    let span = if duration_s.is_finite() && duration_s > 0.0 {
+        duration_s
+    } else {
+        meta.duration
+    }
+    if !span.is_finite() || span <= 0.0 {
+        return out
+    }
+
+    let decoded: Option<sf_media.AudioBuffer> = try {
+        .Some(engine.decode_audio(asset, 0.0, span, 48_000)?)
+    } catch {
+        err => {
+            let _ = err
+            .None
+        }
+    }
+    match decoded {
+        .Some(buf) => {
+            let ch = if buf.channels == 0 { 1 } else { buf.channels.to_u64() }
+            let frames = buf.samples.len() / ch
+            if frames == 0 {
+                return out
+            }
+            let peaks = Vec.filled<f32>(buckets, 0.0)
+            for f in 0..frames {
+                let b = (f * buckets) / frames
+                let idx = if b >= buckets { buckets - 1 } else { b }
+                let base = f * ch
+                let peak: f32 = 0.0
+                for c in 0..ch {
+                    let s = buf.samples[base + c]
+                    let mag = if s < 0.0 { -s } else { s }
+                    if mag > peak {
+                        peak = mag
+                    }
+                }
+                if peak > peaks[idx] {
+                    peaks[idx] = peak
+                }
+            }
+            let global_max: f32 = 0.0
+            for i in 0..buckets {
+                if peaks[i] > global_max {
+                    global_max = peaks[i]
+                }
+            }
+            if global_max > 0.0 {
+                for i in 0..buckets {
+                    let norm = (peaks[i] / global_max).to_f64()
+                    let clamped = if norm < 0.0 { 0.0 } else if norm > 1.0 { 1.0 } else { norm }
+                    out[i] = clamped.to_f32()
+                }
+            }
+            out
+        }
+        .None => out,
+    }
+}
+
+// -- Curated Studio Backgrounds Catalog -------------------------------------------------------
+// Mirrors v0.5.0 `BACKGROUND_PRESETS` and `BUNDLED_BACKGROUND_IMAGES` / `_VIDEOS`.
+
+priv fn bg_item(
+    id: str,
+    label: str,
+    kind: str,
+    from_hex: str,
+    to_hex: str,
+    angle: f64,
+    shader_preset: str,
+    asset_rel: str,
+) -> BgPresetItem {
+    BgPresetItem {
+        id: id.clone()
+        label: label.clone()
+        kind: kind.clone()
+        from_hex: from_hex.clone()
+        to_hex: to_hex.clone()
+        angle: angle
+        shader_preset: shader_preset.clone()
+        asset_rel: asset_rel.clone()
+    }
+}
+
+pub fn curated_gradients() -> Vec<BgPresetItem> {
+    [
+        bg_item("sage", "Sage", "gradient", "#0e2a24", "#070b12", 135.0, "", ""),
+        bg_item("aurora-veil", "Aurora Veil", "gradient", "#083344", "#7c3aed", 120.0, "aurora", ""),
+        bg_item("sunset-coral", "Sunset Coral", "gradient", "#831843", "#f97316", 135.0, "sunset", ""),
+        bg_item("electric-cobalt", "Electric Cobalt", "gradient", "#172554", "#06b6d4", 145.0, "waves", ""),
+        bg_item("obsidian-ember", "Obsidian Ember", "gradient", "#292524", "#b45309", 150.0, "plasma", ""),
+        bg_item("emerald-mesh", "Emerald Mesh", "gradient", "#022c22", "#10b981", 135.0, "mesh", ""),
+        bg_item("orchid-silk", "Orchid Silk", "gradient", "#3b0764", "#db2777", 120.0, "silk", ""),
+        bg_item("midnight", "Midnight", "gradient", "#0b1e3a", "#1e3a8a", 160.0, "", ""),
+        bg_item("graphite", "Graphite", "gradient", "#111827", "#374151", 135.0, "", ""),
+    ]
+}
+
+pub fn curated_shaders() -> Vec<BgPresetItem> {
+    [
+        bg_item("aurora", "Aurora", "shader", "#083344", "#7c3aed", 120.0, "aurora", ""),
+        bg_item("mesh", "Mesh", "shader", "#022c22", "#10b981", 135.0, "mesh", ""),
+        bg_item("waves", "Waves", "shader", "#172554", "#06b6d4", 145.0, "waves", ""),
+        bg_item("plasma", "Plasma", "shader", "#292524", "#b45309", 150.0, "plasma", ""),
+        bg_item("sunset", "Sunset", "shader", "#831843", "#f97316", 135.0, "sunset", ""),
+        bg_item("silk", "Silk", "shader", "#3b0764", "#db2777", 120.0, "silk", ""),
+    ]
+}
+
+pub fn curated_wallpapers() -> Vec<BgPresetItem> {
+    [
+        bg_item("bg-img-sonoma-mesh", "Sonoma Mesh", "image", "#c026d3", "#f97316", 135.0, "", "assets/backgrounds/images/sonoma-mesh.webp"),
+        bg_item("bg-img-sequoia-aurora", "Sequoia Aurora", "image", "#0f766e", "#34d399", 135.0, "", "assets/backgrounds/images/sequoia-aurora.webp"),
+        bg_item("bg-img-liquid-silk", "Liquid Silk", "image", "#6d28d9", "#db2777", 135.0, "", "assets/backgrounds/images/liquid-silk.webp"),
+        bg_item("bg-img-obsidian-aurora", "Obsidian Aurora", "image", "#134e4a", "#312e81", 135.0, "", "assets/backgrounds/images/obsidian-aurora.webp"),
+        bg_item("bg-img-sunset-abstract", "Sunset Abstract", "image", "#be185d", "#f59e0b", 135.0, "", "assets/backgrounds/images/sunset-abstract.webp"),
+        bg_item("bg-img-frosted-studio", "Frosted Studio", "image", "#f9a8d4", "#a5b4fc", 135.0, "", "assets/backgrounds/images/frosted-studio.webp"),
+        bg_item("bg-img-midnight-studio", "Midnight Studio", "image", "#1d4ed8", "#0b1526", 135.0, "", "assets/backgrounds/images/midnight-studio.webp"),
+        bg_item("bg-img-slate-studio", "Slate Studio", "image", "#475569", "#1e1b4b", 135.0, "", "assets/backgrounds/images/slate-studio.webp"),
+        bg_item("bg-vid-aurora-flow", "Aurora Flow", "video", "#0f766e", "#a78bfa", 135.0, "", "assets/backgrounds/videos/aurora-flow.mp4"),
+        bg_item("bg-vid-mesh-drift", "Mesh Drift", "video", "#7c3aed", "#f97316", 135.0, "", "assets/backgrounds/videos/mesh-drift.mp4"),
+        bg_item("bg-vid-silk-waves", "Silk Waves", "video", "#6d28d9", "#2563eb", 135.0, "", "assets/backgrounds/videos/silk-waves.mp4"),
+        bg_item("bg-vid-sunset-glow", "Sunset Glow", "video", "#e11d63", "#f59e0b", 135.0, "", "assets/backgrounds/videos/sunset-glow.mp4"),
+    ]
+}
+
+priv fn file_exists_quiet(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
+}
+
+/// Resolves a bundled asset relative path against CWD, `~/.local/share/ezdit`, XDG data dir,
+/// and executable-relative locations. Returns the first path that exists on disk.
+pub fn resolve_bundled_asset(rel_path: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    if rel_path.is_empty() {
+        return .None
+    }
+    let candidates: Vec<str> = []
+    candidates.push(rel_path.clone())
+
+    if std.sys.Env.var("XDG_DATA_HOME") is .Some(xdg) {
+        if !xdg.is_empty() {
+            candidates.push(std.path.join(std.path.join(xdg, "ezdit"), rel_path))
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.is_empty() {
+            let base = std.path.join(std.path.join(home, ".local"), "share")
+            candidates.push(std.path.join(std.path.join(base, "ezdit"), rel_path))
+        }
+    }
+
+    let args = std.os.args()
+    if args.len() > 0 {
+        let exe_dir = std.path.parent(args[0]) ?? ""
+        if !exe_dir.is_empty() {
+            candidates.push(std.path.join(exe_dir, rel_path))
+            let parent1 = std.path.parent(exe_dir) ?? ""
+            if !parent1.is_empty() {
+                candidates.push(std.path.join(parent1, rel_path))
+                candidates.push(std.path.join(std.path.join(parent1, "share"), std.path.join("ezdit", rel_path)))
+                let parent2 = std.path.parent(parent1) ?? ""
+                if !parent2.is_empty() {
+                    candidates.push(std.path.join(std.path.join(parent2, "share"), std.path.join("ezdit", rel_path)))
+                }
+            }
+        }
+    }
+
+    for c in move candidates {
+        if file_exists_quiet(c) {
+            return .Some(c)
+        }
+    }
+    .None
+}

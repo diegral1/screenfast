@@ -1,0 +1,2710 @@
+namespace sf_app.ui
+
+// -- Left Icon Rail, Media Library Panel, Inspector Tabs & Context Panels -----------------------
+
+priv const ULP_Z_CONTENT: i32 = 10
+priv const ULP_Z_HEADER: i32 = 20
+priv const ULP_Z_SPLITTER: i32 = 30
+
+priv fn uilp_clamp01(f: f32) -> f32 {
+    if f < 0.0 { 0.0 } else if f > 1.0 { 1.0 } else { f }
+}
+
+priv fn uilp_frac(v: f64, lo: f64, hi: f64) -> f32 {
+    if hi <= lo { return 0.0 }
+    uilp_clamp01(((v - lo) / (hi - lo)).to_f32())
+}
+
+priv fn uilp_map(frac: f32, lo: f64, hi: f64) -> f64 {
+    lo + uilp_clamp01(frac).to_f64() * (hi - lo)
+}
+
+priv fn uilp_fmt1(v: f64) -> str {
+    std.text.fmt_f64_fixed(v, 1)
+}
+
+priv fn uilp_fmt2(v: f64) -> str {
+    std.text.fmt_f64_fixed(v, 2)
+}
+
+priv fn uilp_fmt_int(v: f64) -> str {
+    std.text.fmt_f64_fixed(v, 0)
+}
+
+priv fn uilp_pct(v: f64) -> str {
+    "${uilp_fmt_int(v * 100.0)}%"
+}
+
+priv fn uilp_pad2(n: u64) -> str {
+    if n < 10 { "0${n}" } else { "${n}" }
+}
+
+priv fn uilp_mmss(sec: f64) -> str {
+    let safe = if sec.is_finite() && sec > 0.0 { sec } else { 0.0 }
+    let whole = safe.floor().to_u64()
+    "${whole / 60}:${uilp_pad2(whole % 60)}"
+}
+
+priv fn uilp_hex_nibble(b: u8) -> u32 {
+    let b0: u8 = '0'
+    let b9: u8 = '9'
+    let ba: u8 = 'a'
+    let bf: u8 = 'f'
+    let bA: u8 = 'A'
+    let bF: u8 = 'F'
+    if b >= b0 && b <= b9 {
+        b.to_u32() - b0.to_u32()
+    } else if b >= ba && b <= bf {
+        b.to_u32() - ba.to_u32() + 10
+    } else if b >= bA && b <= bF {
+        b.to_u32() - bA.to_u32() + 10
+    } else {
+        0
+    }
+}
+
+/// Converts `#RRGGBB` / `RRGGBB` into packed `0xRRGGBBFF` for the raster engine.
+priv fn uilp_hex_rgba(hex: str) -> u32 {
+    let s = hex.trim()
+    let h = if s.starts_with("#") { s[1..s.len()].clone() } else { s.clone() }
+    if h.len() < 6 {
+        return PAL_RAISED
+    }
+    let r = uilp_hex_nibble(h.byte(0)) * 16 + uilp_hex_nibble(h.byte(1))
+    let g = uilp_hex_nibble(h.byte(2)) * 16 + uilp_hex_nibble(h.byte(3))
+    let b = uilp_hex_nibble(h.byte(4)) * 16 + uilp_hex_nibble(h.byte(5))
+    (r << 24) | (g << 16) | (b << 8) | 0xFFu32
+}
+
+priv fn uilp_kind_icon(kind: sf_core.MediaKind) -> i32 {
+    match kind {
+        .Video => ICON_FILM,
+        .Image => ICON_IMAGE,
+        .Audio => ICON_MUSIC,
+    }
+}
+
+priv fn uilp_kind_label(kind: sf_core.MediaKind) -> str {
+    match kind {
+        .Video => "Video",
+        .Image => "Image",
+        .Audio => "Audio",
+    }
+}
+
+priv fn uilp_tab_key(tab: LeftTab) -> str {
+    match tab {
+        .Media => "media",
+        .Canvas => "canvas",
+        .Effects => "effects",
+        .Cursor => "cursor",
+        .Audio => "audio",
+        .Text => "text",
+    }
+}
+
+priv fn uilp_tab_label(tab: LeftTab) -> str {
+    match tab {
+        .Media => "Media",
+        .Canvas => "Canvas",
+        .Effects => "Effects",
+        .Cursor => "Cursor",
+        .Audio => "Audio",
+        .Text => "Text",
+    }
+}
+
+priv fn uilp_tab_title(tab: LeftTab) -> str {
+    match tab {
+        .Media => "MEDIA",
+        .Canvas => "CANVAS & BACKGROUND",
+        .Effects => "EFFECTS",
+        .Cursor => "CURSOR",
+        .Audio => "AUDIO",
+        .Text => "TEXT & CAPTIONS",
+    }
+}
+
+priv fn uilp_tab_icon(tab: LeftTab) -> i32 {
+    match tab {
+        .Media => ICON_FOLDER_OPEN,
+        .Canvas => ICON_MONITOR,
+        .Effects => ICON_SPARKLES,
+        .Cursor => ICON_MOUSE_POINTER_2,
+        .Audio => ICON_VOLUME_2,
+        .Text => ICON_CAPTIONS,
+    }
+}
+
+priv fn uilp_in_view(ly: f32, lh: f32, vy: f32, vh: f32) -> bool {
+    ly + lh > vy && ly < vy + vh && lh > 0.0
+}
+
+priv fn uilp_after(hit_id: str, prefix: str) -> str {
+    if hit_id.starts_with(prefix) {
+        return hit_id[prefix.len()..hit_id.len()].clone()
+    }
+    ""
+}
+
+// -- Pure model lookups & dirty tracking --------------------------------------------------------
+
+/// Returns `(tag, owned_id, badge_label)` for live-or-dead `ctx` (`tag == ""` when None).
+priv fn uilp_context_info(app: EditorApp) -> (str, str, str) {
+    match app.context {
+        .Some(c) => match c {
+            .Clip(id) => ("clip", id.clone(), "CLIP"),
+            .Zoom(id) => ("zoom", id.clone(), "ZOOM"),
+            .Blur(id) => ("blur", id.clone(), "BLUR"),
+            .CameraFocus(id) => ("camera", id.clone(), "CAMERA"),
+            .Caption(id) => ("caption", id.clone(), "CAPTION"),
+            .Keystroke(id) => ("key", id.clone(), "KEYSTROKE"),
+        },
+        .None => ("", "", ""),
+    }
+}
+
+priv fn uilp_context_live(p: sf_core.Project, tag: str, id: str) -> bool {
+    if tag == "clip" { return p.find_clip(id).is_some() }
+    if tag == "zoom" { return uilp_find_zoom(p, id).is_some() }
+    if tag == "blur" { return uilp_find_blur(p, id).is_some() }
+    if tag == "camera" { return uilp_find_cam(p, id).is_some() }
+    if tag == "caption" { return uilp_find_caption(p, id).is_some() }
+    if tag == "key" { return uilp_find_key(p, id).is_some() }
+    false
+}
+
+priv fn uilp_find_zoom(p: sf_core.Project, id: str) -> Option<sf_core.ZoomSegment> {
+    for z in (p.zooms ?? []) {
+        if z.id == id {
+            return .Some(z.clone())
+        }
+    }
+    .None
+}
+
+priv fn uilp_find_blur(p: sf_core.Project, id: str) -> Option<sf_core.BlurBlock> {
+    for b in (p.blurs ?? []) {
+        if b.id == id {
+            return .Some(b.clone())
+        }
+    }
+    .None
+}
+
+priv fn uilp_find_cam(p: sf_core.Project, id: str) -> Option<sf_core.CameraFocusSegment> {
+    for s in p.camera_focus {
+        if s.id == id {
+            return .Some(s.clone())
+        }
+    }
+    .None
+}
+
+priv fn uilp_find_caption(p: sf_core.Project, id: str) -> Option<sf_core.Caption> {
+    for c in p.captions {
+        if c.id == id {
+            return .Some(c.clone())
+        }
+    }
+    .None
+}
+
+priv fn uilp_find_key(p: sf_core.Project, id: str) -> Option<sf_core.KeystrokeChip> {
+    for k in (p.keystrokes ?? []) {
+        if k.id == id {
+            return .Some(k.clone())
+        }
+    }
+    .None
+}
+
+priv fn uilp_clip_has_audio(p: sf_core.Project, clip: sf_core.Clip) -> bool {
+    if clip.kind == sf_core.ClipKind.Audio {
+        return true
+    }
+    if clip.media_id is .Some(mid) {
+        for a in (p.assets ?? []) {
+            if a.id == mid {
+                return a.metadata.has_audio
+            }
+        }
+    }
+    clip.kind == sf_core.ClipKind.Screen || clip.kind == sf_core.ClipKind.Video || clip.kind == sf_core.ClipKind.Webcam
+}
+
+priv fn uilp_is_cursor_target(clip: sf_core.Clip) -> bool {
+    clip.kind == sf_core.ClipKind.Screen || clip.kind == sf_core.ClipKind.Video
+}
+
+priv fn uilp_cursor_clip(p: sf_core.Project, sel: Option<str>) -> Option<sf_core.Clip> {
+    if sel is .Some(cid) {
+        if p.find_clip(cid) is .Some(c) {
+            if uilp_is_cursor_target(c) {
+                return .Some(c)
+            }
+        }
+    }
+    for t in p.tracks {
+        for c in t.clips {
+            if uilp_is_cursor_target(c) {
+                return .Some(c.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn uilp_audio_target(p: sf_core.Project, sel: Option<str>) -> Option<sf_core.Clip> {
+    if sel is .Some(cid) {
+        if p.find_clip(cid) is .Some(c) {
+            if uilp_clip_has_audio(p, c) {
+                return .Some(c)
+            }
+        }
+    }
+    for t in p.tracks {
+        for c in t.clips {
+            if uilp_clip_has_audio(p, c) {
+                return .Some(c.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn uilp_touch(mut a: EditorApp) {
+    a.dirty_preview = true
+    a.dirty_save = true
+    a.dirty_audio = true
+    a.transport.set_duration(a.store.project().duration())
+}
+
+priv fn uilp_commit(mut a: EditorApp, label: str, next: sf_core.Project) -> bool {
+    let changed = a.store.replace(label, next)
+    if changed {
+        uilp_touch(mut a)
+    }
+    changed
+}
+
+priv fn uilp_commit_click(mut a: EditorApp, label: str, next: sf_core.Project, now_ms: f64) -> bool {
+    let changed = a.store.replace(label, next)
+    if changed {
+        uilp_touch(mut a)
+        a.last_edit_ms = now_ms
+        a.save_label = "Unsaved changes"
+    }
+    changed
+}
+
+priv fn uilp_context_clip_id(app: EditorApp) -> str {
+    if app.context is .Some(ctx) {
+        match ctx {
+            .Clip(id) => return id.clone(),
+            _ => (),
+        }
+    }
+    ""
+}
+
+priv fn uilp_context_zoom_id(app: EditorApp) -> str {
+    if app.context is .Some(ctx) {
+        match ctx {
+            .Zoom(id) => return id.clone(),
+            _ => (),
+        }
+    }
+    ""
+}
+
+priv fn uilp_context_blur_id(app: EditorApp) -> str {
+    if app.context is .Some(ctx) {
+        match ctx {
+            .Blur(id) => return id.clone(),
+            _ => (),
+        }
+    }
+    ""
+}
+
+// -- Enum indices & project zoom effect --------------------------------------------------------
+
+priv fn uilp_zoom_effect_idx(e: sf_core.ZoomEffect) -> i32 {
+    match e {
+        .Tilt3d => 1,
+        .Float => 2,
+        .Lens => 3,
+        _ => 0,
+    }
+}
+
+priv fn uilp_zoom_effect_slug(i: i32) -> str {
+    match i {
+        1 => "tilt-3d",
+        2 => "float",
+        3 => "lens",
+        _ => "classic",
+    }
+}
+
+priv fn uilp_project_zoom_effect(p: sf_core.Project) -> sf_core.ZoomEffect {
+    if p.extra.get_view(sf_core.ZOOM_EFFECT_KEY) is .Some(v) {
+        if v.as_str() is .Some(s) {
+            return sf_core.ZoomEffect.from_str(s) ?? sf_core.ZoomEffect.Classic
+        }
+    }
+    sf_core.ZoomEffect.Classic
+}
+
+priv fn uilp_mask_idx(m: Option<sf_core.MaskStyle>) -> i32 {
+    let shape = match m {
+        .Some(ms) => ms.shape,
+        .None => sf_core.MaskShape.Rounded,
+    }
+    match shape {
+        .Circle => 1,
+        .Square => 2,
+        .Rectangle => 3,
+        .Full => 4,
+        _ => 0,
+    }
+}
+
+priv fn uilp_frame_idx(f: Option<sf_core.DeviceFrame>) -> i32 {
+    match f {
+        .Some(df) => match df.kind {
+            .Macos => 1,
+            .Browser => 2,
+            .Laptop => 3,
+            .Phone => 4,
+        },
+        .None => 0,
+    }
+}
+
+priv fn uilp_fade_max(dur: f64) -> f64 {
+    if !dur.is_finite() || dur <= 0.0 {
+        return 1.0
+    }
+    sf_core.clamp_f64(dur * 0.5, 0.1, 5.0)
+}
+
+// -- Widget helpers ----------------------------------------------------------------------------
+
+priv fn uilp_slider(
+    gfx: GfxCanvas,
+    mut hits: HitList,
+    mut app: EditorApp,
+    id: str,
+    x: f32,
+    y: f32,
+    w: f32,
+    label: str,
+    value_text: str,
+    frac: f32,
+    vy: f32,
+    vh: f32,
+) needs { GfxRaw } {
+    if !uilp_in_view(y, 36.0, vy, vh) {
+        return
+    }
+    let (tx, ty, tw, th) = w_slider(gfx, mut hits, id, x, y, w, label, value_text, uilp_clamp01(frac), ULP_Z_CONTENT, app.mouse_x, app.mouse_y)
+    app.slider_rects.insert(id.clone(), RectF { x: tx, y: ty, w: tw, h: th })
+}
+
+priv fn uilp_pills(
+    gfx: GfxCanvas,
+    mut hits: HitList,
+    app: EditorApp,
+    ids: [str],
+    labels: [str],
+    active_idx: i32,
+    x: f32,
+    y: f32,
+    w: f32,
+    ph: f32,
+    vy: f32,
+    vh: f32,
+) needs { GfxRaw } {
+    let n = ids.len()
+    if n == 0 || !uilp_in_view(y, ph, vy, vh) {
+        return
+    }
+    let gap = 4.0
+    let pw = (w - gap * (n.to_f32() - 1.0)) / n.to_f32()
+    for i in 0..n {
+        let idx = i.to_i32()
+        w_pill(
+            gfx,
+            mut hits,
+            ids[i],
+            x + i.to_f32() * (pw + gap),
+            y,
+            pw,
+            ph,
+            labels[i],
+            idx == active_idx,
+            true,
+            ULP_Z_CONTENT,
+            app.mouse_x,
+            app.mouse_y,
+        )
+    }
+}
+
+priv fn uilp_compact_pills(
+    gfx: GfxCanvas,
+    mut hits: HitList,
+    app: EditorApp,
+    ids: [str],
+    labels: [str],
+    active_idx: i32,
+    x: f32,
+    y: f32,
+    w: f32,
+    ph: f32,
+    vy: f32,
+    vh: f32,
+) needs { GfxRaw } {
+    let n = ids.len()
+    if n == 0 || !uilp_in_view(y, ph, vy, vh) {
+        return
+    }
+    let gap = 4.0
+    let pw = (w - gap * (n.to_f32() - 1.0)) / n.to_f32()
+    for i in 0..n {
+        let active = i.to_i32() == active_idx
+        let px = x + i.to_f32() * (pw + gap)
+        let hovered = is_hovered(app.mouse_x, app.mouse_y, px, y, pw, ph)
+        let bg = if active { PAL_STEEL_SOFT } else if hovered { PAL_RAISED } else { PAL_TRANSPARENT }
+        let border = if active { with_alpha(PAL_STEEL, 0x59u8) } else if hovered { PAL_LINE } else { PAL_TRANSPARENT }
+        let fg = if active { PAL_STEEL_BRIGHT } else if hovered { PAL_INK } else { PAL_MUTED }
+        gfx_fill_rect(gfx, px, y, pw, ph, ph * 0.5, bg)
+        if (border & 0xffu32) != 0 {
+            gfx_stroke_rect(gfx, px, y, pw, ph, ph * 0.5, 1.0, border)
+        }
+        gfx_draw_text(gfx, labels[i], px + 3.0, y + (ph - 11.0) * 0.5 - 1.0, pw - 6.0, FONT_GEIST, 11.0, WEIGHT_MEDIUM, fg, ALIGN_CENTER)
+        hits.add(HitZone {
+            id: ids[i].clone(),
+            kind: "button",
+            label: labels[i].clone(),
+            x: px,
+            y,
+            w: pw,
+            h: ph,
+            z: ULP_Z_CONTENT,
+            cursor: CURSOR_POINTER,
+            selected: active,
+            clickable: true,
+        })
+    }
+}
+
+// -- Icon Rail ---------------------------------------------------------------------------------
+
+pub fn draw_icon_rail(gfx: GfxCanvas, mut hits: HitList, app: EditorApp, x: f32, y: f32, h: f32) needs { GfxRaw } {
+    gfx_fill_rect(gfx, x, y, M_ICON_RAIL_W, h, 0.0, PAL_PANEL)
+    w_v_divider(gfx, x + M_ICON_RAIL_W - 1.0, y, h)
+
+    for i in 0..6u64 {
+        let tab = match i {
+            0 => LeftTab.Media,
+            1 => LeftTab.Canvas,
+            2 => LeftTab.Effects,
+            3 => LeftTab.Cursor,
+            4 => LeftTab.Audio,
+            _ => LeftTab.Text,
+        }
+        let active = app.left_tab == tab && !app.collapse_media
+        let px = x + (M_ICON_RAIL_W - 56.0) * 0.5
+        let py = y + 8.0 + i.to_f32() * 54.0
+        let ph = 50.0
+        let hovered = is_hovered(app.mouse_x, app.mouse_y, px, py, 56.0, ph)
+
+        let bg = if active {
+            PAL_STEEL_SOFT
+        } else if hovered {
+            PAL_RAISED
+        } else {
+            PAL_TRANSPARENT
+        }
+        let border = if active { PAL_LINE_ACCENT } else { PAL_TRANSPARENT }
+        let icon_col = if active { PAL_STEEL_BRIGHT } else { if hovered { PAL_INK } else { PAL_MUTED } }
+        let label_col = if active { PAL_INK } else { if hovered { PAL_MUTED } else { PAL_FAINT } }
+
+        gfx_fill_rect(gfx, px, py, 56.0, ph, 9.0, bg)
+        if (border & 0xffu32) != 0 {
+            gfx_stroke_rect(gfx, px, py, 56.0, ph, 9.0, 1.0, border)
+        }
+        gfx_draw_icon(gfx, uilp_tab_icon(tab), px + 19.5, py + 7.0, 17.0, icon_col)
+        gfx_draw_text(gfx, uilp_tab_label(tab), px + 1.0, py + 29.0, 54.0, FONT_GEIST, 11.0, WEIGHT_MEDIUM, label_col, ALIGN_CENTER)
+
+        hits.add(HitZone {
+            id: "rail/${uilp_tab_key(tab)}",
+            kind: "tab",
+            label: uilp_tab_label(tab),
+            x: px,
+            y: py,
+            w: 56.0,
+            h: ph,
+            z: ULP_Z_CONTENT,
+            cursor: CURSOR_POINTER,
+            selected: active,
+            clickable: true,
+        })
+    }
+}
+
+// -- Panel headers -----------------------------------------------------------------------------
+
+priv fn uilp_draw_context_header(
+    gfx: GfxCanvas,
+    mut hits: HitList,
+    badge: str,
+    name: str,
+    x: f32,
+    y: f32,
+    w: f32,
+    mx: f32,
+    my: f32,
+) needs { GfxRaw } {
+    gfx_fill_rect(gfx, x, y, w, M_PANEL_HEADER_H, 0.0, PAL_PANEL)
+    w_h_divider(gfx, x, y + M_PANEL_HEADER_H - 1.0, w)
+    gfx_draw_icon(gfx, ICON_SLIDERS_HORIZONTAL, x + 10.0, y + 10.5, 13.0, PAL_STEEL)
+    w_badge(gfx, x + 29.0, y + 8.0, badge, PAL_STEEL_SOFT, PAL_STEEL_BRIGHT)
+    let badge_w = gfx_measure_text(gfx, badge, FONT_GEIST, 10.0, WEIGHT_SEMIBOLD) + 12.0
+    let back_w = 70.0
+    let name_x = x + 29.0 + badge_w + 8.0
+    let name_max = (w - back_w - 28.0) - (29.0 + badge_w + 8.0)
+    if name_max > 12.0 {
+        gfx_draw_text(gfx, name, name_x, y + 10.0, name_max, FONT_GEIST, 11.5, WEIGHT_MEDIUM, PAL_INK, ALIGN_LEFT)
+    }
+    w_button(gfx, mut hits, "ctx/close", x + w - back_w - 8.0, y + 5.0, back_w, 24.0, -1, "← Back", 2, true, ULP_Z_HEADER, mx, my)
+}
+
+priv fn uilp_draw_tab_header(
+    gfx: GfxCanvas,
+    mut hits: HitList,
+    tab: LeftTab,
+    app: EditorApp,
+    x: f32,
+    y: f32,
+    w: f32,
+) needs { GfxRaw } {
+    let mx = app.mouse_x
+    let my = app.mouse_y
+    gfx_fill_rect(gfx, x, y, w, M_PANEL_HEADER_H, 0.0, PAL_PANEL)
+    w_h_divider(gfx, x, y + M_PANEL_HEADER_H - 1.0, w)
+    if tab == .Media {
+        let count = app.media_bin.len()
+        gfx_draw_text(gfx, "MEDIA", x + 12.0, y + 10.0, 50.0, FONT_GEIST, 11.0, WEIGHT_SEMIBOLD, PAL_MUTED, ALIGN_LEFT)
+        gfx_draw_text(gfx, "${count}", x + 60.0, y + 10.0, 34.0, FONT_MONO, 10.5, WEIGHT_REGULAR, PAL_GHOST, ALIGN_LEFT)
+        w_button(gfx, mut hits, "media/import", x + w - 124.0, y + 5.0, 82.0, 24.0, -1, "+ Import", 1, true, ULP_Z_HEADER, mx, my)
+    } else {
+        gfx_draw_icon(gfx, uilp_tab_icon(tab), x + 11.0, y + 10.5, 13.0, PAL_STEEL)
+        gfx_draw_text(gfx, uilp_tab_title(tab), x + 30.0, y + 10.0, w - 80.0, FONT_GEIST, 11.0, WEIGHT_SEMIBOLD, PAL_MUTED, ALIGN_LEFT)
+    }
+    w_icon_btn(gfx, mut hits, "panel/toggle-media", x + w - 35.0, y + 4.0, 26.0, ICON_CHEVRON_LEFT, false, true, ULP_Z_HEADER, mx, my)
+}
+
+// -- Context panels ----------------------------------------------------------------------------
+
+priv fn uilp_draw_clip_ctx(
+    gfx: GfxCanvas,
+    mut hits: HitList,
+    mut app: EditorApp,
+    proj: sf_core.Project,
+    clip: sf_core.Clip,
+    x: f32,
+    y0: f32,
+    w: f32,
+    vy: f32,
+    vh: f32,
+) needs { GfxRaw } {
+    let cx = x + 12.0
+    let cw = w - 24.0
+    let mx = app.mouse_x
+    let my = app.mouse_y
+    let y = y0
+
+    if clip.kind != sf_core.ClipKind.Audio {
+        w_section_header(gfx, cx, y, cw, ICON_MAXIMIZE_2, "TRANSFORM")
+        y += 28.0
+
+        let kw = (cw - 8.0) * 0.5
+        let t = clip.transform
+        if uilp_in_view(y, 56.0, vy, vh) {
+            w_kv_card(gfx, cx, y, kw, 50.0, "X", uilp_fmt_int(t.x))
+            w_kv_card(gfx, cx + kw + 8.0, y, kw, 50.0, "Y", uilp_fmt_int(t.y))
+        }
+        if uilp_in_view(y + 56.0, 56.0, vy, vh) {
+            w_kv_card(gfx, cx, y + 56.0, kw, 50.0, "W", uilp_fmt_int(t.width))
+            w_kv_card(gfx, cx + kw + 8.0, y + 56.0, kw, 50.0, "H", uilp_fmt_int(t.height))
+        }
+        y += 120.0
+
+        uilp_slider(gfx, mut hits, mut app, "sl/clip/scale", cx, y, cw, "Scale", "${uilp_fmt2(t.scale)}×", uilp_frac(t.scale, 0.25, 3.0), vy, vh)
+        y += 40.0
+        uilp_slider(gfx, mut hits, mut app, "sl/clip/opacity", cx, y, cw, "Opacity", uilp_pct(t.opacity), uilp_frac(t.opacity, 0.0, 1.0), vy, vh)
+        y += 40.0
+        uilp_slider(gfx, mut hits, mut app, "sl/clip/radius", cx, y, cw, "Corner Radius", "${uilp_fmt_int(t.radius)} px", uilp_frac(t.radius, 0.0, 160.0), vy, vh)
+        y += 40.0
+        uilp_slider(gfx, mut hits, mut app, "sl/clip/rotation", cx, y, cw, "Rotation", "${uilp_fmt_int(t.rotation)}°", uilp_frac(t.rotation, -180.0, 180.0), vy, vh)
+        y += 44.0
+
+        if uilp_in_view(y, 28.0, vy, vh) {
+            let bw = (cw - 8.0) * 0.5
+            w_button(gfx, mut hits, "ctx/clip/fill", cx, y, bw, 28.0, ICON_MAXIMIZE_2, "Fill", 1, true, ULP_Z_CONTENT, mx, my)
+            w_button(gfx, mut hits, "ctx/clip/center", cx + bw + 8.0, y, bw, 28.0, ICON_CROSSHAIR, "Center", 1, true, ULP_Z_CONTENT, mx, my)
+        }
+        y += 44.0
+
+        w_h_divider(gfx, cx, y, cw)
+        y += 12.0
+        w_section_header(gfx, cx, y, cw, ICON_WAND_SPARKLES, "APPEARANCE")
+        y += 28.0
+
+        let sh_op = match clip.shadow {
+            .Some(s) => s.opacity ?? 0.35,
+            .None => 0.35,
+        }
+        let sh_blur = match clip.shadow {
+            .Some(s) => s.blur ?? 24.0,
+            .None => 24.0,
+        }
+        uilp_slider(gfx, mut hits, mut app, "sl/clip/shadow_op", cx, y, cw, "Shadow Opacity", uilp_pct(sh_op), uilp_frac(sh_op, 0.0, 1.0), vy, vh)
+        y += 40.0
+        uilp_slider(gfx, mut hits, mut app, "sl/clip/shadow_blur", cx, y, cw, "Shadow Blur", "${uilp_fmt_int(sh_blur)} px", uilp_frac(sh_blur, 0.0, 100.0), vy, vh)
+        y += 42.0
+
+        if uilp_in_view(y, 40.0, vy, vh) {
+            gfx_draw_text(gfx, "Mask Shape", cx, y, cw, FONT_GEIST, 11.0, WEIGHT_MEDIUM, PAL_MUTED, ALIGN_LEFT)
+        }
+        uilp_compact_pills(
+            gfx, mut hits, app,
+            ["ctx/clip/mask/rounded", "ctx/clip/mask/circle", "ctx/clip/mask/square", "ctx/clip/mask/rect", "ctx/clip/mask/full"],
+            ["Rounded", "Circle", "Square", "Rect", "Full"],
+            uilp_mask_idx(clip.mask),
+            cx, y + 16.0, cw, 24.0, vy, vh,
+        )
+        y += 52.0
+
+        if uilp_in_view(y, 40.0, vy, vh) {
+            gfx_draw_text(gfx, "Device Frame", cx, y, cw, FONT_GEIST, 11.0, WEIGHT_MEDIUM, PAL_MUTED, ALIGN_LEFT)
+        }
+        uilp_compact_pills(
+            gfx, mut hits, app,
+            ["ctx/clip/frame/none", "ctx/clip/frame/macos", "ctx/clip/frame/browser", "ctx/clip/frame/laptop", "ctx/clip/frame/phone"],
+            ["None", "macOS", "Browser", "Laptop", "Phone"],
+            uilp_frame_idx(clip.frame),
+            cx, y + 16.0, cw, 24.0, vy, vh,
+        )
+        y += 54.0
+
+        if clip.kind == sf_core.ClipKind.Webcam {
+            w_h_divider(gfx, cx, y, cw)
+            y += 12.0
+            w_section_header(gfx, cx, y, cw, ICON_VIDEO, "WEBCAM")
+            y += 28.0
+            let matte_on = clip.effects.matte ?? false
+            if uilp_in_view(y, 22.0, vy, vh) {
+                w_toggle(gfx, mut hits, "ctx/clip/matte", cx, y, cw, "Portrait Matte", matte_on, ULP_Z_CONTENT, mx, my)
+            }
+            y += 26.0
+            let soft = clip.effects.matte_softness ?? 0.35
+            uilp_slider(gfx, mut hits, mut app, "sl/clip/matte_soft", cx, y, cw, "Softness", uilp_pct(soft), soft.to_f32(), vy, vh)
+            y += 44.0
+        }
+
+        w_h_divider(gfx, cx, y, cw)
+        y += 12.0
+    }
+
+    {
+        w_section_header(gfx, cx, y, cw, ICON_VOLUME_2, "AUDIO")
+        y += 28.0
+        if uilp_in_view(y, 22.0, vy, vh) {
+            w_toggle(gfx, mut hits, "ctx/clip/mute", cx, y, cw, "Mute", clip.muted, ULP_Z_CONTENT, mx, my)
+        }
+        y += 28.0
+        uilp_slider(gfx, mut hits, mut app, "sl/clip/volume", cx, y, cw, "Volume", uilp_pct(clip.volume), uilp_frac(clip.volume, 0.0, 1.5), vy, vh)
+        y += 40.0
+        let fmax = uilp_fade_max(clip.duration)
+        uilp_slider(gfx, mut hits, mut app, "sl/clip/fade_in", cx, y, cw, "Fade In", "${uilp_fmt2(clip.fade_in)} s", uilp_frac(clip.fade_in, 0.0, fmax), vy, vh)
+        y += 40.0
+        uilp_slider(gfx, mut hits, mut app, "sl/clip/fade_out", cx, y, cw, "Fade Out", "${uilp_fmt2(clip.fade_out)} s", uilp_frac(clip.fade_out, 0.0, fmax), vy, vh)
+        y += 46.0
+    }
+
+    w_h_divider(gfx, cx, y, cw)
+    y += 12.0
+    if uilp_in_view(y, 32.0, vy, vh) {
+        let bw = (cw - 16.0) / 3.0
+        w_button(gfx, mut hits, "ctx/clip/split", cx, y, bw, 30.0, -1, "Split", 1, true, ULP_Z_CONTENT, mx, my)
+        w_button(gfx, mut hits, "ctx/clip/duplicate", cx + bw + 8.0, y, bw, 30.0, -1, "Duplicate", 1, true, ULP_Z_CONTENT, mx, my)
+        w_button(gfx, mut hits, "ctx/clip/delete", cx + (bw + 8.0) * 2.0, y, bw, 30.0, -1, "Delete", 3, true, ULP_Z_CONTENT, mx, my)
+    }
+}
+
+priv fn uilp_draw_zoom_ctx(
+    gfx: GfxCanvas,
+    mut hits: HitList,
+    mut app: EditorApp,
+    proj: sf_core.Project,
+    seg: sf_core.ZoomSegment,
+    x: f32,
+    y0: f32,
+    w: f32,
+    vy: f32,
+    vh: f32,
+) needs { GfxRaw } {
+    let cx = x + 12.0
+    let cw = w - 24.0
+    let mx = app.mouse_x
+    let my = app.mouse_y
+    let y = y0
+
+    w_section_header(gfx, cx, y, cw, ICON_ZOOM_IN, "ZOOM SEGMENT")
+    y += 28.0
+    uilp_slider(gfx, mut hits, mut app, "sl/zoom/scale", cx, y, cw, "Scale", "${uilp_fmt2(seg.scale)}×", uilp_frac(seg.scale, 1.0, 3.0), vy, vh)
+    y += 42.0
+    uilp_slider(gfx, mut hits, mut app, "sl/zoom/fx", cx, y, cw, "Focus X", uilp_pct(seg.focus.x), seg.focus.x.to_f32(), vy, vh)
+    y += 40.0
+    uilp_slider(gfx, mut hits, mut app, "sl/zoom/fy", cx, y, cw, "Focus Y", uilp_pct(seg.focus.y), seg.focus.y.to_f32(), vy, vh)
+    y += 44.0
+
+    if uilp_in_view(y, 20.0, vy, vh) {
+        gfx_draw_text(gfx, "Effect", cx, y, cw, FONT_GEIST, 11.0, WEIGHT_MEDIUM, PAL_MUTED, ALIGN_LEFT)
+    }
+    let cur_eff = seg.resolved_effect(uilp_project_zoom_effect(proj))
+    uilp_pills(
+        gfx, mut hits, app,
+        ["ctx/zoom/effect/classic", "ctx/zoom/effect/tilt-3d", "ctx/zoom/effect/float", "ctx/zoom/effect/lens"],
+        ["Classic", "Tilt 3D", "Float", "Lens"],
+        uilp_zoom_effect_idx(cur_eff),
+        cx, y + 18.0, cw, 24.0, vy, vh,
+    )
+    y += 56.0
+
+    let spot_on = match seg.spotlight {
+        .Some(s) => s.enabled,
+        .None => false,
+    }
+    if uilp_in_view(y, 22.0, vy, vh) {
+        w_toggle(gfx, mut hits, "ctx/zoom/spotlight", cx, y, cw, "Spotlight", spot_on, ULP_Z_CONTENT, mx, my)
+    }
+    y += 36.0
+    w_h_divider(gfx, cx, y, cw)
+    y += 14.0
+    if uilp_in_view(y, 32.0, vy, vh) {
+        w_button(gfx, mut hits, "ctx/zoom/delete", cx, y, cw, 30.0, ICON_TRASH_2, "Delete Zoom", 3, true, ULP_Z_CONTENT, mx, my)
+    }
+}
+
+priv fn uilp_draw_blur_ctx(
+    gfx: GfxCanvas,
+    mut hits: HitList,
+    mut app: EditorApp,
+    block: sf_core.BlurBlock,
+    x: f32,
+    y0: f32,
+    w: f32,
+    vy: f32,
+    vh: f32,
+) needs { GfxRaw } {
+    let cx = x + 12.0
+    let cw = w - 24.0
+    let mx = app.mouse_x
+    let my = app.mouse_y
+    let y = y0
+
+    w_section_header(gfx, cx, y, cw, ICON_EYE, "BLUR / REDACTION")
+    y += 28.0
+    uilp_slider(gfx, mut hits, mut app, "sl/blur/strength", cx, y, cw, "Strength", uilp_pct(block.strength), block.strength.to_f32(), vy, vh)
+    y += 40.0
+    uilp_slider(gfx, mut hits, mut app, "sl/blur/feather", cx, y, cw, "Feather", uilp_pct(block.feather), uilp_frac(block.feather, 0.0, 0.5), vy, vh)
+    y += 44.0
+
+    if uilp_in_view(y, 20.0, vy, vh) {
+        gfx_draw_text(gfx, "Follow", cx, y, cw, FONT_GEIST, 11.0, WEIGHT_MEDIUM, PAL_MUTED, ALIGN_LEFT)
+    }
+    let fidx = match block.follow {
+        sf_core.BlurFollowMode.Fixed => 0,
+        sf_core.BlurFollowMode.Cursor => 1,
+        sf_core.BlurFollowMode.Zoom => 2,
+    }
+    uilp_pills(
+        gfx, mut hits, app,
+        ["ctx/blur/follow/fixed", "ctx/blur/follow/cursor", "ctx/blur/follow/zoom"],
+        ["Fixed", "Cursor", "Zoom"],
+        fidx,
+        cx, y + 18.0, cw, 24.0, vy, vh,
+    )
+    y += 58.0
+    w_h_divider(gfx, cx, y, cw)
+    y += 14.0
+    if uilp_in_view(y, 32.0, vy, vh) {
+        w_button(gfx, mut hits, "ctx/blur/delete", cx, y, cw, 30.0, ICON_TRASH_2, "Delete Blur", 3, true, ULP_Z_CONTENT, mx, my)
+    }
+}
+
+priv fn uilp_draw_simple_ctx(
+    gfx: GfxCanvas,
+    mut hits: HitList,
+    app: EditorApp,
+    tag: str,
+    id: str,
+    proj: sf_core.Project,
+    x: f32,
+    y0: f32,
+    w: f32,
+    vy: f32,
+    vh: f32,
+) needs { GfxRaw } {
+    let cx = x + 12.0
+    let cw = w - 24.0
+    let mx = app.mouse_x
+    let my = app.mouse_y
+
+    let start_v = if tag == "camera" {
+        match uilp_find_cam(proj, id) {
+            .Some(s) => s.start,
+            .None => 0.0,
+        }
+    } else if tag == "caption" {
+        match uilp_find_caption(proj, id) {
+            .Some(c) => c.start,
+            .None => 0.0,
+        }
+    } else {
+        match uilp_find_key(proj, id) {
+            .Some(k) => k.start,
+            .None => 0.0,
+        }
+    }
+    let end_v = if tag == "camera" {
+        match uilp_find_cam(proj, id) {
+            .Some(s) => s.end,
+            .None => start_v,
+        }
+    } else if tag == "caption" {
+        match uilp_find_caption(proj, id) {
+            .Some(c) => c.end,
+            .None => start_v,
+        }
+    } else {
+        match uilp_find_key(proj, id) {
+            .Some(k) => k.end,
+            .None => start_v,
+        }
+    }
+
+    let title = if tag == "camera" { "CAMERA FULLSCREEN" } else if tag == "caption" { "CAPTION" } else { "KEYSTROKE" }
+    let icon = if tag == "caption" { ICON_CAPTIONS } else if tag == "key" { ICON_KEYBOARD } else { ICON_MAXIMIZE_2 }
+    w_section_header(gfx, cx, y0, cw, icon, title)
+    let y = y0 + 28.0
+
+    let kw = (cw - 8.0) * 0.5
+    if uilp_in_view(y, 56.0, vy, vh) {
+        w_kv_card(gfx, cx, y, kw, 50.0, "START", "${uilp_fmt2(start_v)} s")
+        w_kv_card(gfx, cx + kw + 8.0, y, kw, 50.0, "END", "${uilp_fmt2(end_v)} s")
+    }
+    y += 58.0
+    if uilp_in_view(y, 56.0, vy, vh) {
+        w_kv_card(gfx, cx, y, kw, 50.0, "DURATION", "${uilp_fmt2(end_v - start_v)} s")
+        if tag == "camera" {
+            let ti = match uilp_find_cam(proj, id) {
+                .Some(s) => s.transition_in,
+                .None => 0.0,
+            }
+            w_kv_card(gfx, cx + kw + 8.0, y, kw, 50.0, "TRANSITION", "${uilp_fmt2(ti)} s")
+        } else {
+            w_kv_card(gfx, cx + kw + 8.0, y, kw, 50.0, "TIMECODE", format_timecode_hhmmssff(start_v, proj.canvas.fps))
+        }
+    }
+    y += 68.0
+
+    if tag == "caption" {
+        if uilp_find_caption(proj, id) is .Some(c) {
+            gfx_draw_text(gfx, c.text, cx, y, cw, FONT_GEIST, 12.0, WEIGHT_MEDIUM, PAL_INK, ALIGN_LEFT)
+        }
+        y += 30.0
+    } else if tag == "key" {
+        if uilp_find_key(proj, id) is .Some(k) {
+            gfx_draw_text(gfx, "Key: ${k.text}", cx, y, cw, FONT_GEIST, 12.0, WEIGHT_MEDIUM, PAL_INK, ALIGN_LEFT)
+        }
+        y += 30.0
+    }
+
+    y += 8.0
+    if uilp_in_view(y, 32.0, vy, vh) {
+        w_button(gfx, mut hits, "ctx/delete", cx, y, cw, 30.0, ICON_TRASH_2, "Delete", 3, true, ULP_Z_CONTENT, mx, my)
+    }
+}
+
+// -- General LeftTab panels --------------------------------------------------------------------
+
+priv fn uilp_media_matches(kind: sf_core.MediaKind, filter: MediaFilter) -> bool {
+    match filter {
+        .All => true,
+        .Video => kind == sf_core.MediaKind.Video,
+        .Image => kind == sf_core.MediaKind.Image,
+        .Audio => kind == sf_core.MediaKind.Audio,
+    }
+}
+
+priv fn uilp_draw_media_tab(
+    gfx: GfxCanvas,
+    mut hits: HitList,
+    app: EditorApp,
+    x: f32,
+    y0: f32,
+    w: f32,
+    vy: f32,
+    vh: f32,
+) needs { GfxRaw } {
+    let cx = x + 10.0
+    let cw = w - 20.0
+    let mx = app.mouse_x
+    let my = app.mouse_y
+
+    let fidx = match app.media_filter {
+        .All => 0,
+        .Video => 1,
+        .Image => 2,
+        .Audio => 3,
+    }
+    uilp_pills(
+        gfx, mut hits, app,
+        ["media/filter/all", "media/filter/video", "media/filter/image", "media/filter/audio"],
+        ["All", "Video", "Image", "Audio"],
+        fidx,
+        cx, y0, cw, 24.0, vy, vh,
+    )
+    let cy = y0 + 38.0
+
+    let total = app.media_bin.len()
+    if total == 0 {
+        if !uilp_in_view(cy, 216.0, vy, vh) {
+            return
+        }
+        let box_h = 210.0
+        gfx_fill_rect(gfx, cx, cy + 4.0, cw, box_h, 8.0, PAL_SUNKEN)
+        gfx_stroke_rect(gfx, cx, cy + 4.0, cw, box_h, 8.0, 1.0, PAL_LINE_STRONG)
+        gfx_fill_rect(gfx, x + (w - 34.0) * 0.5, cy + 24.0, 34.0, 34.0, 8.0, PAL_RAISED)
+        gfx_draw_icon(gfx, ICON_UPLOAD, x + (w - 16.0) * 0.5, cy + 33.0, 16.0, PAL_MUTED)
+        gfx_draw_text(gfx, "Drop media or click Import", x + 12.0, cy + 70.0, w - 24.0, FONT_GEIST, 12.0, WEIGHT_SEMIBOLD, PAL_INK, ALIGN_CENTER)
+        gfx_draw_text(
+            gfx,
+            "Video, image or audio. It stays on this device.",
+            x + 12.0,
+            cy + 91.0,
+            w - 24.0,
+            FONT_GEIST,
+            10.5,
+            WEIGHT_REGULAR,
+            PAL_FAINT,
+            ALIGN_CENTER,
+        )
+        let bw = 112.0
+        let bx = x + (w - bw * 2.0 - 8.0) * 0.5
+        w_button(gfx, mut hits, "media/import", bx, cy + 124.0, bw, 30.0, -1, "Import", 1, true, ULP_Z_CONTENT, mx, my)
+        w_button(gfx, mut hits, "media/open-demo", bx + bw + 8.0, cy + 124.0, bw, 30.0, ICON_SPARKLES, "Open Demo", 0, true, ULP_Z_CONTENT, mx, my)
+        return
+    }
+
+    let col_w = (cw - 10.0) * 0.5
+    let card_h = 128.0
+    let slot = 0u64
+    for item in app.media_bin {
+        if !uilp_media_matches(item.kind, app.media_filter) {
+            continue
+        }
+        let col = slot % 2
+        let row = slot / 2
+        let card_x = cx + col.to_f32() * (col_w + 10.0)
+        let card_y = cy + row.to_f32() * (card_h + 10.0)
+        slot += 1
+        if !uilp_in_view(card_y, card_h, vy, vh) {
+            continue
+        }
+        let hovered = is_hovered(mx, my, card_x, card_y, col_w, card_h)
+        gfx_fill_rect(gfx, card_x, card_y, col_w, card_h, 7.0, if hovered { PAL_RAISED } else { PAL_PANEL_RAISED })
+        gfx_stroke_rect(gfx, card_x, card_y, col_w, card_h, 7.0, 1.0, if hovered { PAL_LINE_STRONG } else { PAL_LINE })
+
+        let tx = card_x + 5.0
+        let ty = card_y + 5.0
+        let tw = col_w - 10.0
+        let th = 72.0
+        gfx_fill_rect(gfx, tx, ty, tw, th, 6.0, PAL_SUNKEN)
+        if item.thumb is .Some(t) {
+            gfx_blit_rgba(gfx, tx, ty, tw, th, t.pixels.view_of(), t.width, t.height, 6.0)
+        } else {
+            gfx_draw_icon(gfx, uilp_kind_icon(item.kind), tx + (tw - 20.0) * 0.5, ty + (th - 20.0) * 0.5, 20.0, PAL_FAINT)
+        }
+
+        gfx_draw_text(gfx, item.name, card_x + 7.0, card_y + 81.0, col_w - 14.0, FONT_GEIST, 11.0, WEIGHT_MEDIUM, PAL_INK, ALIGN_LEFT)
+        w_badge(gfx, card_x + 7.0, card_y + 101.0, uilp_kind_label(item.kind), PAL_STEEL_SOFT, PAL_STEEL_BRIGHT)
+        let dur_str = if item.duration.is_finite() && item.duration > 0.0 { uilp_mmss(item.duration) } else { "${item.width}×${item.height}" }
+        gfx_draw_text(gfx, dur_str, card_x + 6.0, card_y + 104.0, col_w - 12.0, FONT_MONO, 9.5, WEIGHT_REGULAR, PAL_FAINT, ALIGN_RIGHT)
+
+        hits.add(HitZone {
+            id: "media/place/${item.id}",
+            kind: "button",
+            label: item.name.clone(),
+            x: card_x,
+            y: card_y,
+            w: col_w,
+            h: card_h,
+            z: ULP_Z_CONTENT,
+            cursor: CURSOR_POINTER,
+            selected: false,
+            clickable: true,
+        })
+    }
+
+    if slot == 0 {
+        gfx_draw_text(gfx, "Nothing in this filter", cx, cy + 20.0, cw, FONT_GEIST, 12.0, WEIGHT_SEMIBOLD, PAL_INK, ALIGN_CENTER)
+        w_button(gfx, mut hits, "media/filter/all", cx + (cw - 120.0) * 0.5, cy + 48.0, 120.0, 28.0, -1, "Show all media", 2, true, ULP_Z_CONTENT, mx, my)
+    }
+}
+
+priv fn uilp_draw_canvas_tab(
+    gfx: GfxCanvas,
+    mut hits: HitList,
+    mut app: EditorApp,
+    proj: sf_core.Project,
+    x: f32,
+    y0: f32,
+    w: f32,
+    vy: f32,
+    vh: f32,
+) needs { GfxRaw } {
+    let cx = x + 12.0
+    let cw = w - 24.0
+    let y = y0
+
+    w_section_header(gfx, cx, y, cw, ICON_MONITOR, "CANVAS")
+    y += 28.0
+    let cw_u = proj.canvas.width
+    let ch_u = proj.canvas.height
+    let aidx = if cw_u * 9 == ch_u * 16 { 0 } else if cw_u * 16 == ch_u * 9 { 1 } else if cw_u == ch_u { 2 } else { -1 }
+    uilp_pills(
+        gfx, mut hits, app,
+        ["canvas/aspect/16:9", "canvas/aspect/9:16", "canvas/aspect/1:1"],
+        ["16:9", "9:16", "1:1"],
+        aidx,
+        cx, y, cw, 24.0, vy, vh,
+    )
+    y += 34.0
+
+    let kw = (cw - 8.0) * 0.5
+    if uilp_in_view(y, 56.0, vy, vh) {
+        w_kv_card(gfx, cx, y, kw, 50.0, "RESOLUTION", "${cw_u}×${ch_u}")
+        w_kv_card(gfx, cx + kw + 8.0, y, kw, 50.0, "FRAME RATE", "${uilp_fmt_int(proj.canvas.fps)} fps")
+    }
+    if uilp_in_view(y + 56.0, 56.0, vy, vh) {
+        w_kv_card(gfx, cx, y + 56.0, kw, 50.0, "DURATION", uilp_mmss(proj.duration()))
+        w_kv_card(gfx, cx + kw + 8.0, y + 56.0, kw, 50.0, "TRACKS", "${proj.tracks.len()} tracks")
+    }
+    y += 124.0
+
+    w_h_divider(gfx, cx, y, cw)
+    y += 12.0
+    w_section_header(gfx, cx, y, cw, ICON_IMAGE, "BACKGROUND")
+    y += 28.0
+
+    let bg = proj.background
+    let tidx = match bg.kind {
+        sf_core.BackgroundType.Color => 1,
+        sf_core.BackgroundType.Gradient => if bg.preset.is_some() { 2 } else { 0 },
+        _ => 0,
+    }
+    uilp_pills(
+        gfx, mut hits, app,
+        ["bg/type/gradient", "bg/type/solid", "bg/type/shader"],
+        ["Gradient", "Solid", "Shader"],
+        tidx,
+        cx, y, cw, 24.0, vy, vh,
+    )
+    y += 36.0
+
+    if uilp_in_view(y, 20.0, vy, vh) {
+        gfx_draw_text(gfx, "Curated Gradients", cx, y, cw, FONT_GEIST, 10.5, WEIGHT_MEDIUM, PAL_FAINT, ALIGN_LEFT)
+    }
+    y += 20.0
+    let grads = curated_gradients()
+    let sw = (cw - 16.0) / 3.0
+    let sh = 56.0
+    for i in 0..grads.len() {
+        let item = grads[i]
+        let col = i % 3
+        let row = i / 3
+        let sx = cx + col.to_f32() * (sw + 8.0)
+        let sy = y + row.to_f32() * (sh + 8.0)
+        if !uilp_in_view(sy, sh, vy, vh) {
+            continue
+        }
+        let is_active = sf_app.ascii_lower_str(bg.from) == sf_app.ascii_lower_str(item.from_hex)
+            && sf_app.ascii_lower_str(bg.to) == sf_app.ascii_lower_str(item.to_hex)
+            && bg.kind == sf_core.BackgroundType.Gradient
+            && bg.preset.is_none()
+        gfx_fill_rect(gfx, sx, sy, sw, 34.0, 5.0, uilp_hex_rgba(item.from_hex))
+        gfx_fill_rect(gfx, sx + sw * 0.48, sy + 2.0, sw * 0.52 - 2.0, 30.0, 4.0, uilp_hex_rgba(item.to_hex))
+        gfx_stroke_rect(gfx, sx, sy, sw, 34.0, 5.0, 1.0, if is_active { PAL_STEEL_BRIGHT } else { PAL_LINE_STRONG })
+        gfx_draw_text(gfx, item.label, sx + 2.0, sy + 38.0, sw - 4.0, FONT_GEIST, 10.0, WEIGHT_MEDIUM, if is_active { PAL_INK } else { PAL_MUTED }, ALIGN_CENTER)
+        hits.add(HitZone {
+            id: "bg/grad/${item.id}",
+            kind: "button",
+            label: item.label.clone(),
+            x: sx,
+            y: sy,
+            w: sw,
+            h: sh,
+            z: ULP_Z_CONTENT,
+            cursor: CURSOR_POINTER,
+            selected: is_active,
+            clickable: true,
+        })
+    }
+    y += 3.0 * (sh + 8.0) + 8.0
+
+    if uilp_in_view(y, 20.0, vy, vh) {
+        gfx_draw_text(gfx, "Shader Presets", cx, y, cw, FONT_GEIST, 10.5, WEIGHT_MEDIUM, PAL_FAINT, ALIGN_LEFT)
+    }
+    y += 20.0
+    let shaders = curated_shaders()
+    for i in 0..shaders.len() {
+        let item = shaders[i]
+        let col = i % 3
+        let row = i / 3
+        let px = cx + col.to_f32() * (sw + 8.0)
+        let py = y + row.to_f32() * 32.0
+        let active = bg.preset.is_some() && bg.preset == sf_core.GradientPreset.from_str(item.id)
+        if uilp_in_view(py, 24.0, vy, vh) {
+            w_pill(gfx, mut hits, "bg/shader/${item.id}", px, py, sw, 24.0, item.label, active, true, ULP_Z_CONTENT, app.mouse_x, app.mouse_y)
+        }
+    }
+    y += 2.0 * 32.0 + 12.0
+
+    let pad = bg.padding ?? 0.0
+    uilp_slider(gfx, mut hits, mut app, "sl/bg/padding", cx, y, cw, "Padding", uilp_pct(pad / 100.0), uilp_frac(pad, 0.0, 100.0), vy, vh)
+    y += 40.0
+    uilp_slider(gfx, mut hits, mut app, "sl/bg/blur", cx, y, cw, "Blur", "${uilp_fmt_int(bg.blur)} px", uilp_frac(bg.blur, 0.0, 100.0), vy, vh)
+}
+
+priv fn uilp_draw_effects_tab(
+    gfx: GfxCanvas,
+    mut hits: HitList,
+    app: EditorApp,
+    proj: sf_core.Project,
+    x: f32,
+    y0: f32,
+    w: f32,
+    vy: f32,
+    vh: f32,
+) needs { GfxRaw } {
+    let cx = x + 12.0
+    let cw = w - 24.0
+    let mx = app.mouse_x
+    let my = app.mouse_y
+
+    w_section_header(gfx, cx, y0, cw, ICON_ZOOM_IN, "ZOOM")
+    let y = y0 + 28.0
+    if uilp_in_view(y, 20.0, vy, vh) {
+        gfx_draw_text(gfx, "Project Zoom Effect", cx, y, cw, FONT_GEIST, 10.5, WEIGHT_MEDIUM, PAL_FAINT, ALIGN_LEFT)
+    }
+    uilp_pills(
+        gfx, mut hits, app,
+        ["fx/zoom_effect/classic", "fx/zoom_effect/tilt-3d", "fx/zoom_effect/float", "fx/zoom_effect/lens"],
+        ["Classic", "Tilt 3D", "Float", "Lens"],
+        uilp_zoom_effect_idx(uilp_project_zoom_effect(proj)),
+        cx, y + 20.0, cw, 24.0, vy, vh,
+    )
+    y += 58.0
+    if uilp_in_view(y, 30.0, vy, vh) {
+        w_button(gfx, mut hits, "fx/auto_zoom", cx, y, cw, 30.0, ICON_WAND_SPARKLES, "Auto-Zoom", 1, true, ULP_Z_CONTENT, mx, my)
+    }
+    y += 44.0
+    w_h_divider(gfx, cx, y, cw)
+    y += 12.0
+
+    w_section_header(gfx, cx, y, cw, ICON_LAYERS, "ADD TO TIMELINE")
+    y += 28.0
+    if uilp_in_view(y, 30.0, vy, vh) {
+        w_button(gfx, mut hits, "fx/add_zoom", cx, y, cw, 30.0, -1, "+ Zoom Segment", 1, true, ULP_Z_CONTENT, mx, my)
+    }
+    y += 38.0
+    if uilp_in_view(y, 30.0, vy, vh) {
+        w_button(gfx, mut hits, "fx/add_blur", cx, y, cw, 30.0, -1, "+ Blur Block", 1, true, ULP_Z_CONTENT, mx, my)
+    }
+    y += 38.0
+    if uilp_in_view(y, 30.0, vy, vh) {
+        w_button(gfx, mut hits, "fx/add_cam", cx, y, cw, 30.0, -1, "+ Camera Fullscreen", 1, true, ULP_Z_CONTENT, mx, my)
+    }
+}
+
+priv fn uilp_draw_cursor_tab(
+    gfx: GfxCanvas,
+    mut hits: HitList,
+    mut app: EditorApp,
+    proj: sf_core.Project,
+    x: f32,
+    y0: f32,
+    w: f32,
+    vy: f32,
+    vh: f32,
+) needs { GfxRaw } {
+    let cx = x + 12.0
+    let cw = w - 24.0
+    let mx = app.mouse_x
+    let my = app.mouse_y
+
+    w_section_header(gfx, cx, y0, cw, ICON_MOUSE_POINTER_2, "CURSOR")
+    let y = y0 + 28.0
+
+    let target = uilp_cursor_clip(proj, app.store.selected_clip())
+    let eff = match target {
+        .Some(c) => c.effects.clone(),
+        .None => sf_core.ClipEffects.default(),
+    }
+    if target.is_none() {
+        if uilp_in_view(y, 32.0, vy, vh) {
+            gfx_draw_text(gfx, "Showing defaults — select or import a screen take.", cx, y, cw, FONT_GEIST, 10.0, WEIGHT_REGULAR, PAL_FAINT, ALIGN_LEFT)
+        }
+        y += 34.0
+    }
+
+    let cur_on = eff.cursor_visible()
+    if uilp_in_view(y, 22.0, vy, vh) {
+        w_toggle(gfx, mut hits, "cur/visible", cx, y, cw, "Show Cursor", cur_on, ULP_Z_CONTENT, mx, my)
+    }
+    y += 32.0
+
+    let cstyle = eff.cursor_style ?? sf_core.CursorStyle.Precise
+    let sidx = match cstyle {
+        sf_core.CursorStyle.Precise => 0,
+        sf_core.CursorStyle.Soft => 1,
+        sf_core.CursorStyle.Outline => 2,
+        _ => -1,
+    }
+    uilp_pills(
+        gfx, mut hits, app,
+        ["cur/style/precise", "cur/style/soft", "cur/style/outline"],
+        ["Precise", "Soft", "Outline"],
+        sidx,
+        cx, y, cw, 24.0, vy, vh,
+    )
+    y += 36.0
+
+    let csize = eff.cursor_size ?? 1.0
+    uilp_slider(gfx, mut hits, mut app, "sl/cur/size", cx, y, cw, "Size", "${uilp_fmt2(csize)}×", uilp_frac(csize, 0.2, 4.0), vy, vh)
+    y += 44.0
+    if uilp_in_view(y, 22.0, vy, vh) {
+        w_toggle(gfx, mut hits, "cur/idle_hide", cx, y, cw, "Idle Hide", eff.cursor_idle_hide.is_some(), ULP_Z_CONTENT, mx, my)
+    }
+    y += 28.0
+    let mb = if eff.motion_blur.is_finite() { eff.motion_blur } else { 0.0 }
+    uilp_slider(gfx, mut hits, mut app, "sl/cur/motion_blur", cx, y, cw, "Motion Blur", uilp_pct(mb), mb.to_f32(), vy, vh)
+}
+
+priv fn uilp_draw_audio_tab(
+    gfx: GfxCanvas,
+    mut hits: HitList,
+    mut app: EditorApp,
+    proj: sf_core.Project,
+    x: f32,
+    y0: f32,
+    w: f32,
+    vy: f32,
+    vh: f32,
+) needs { GfxRaw } {
+    let cx = x + 12.0
+    let cw = w - 24.0
+    let mx = app.mouse_x
+    let my = app.mouse_y
+
+    w_section_header(gfx, cx, y0, cw, ICON_VOLUME_2, "AUDIO")
+    let y = y0 + 28.0
+
+    let target = uilp_audio_target(proj, app.store.selected_clip())
+    let vol = match target {
+        .Some(c) => c.volume,
+        .None => 1.0,
+    }
+    let muted = match target {
+        .Some(c) => c.muted,
+        .None => false,
+    }
+    uilp_slider(gfx, mut hits, mut app, "sl/aud/volume", cx, y, cw, "Active Clip Volume", uilp_pct(vol), uilp_frac(vol, 0.0, 1.5), vy, vh)
+    y += 40.0
+    if uilp_in_view(y, 22.0, vy, vh) {
+        w_toggle(gfx, mut hits, "aud/mute", cx, y, cw, "Mute Active Clip", muted, ULP_Z_CONTENT, mx, my)
+    }
+    y += 32.0
+
+    let audio_tracks = 0u64
+    for t in proj.tracks {
+        if t.kind == sf_core.TrackKind.Audio {
+            audio_tracks += 1
+        }
+    }
+    let kw = (cw - 8.0) * 0.5
+    if uilp_in_view(y, 56.0, vy, vh) {
+        w_kv_card(gfx, cx, y, kw, 50.0, "AUDIO TRACKS", "${audio_tracks}")
+        w_kv_card(gfx, cx + kw + 8.0, y, kw, 50.0, "DURATION", uilp_mmss(proj.duration()))
+    }
+    y += 64.0
+
+    if uilp_in_view(y, 30.0, vy, vh) {
+        w_button(gfx, mut hits, "aud/add_track", cx, y, cw, 30.0, -1, "+ Add Audio Track", 1, true, ULP_Z_CONTENT, mx, my)
+    }
+    y += 38.0
+    if uilp_in_view(y, 30.0, vy, vh) {
+        w_button(gfx, mut hits, "aud/gen_sfx", cx, y, cw, 30.0, ICON_MUSIC, "Generate Click/Typing SFX", 1, true, ULP_Z_CONTENT, mx, my)
+    }
+}
+
+priv fn uilp_draw_text_tab(
+    gfx: GfxCanvas,
+    mut hits: HitList,
+    app: EditorApp,
+    proj: sf_core.Project,
+    x: f32,
+    y0: f32,
+    w: f32,
+    vy: f32,
+    vh: f32,
+) needs { GfxRaw } {
+    let cx = x + 12.0
+    let cw = w - 24.0
+    let mx = app.mouse_x
+    let my = app.mouse_y
+
+    w_section_header(gfx, cx, y0, cw, ICON_CAPTIONS, "CAPTIONS")
+    let y = y0 + 28.0
+    if uilp_in_view(y, 30.0, vy, vh) {
+        w_button(gfx, mut hits, "txt/open_captions", cx, y, cw, 30.0, ICON_SPARKLES, "Open Captions & Hex", 1, true, ULP_Z_CONTENT, mx, my)
+    }
+    y += 38.0
+    if uilp_in_view(y, 30.0, vy, vh) {
+        w_button(gfx, mut hits, "txt/add_caption", cx, y, cw, 30.0, -1, "+ Add Caption at Playhead", 1, true, ULP_Z_CONTENT, mx, my)
+    }
+    y += 40.0
+    if uilp_in_view(y, 20.0, vy, vh) {
+        gfx_draw_text(gfx, "${proj.captions.len()} captions", cx, y, cw, FONT_MONO, 10.5, WEIGHT_REGULAR, PAL_FAINT, ALIGN_LEFT)
+    }
+    y += 24.0
+
+    let cap_limit = if proj.captions.len() < 30 { proj.captions.len() } else { 30 }
+    for i in 0..cap_limit {
+        let c = proj.captions[i]
+        if uilp_in_view(y, 32.0, vy, vh) {
+            let active = match app.context {
+                .Some(ctx) => match ctx {
+                    .Caption(cid) => cid == c.id,
+                    _ => false,
+                },
+                .None => false,
+            }
+            gfx_fill_rect(gfx, cx, y, cw, 32.0, 6.0, if active { PAL_STEEL_SOFT } else { PAL_PANEL_RAISED })
+            gfx_stroke_rect(gfx, cx, y, cw, 32.0, 6.0, 1.0, if active { PAL_LINE_ACCENT } else { PAL_LINE })
+            gfx_draw_text(gfx, uilp_mmss(c.start), cx + 8.0, y + 10.0, 38.0, FONT_MONO, 10.0, WEIGHT_REGULAR, PAL_FAINT, ALIGN_LEFT)
+            gfx_draw_text(gfx, c.text, cx + 48.0, y + 9.0, cw - 56.0, FONT_GEIST, 11.0, WEIGHT_MEDIUM, PAL_INK, ALIGN_LEFT)
+            hits.add(HitZone {
+                id: "txt/caption/${c.id}",
+                kind: "button",
+                label: c.text.clone(),
+                x: cx,
+                y,
+                w: cw,
+                h: 32.0,
+                z: ULP_Z_CONTENT,
+                cursor: CURSOR_POINTER,
+                selected: active,
+                clickable: true,
+            })
+        }
+        y += 38.0
+    }
+
+    y += 8.0
+    w_h_divider(gfx, cx, y, cw)
+    y += 12.0
+    let keys_list = proj.keystrokes ?? []
+    w_section_header(gfx, cx, y, cw, ICON_KEYBOARD, "KEYSTROKES")
+    y += 28.0
+    let ks_style = proj.keystroke_style ?? sf_core.KeystrokeOverlayStyle.default()
+    if uilp_in_view(y, 22.0, vy, vh) {
+        w_toggle(gfx, mut hits, "txt/keys_enabled", cx, y, cw, "Keystroke Overlay", ks_style.enabled, ULP_Z_CONTENT, mx, my)
+    }
+    y += 28.0
+    if uilp_in_view(y, 30.0, vy, vh) {
+        w_button(gfx, mut hits, "txt/add_key", cx, y, cw, 30.0, -1, "+ Add Keystroke Chip", 1, true, ULP_Z_CONTENT, mx, my)
+    }
+    y += 40.0
+    if uilp_in_view(y, 20.0, vy, vh) {
+        gfx_draw_text(gfx, "${keys_list.len()} keystroke chips", cx, y, cw, FONT_MONO, 10.5, WEIGHT_REGULAR, PAL_FAINT, ALIGN_LEFT)
+    }
+    y += 24.0
+
+    let key_limit = if keys_list.len() < 30 { keys_list.len() } else { 30 }
+    for i in 0..key_limit {
+        let k = keys_list[i]
+        if uilp_in_view(y, 32.0, vy, vh) {
+            let active = match app.context {
+                .Some(ctx) => match ctx {
+                    .Keystroke(kid) => kid == k.id,
+                    _ => false,
+                },
+                .None => false,
+            }
+            gfx_fill_rect(gfx, cx, y, cw, 32.0, 6.0, if active { PAL_STEEL_SOFT } else { PAL_PANEL_RAISED })
+            gfx_stroke_rect(gfx, cx, y, cw, 32.0, 6.0, 1.0, if active { PAL_LINE_ACCENT } else { PAL_LINE })
+            gfx_draw_text(gfx, uilp_mmss(k.start), cx + 8.0, y + 10.0, 38.0, FONT_MONO, 10.0, WEIGHT_REGULAR, PAL_FAINT, ALIGN_LEFT)
+            gfx_draw_text(gfx, k.text, cx + 48.0, y + 9.0, cw - 56.0, FONT_GEIST, 11.0, WEIGHT_MEDIUM, PAL_INK, ALIGN_LEFT)
+            hits.add(HitZone {
+                id: "txt/key/${k.id}",
+                kind: "button",
+                label: k.text.clone(),
+                x: cx,
+                y,
+                w: cw,
+                h: 32.0,
+                z: ULP_Z_CONTENT,
+                cursor: CURSOR_POINTER,
+                selected: active,
+                clickable: true,
+            })
+        }
+        y += 38.0
+    }
+}
+
+// -- Main left panel entry ---------------------------------------------------------------------
+
+pub fn draw_left_panel(
+    gfx: GfxCanvas,
+    mut hits: HitList,
+    mut app: EditorApp,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+) needs { GfxRaw } {
+    gfx_fill_rect(gfx, x, y, w, h, 0.0, PAL_PANEL)
+    w_v_divider(gfx, x + w - 1.0, y, h)
+
+    let proj = app.store.project_cloned()
+    let (tag, ctx_id, badge) = uilp_context_info(app)
+    let live_ctx = tag != "" && uilp_context_live(proj, tag, ctx_id)
+
+    if live_ctx {
+        let item_name = if tag == "clip" {
+            match proj.find_clip(ctx_id) {
+                .Some(c) => c.name.clone(),
+                .None => ctx_id.clone(),
+            }
+        } else if tag == "caption" {
+            match uilp_find_caption(proj, ctx_id) {
+                .Some(c) => c.text.clone(),
+                .None => ctx_id.clone(),
+            }
+        } else if tag == "key" {
+            match uilp_find_key(proj, ctx_id) {
+                .Some(k) => k.text.clone(),
+                .None => ctx_id.clone(),
+            }
+        } else if tag == "zoom" {
+            match uilp_find_zoom(proj, ctx_id) {
+                .Some(z) => "Zoom ×${uilp_fmt2(z.scale)}",
+                .None => "Zoom Segment",
+            }
+        } else if tag == "blur" {
+            "Blur Block"
+        } else {
+            "Camera Fullscreen"
+        }
+        uilp_draw_context_header(gfx, mut hits, badge, item_name, x, y, w, app.mouse_x, app.mouse_y)
+    } else {
+        uilp_draw_tab_header(gfx, mut hits, app.left_tab, app, x, y, w)
+    }
+
+    let vy = y + M_PANEL_HEADER_H
+    let vh = h - M_PANEL_HEADER_H
+    if vh <= 0.0 {
+        hits.add(HitZone {
+            id: "panel/media-splitter",
+            kind: "splitter",
+            label: "",
+            x: x + w - 8.0,
+            y,
+            w: 8.0,
+            h,
+            z: ULP_Z_SPLITTER,
+            cursor: CURSOR_EW_RESIZE,
+            selected: false,
+            clickable: true,
+        })
+        return
+    }
+
+    let scroll = if app.left_scroll_y.is_finite() && app.left_scroll_y > 0.0 { app.left_scroll_y } else { 0.0 }
+    let y0 = vy + 10.0 - scroll
+
+    gfx_push_clip(gfx, x, vy, w, vh)
+    if live_ctx {
+        if tag == "clip" {
+            if proj.find_clip(ctx_id) is .Some(c) {
+                uilp_draw_clip_ctx(gfx, mut hits, mut app, proj, c, x, y0, w, vy, vh)
+            }
+        } else if tag == "zoom" {
+            if uilp_find_zoom(proj, ctx_id) is .Some(z) {
+                uilp_draw_zoom_ctx(gfx, mut hits, mut app, proj, z, x, y0, w, vy, vh)
+            }
+        } else if tag == "blur" {
+            if uilp_find_blur(proj, ctx_id) is .Some(b) {
+                uilp_draw_blur_ctx(gfx, mut hits, mut app, b, x, y0, w, vy, vh)
+            }
+        } else {
+            uilp_draw_simple_ctx(gfx, mut hits, app, tag, ctx_id, proj, x, y0, w, vy, vh)
+        }
+    } else {
+        match app.left_tab {
+            .Media => uilp_draw_media_tab(gfx, mut hits, app, x, y0, w, vy, vh),
+            .Canvas => uilp_draw_canvas_tab(gfx, mut hits, mut app, proj, x, y0, w, vy, vh),
+            .Effects => uilp_draw_effects_tab(gfx, mut hits, app, proj, x, y0, w, vy, vh),
+            .Cursor => uilp_draw_cursor_tab(gfx, mut hits, mut app, proj, x, y0, w, vy, vh),
+            .Audio => uilp_draw_audio_tab(gfx, mut hits, mut app, proj, x, y0, w, vy, vh),
+            .Text => uilp_draw_text_tab(gfx, mut hits, app, proj, x, y0, w, vy, vh),
+        }
+    }
+    gfx_pop_clip(gfx)
+
+    let sx = x + w - 8.0
+    if is_hovered(app.mouse_x, app.mouse_y, sx, y, 8.0, h) {
+        gfx_fill_rect(gfx, x + w - 3.0, y, 3.0, h, 0.0, PAL_STEEL_DIM)
+    }
+    hits.add(HitZone {
+        id: "panel/media-splitter",
+        kind: "splitter",
+        label: "",
+        x: sx,
+        y,
+        w: 8.0,
+        h,
+        z: ULP_Z_SPLITTER,
+        cursor: CURSOR_EW_RESIZE,
+        selected: false,
+        clickable: true,
+    })
+}
+
+// -- Click handlers ----------------------------------------------------------------------------
+
+priv fn uilp_tp() -> sf_core.TransformPatch {
+    sf_core.TransformPatch {
+        x: .None,
+        y: .None,
+        width: .None,
+        height: .None,
+        scale: .None,
+        rotation: .None,
+        opacity: .None,
+        radius: .None,
+    }
+}
+
+priv fn uilp_mask_from_slug(s: str) -> Option<sf_core.MaskShape> {
+    match sf_app.ascii_lower_str(s) {
+        "rounded" => .Some(sf_core.MaskShape.Rounded),
+        "circle" => .Some(sf_core.MaskShape.Circle),
+        "square" => .Some(sf_core.MaskShape.Square),
+        "rect" | "rectangle" => .Some(sf_core.MaskShape.Rectangle),
+        "full" => .Some(sf_core.MaskShape.Full),
+        _ => .None,
+    }
+}
+
+priv fn uilp_frame_slug_to_idx(s: str) -> i32 {
+    match sf_app.ascii_lower_str(s) {
+        "none" => 0,
+        "macos" | "mac" => 1,
+        "browser" => 2,
+        "laptop" => 3,
+        "phone" => 4,
+        _ => -1,
+    }
+}
+
+priv fn uilp_zoom_effect_from_slug(s: str) -> Option<sf_core.ZoomEffect> {
+    match sf_app.ascii_lower_str(s) {
+        "classic" => .Some(sf_core.ZoomEffect.Classic),
+        "tilt-3d" | "tilt3d" | "tilt" | "3d" => .Some(sf_core.ZoomEffect.Tilt3d),
+        "float" => .Some(sf_core.ZoomEffect.Float),
+        "lens" => .Some(sf_core.ZoomEffect.Lens),
+        _ => .None,
+    }
+}
+
+priv fn uilp_pick_media_file() -> str needs { WinExRaw, std.sys.Env } {
+    provide { std.mem.Arena } {
+        let title = std.ffi.CStr.from_str("Import media") catch {
+            std.Malformed { .. } => return ""
+        }
+        let home = std.sys.Env.var("HOME") ?? ""
+        let initial_dir = if home.is_empty() { "" } else { "${home}/" }
+        let def_name = std.ffi.CStr.from_str(initial_dir) catch {
+            std.Malformed { .. } => return ""
+        }
+        let buf = Vec.filled<u8>(4096u64, 0u8)
+        let n = WinExRaw.file_dialog(DLG_OPEN_MEDIA, title, def_name, mut buf.view_of_mut())
+        if n <= 0 {
+            return ""
+        }
+        let len: u64 = if n > 4095 { 4095u64 } else { n.to_u64() }
+        return std.text.from_utf8_lossy(buf.view_of()[0..len])
+    }
+}
+
+pub fn handle_left_click(
+    mut app: EditorApp,
+    hit_id: str,
+    now_ms: f64,
+) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, sf_media.FfRaw, sf_io.AudioRaw, WinExRaw } {
+    // -- Icon rail tabs -------------------------------------------------------------------------
+    if hit_id == "rail/media" { app.activate_left_tab(.Media); return true }
+    if hit_id == "rail/canvas" { app.activate_left_tab(.Canvas); return true }
+    if hit_id == "rail/effects" { app.activate_left_tab(.Effects); return true }
+    if hit_id == "rail/cursor" { app.activate_left_tab(.Cursor); return true }
+    if hit_id == "rail/audio" { app.activate_left_tab(.Audio); return true }
+    if hit_id == "rail/text" { app.activate_left_tab(.Text); return true }
+
+    // -- Panel chrome & context close -------------------------------------------------------------
+    if hit_id == "panel/toggle-media" {
+        app.collapse_media = !app.collapse_media
+        return true
+    }
+    if hit_id == "panel/media-splitter" {
+        return true
+    }
+    if hit_id == "ctx/close" {
+        app.select_context(.None)
+        return true
+    }
+
+    // -- Media library ----------------------------------------------------------------------------
+    if hit_id == "media/import" {
+        let path = uilp_pick_media_file()
+        if !path.is_empty() {
+            let _ = app.import_media_file(path, false, now_ms)
+        }
+        return true
+    }
+    if hit_id == "media/open-demo" || hit_id == "media/open_demo" {
+        app.open_demo(now_ms)
+        return true
+    }
+    if hit_id == "media/filter/all" { app.media_filter = .All; return true }
+    if hit_id == "media/filter/video" { app.media_filter = .Video; return true }
+    if hit_id == "media/filter/image" { app.media_filter = .Image; return true }
+    if hit_id == "media/filter/audio" { app.media_filter = .Audio; return true }
+    if hit_id.starts_with("media/place/") {
+        let asset_id = uilp_after(hit_id, "media/place/")
+        if asset_id.is_empty() { return false }
+        app.place_bin_asset(asset_id, now_ms)
+        return true
+    }
+
+    // -- Context Clip actions ---------------------------------------------------------------------
+    let proj = app.store.project_cloned()
+    if hit_id == "ctx/clip/fill" {
+        let cid = uilp_context_clip_id(app)
+        if cid.is_empty() { return false }
+        let p = uilp_tp()
+        p.x = .Some(0.0)
+        p.y = .Some(0.0)
+        p.width = .Some(proj.canvas.width.to_f64())
+        p.height = .Some(proj.canvas.height.to_f64())
+        p.scale = .Some(1.0)
+        let _ = uilp_commit_click(mut app, "Fill canvas", sf_core.set_clip_transform(proj, cid, p), now_ms)
+        return true
+    }
+    if hit_id == "ctx/clip/center" {
+        let cid = uilp_context_clip_id(app)
+        if cid.is_empty() { return false }
+        if proj.find_clip(cid) is .Some(c) {
+            let cw = proj.canvas.width.to_f64()
+            let ch = proj.canvas.height.to_f64()
+            let p = uilp_tp()
+            p.x = .Some((cw - c.transform.width) * 0.5)
+            p.y = .Some((ch - c.transform.height) * 0.5)
+            let _ = uilp_commit_click(mut app, "Center clip", sf_core.set_clip_transform(proj, cid, p), now_ms)
+        }
+        return true
+    }
+    if hit_id.starts_with("ctx/clip/mask/") {
+        let slug = uilp_after(hit_id, "ctx/clip/mask/")
+        let .Some(shape) = uilp_mask_from_slug(slug) else { return false }
+        let cid = uilp_context_clip_id(app)
+        if cid.is_empty() { return false }
+        let ms = match proj.find_clip(cid) {
+            .Some(c) => match c.mask {
+                .Some(m) => m.clone(),
+                .None => sf_core.MaskStyle.default(),
+            },
+            .None => sf_core.MaskStyle.default(),
+        }
+        ms.shape = shape
+        let patch = sf_core.ClipPatch.default()
+        patch.mask = .Some(.Some(ms))
+        let _ = uilp_commit_click(mut app, "Mask shape", sf_core.update_clip(proj, cid, patch), now_ms)
+        return true
+    }
+    if hit_id.starts_with("ctx/clip/frame/") {
+        let slug = uilp_after(hit_id, "ctx/clip/frame/")
+        let fidx = uilp_frame_slug_to_idx(slug)
+        if fidx < 0 { return false }
+        let cid = uilp_context_clip_id(app)
+        if cid.is_empty() { return false }
+        let f_color: Option<str> = match proj.find_clip(cid) {
+            .Some(c) => match c.frame {
+                .Some(df) => df.color.clone(),
+                .None => .None,
+            },
+            .None => .None,
+        }
+        let f_opt: Option<sf_core.DeviceFrame> = match fidx {
+            1 => .Some(sf_core.DeviceFrame { kind: sf_core.DeviceFrameKind.Macos, color: f_color.clone() }),
+            2 => .Some(sf_core.DeviceFrame { kind: sf_core.DeviceFrameKind.Browser, color: f_color.clone() }),
+            3 => .Some(sf_core.DeviceFrame { kind: sf_core.DeviceFrameKind.Laptop, color: f_color.clone() }),
+            4 => .Some(sf_core.DeviceFrame { kind: sf_core.DeviceFrameKind.Phone, color: f_color }),
+            _ => .None,
+        }
+        let patch = sf_core.ClipPatch.default()
+        patch.frame = .Some(f_opt)
+        let _ = uilp_commit_click(mut app, "Device frame", sf_core.update_clip(proj, cid, patch), now_ms)
+        return true
+    }
+    if hit_id == "ctx/clip/matte" {
+        let cid = uilp_context_clip_id(app)
+        if cid.is_empty() { return false }
+        if proj.find_clip(cid) is .Some(c) {
+            let eff = c.effects.clone()
+            let on = !(eff.matte ?? false)
+            eff.matte = .Some(on)
+            eff.background_blur = .Some(on)
+            let patch = sf_core.ClipPatch.default()
+            patch.effects = .Some(eff)
+            let _ = uilp_commit_click(mut app, "Portrait matte", sf_core.update_clip(proj, cid, patch), now_ms)
+        }
+        return true
+    }
+    if hit_id == "ctx/clip/mute" {
+        let cid = uilp_context_clip_id(app)
+        if cid.is_empty() { return false }
+        if proj.find_clip(cid) is .Some(c) {
+            let patch = sf_core.ClipPatch.default()
+            patch.muted = .Some(!c.muted)
+            let _ = uilp_commit_click(mut app, "Mute clip", sf_core.update_clip(proj, cid, patch), now_ms)
+        }
+        return true
+    }
+    if hit_id == "ctx/clip/split" {
+        let cid = uilp_context_clip_id(app)
+        if cid.is_empty() { return false }
+        let next = sf_core.split_clip(proj, cid, app.transport.time())
+        if !uilp_commit_click(mut app, "Split clip", next, now_ms) {
+            app.toast_info("Nothing to split", "Move the playhead inside the clip to split it.", now_ms)
+        }
+        return true
+    }
+    if hit_id == "ctx/clip/duplicate" {
+        let cid = uilp_context_clip_id(app)
+        if cid.is_empty() { return false }
+        let next = sf_core.duplicate_clip(proj, cid)
+        let _ = uilp_commit_click(mut app, "Duplicate clip", next, now_ms)
+        return true
+    }
+    if hit_id == "ctx/clip/delete" {
+        let cid = uilp_context_clip_id(app)
+        if cid.is_empty() { return false }
+        let next = sf_core.remove_clip(proj, cid)
+        app.context = .None
+        app.store.select_clip(.None)
+        let _ = uilp_commit_click(mut app, "Delete clip", next, now_ms)
+        return true
+    }
+
+    // -- Context Zoom actions ---------------------------------------------------------------------
+    if hit_id.starts_with("ctx/zoom/effect/") {
+        let slug = uilp_after(hit_id, "ctx/zoom/effect/")
+        let .Some(ze) = uilp_zoom_effect_from_slug(slug) else { return false }
+        let zid = uilp_context_zoom_id(app)
+        if zid.is_empty() { return false }
+        let list = (proj.zooms ?? []).clone()
+        for i in 0..list.len() {
+            if list[i].id == zid {
+                let z = list[i].clone()
+                z.effect = .Some(ze)
+                list[i] = z
+            }
+        }
+        let next = proj.clone()
+        next.zooms = .Some(list)
+        let _ = uilp_commit_click(mut app, "Zoom effect", next, now_ms)
+        return true
+    }
+    if hit_id == "ctx/zoom/spotlight" {
+        let zid = uilp_context_zoom_id(app)
+        if zid.is_empty() { return false }
+        let list = (proj.zooms ?? []).clone()
+        for i in 0..list.len() {
+            if list[i].id == zid {
+                let z = list[i].clone()
+                let sp = match z.spotlight {
+                    .Some(s) => s,
+                    .None => sf_engine.editor.default_zoom_spotlight(),
+                }
+                sp.enabled = !sp.enabled
+                z.spotlight = .Some(sp)
+                list[i] = z
+            }
+        }
+        let next = proj.clone()
+        next.zooms = .Some(list)
+        let _ = uilp_commit_click(mut app, "Spotlight", next, now_ms)
+        return true
+    }
+    if hit_id == "ctx/zoom/delete" {
+        let zid = uilp_context_zoom_id(app)
+        if zid.is_empty() { return false }
+        let next = sf_engine.editor.remove_zoom(proj, zid)
+        app.context = .None
+        let _ = uilp_commit_click(mut app, "Delete zoom", next, now_ms)
+        return true
+    }
+
+    // -- Context Blur actions ---------------------------------------------------------------------
+    if hit_id.starts_with("ctx/blur/follow/") {
+        let slug = sf_app.ascii_lower_str(uilp_after(hit_id, "ctx/blur/follow/"))
+        let fmode: sf_core.BlurFollowMode = match slug {
+            "fixed" => .Fixed,
+            "cursor" => .Cursor,
+            "zoom" => .Zoom,
+            _ => return false,
+        }
+        let bid = uilp_context_blur_id(app)
+        if bid.is_empty() { return false }
+        let list = (proj.blurs ?? []).clone()
+        for i in 0..list.len() {
+            if list[i].id == bid {
+                let b = list[i].clone()
+                b.follow = fmode
+                list[i] = b
+            }
+        }
+        let next = proj.clone()
+        next.blurs = .Some(list)
+        let _ = uilp_commit_click(mut app, "Blur follow", next, now_ms)
+        return true
+    }
+    if hit_id == "ctx/blur/delete" {
+        let bid = uilp_context_blur_id(app)
+        if bid.is_empty() { return false }
+        let list = (proj.blurs ?? []).clone()
+        list.retain { b => b.id != bid }
+        let next = proj.clone()
+        next.blurs = .Some(list)
+        app.context = .None
+        let _ = uilp_commit_click(mut app, "Remove blur", next, now_ms)
+        return true
+    }
+    if hit_id == "ctx/delete" {
+        app.delete_selected()
+        return true
+    }
+
+    // -- Canvas & Background ----------------------------------------------------------------------
+    if hit_id.starts_with("canvas/aspect/") {
+        let slug = uilp_after(hit_id, "canvas/aspect/")
+        let next = proj.clone()
+        match slug {
+            "16:9" | "16-9" | "16_9" => { next.canvas.width = 1920u32; next.canvas.height = 1080u32 },
+            "9:16" | "9-16" | "9_16" => { next.canvas.width = 1080u32; next.canvas.height = 1920u32 },
+            "1:1" | "1-1" | "1_1" => { next.canvas.width = 1080u32; next.canvas.height = 1080u32 },
+            _ => return false,
+        }
+        let _ = uilp_commit_click(mut app, "Canvas aspect", next, now_ms)
+        return true
+    }
+    let bg_type_prefix = if hit_id.starts_with("bg/type/") {
+        "bg/type/"
+    } else if hit_id.starts_with("background/type/") {
+        "background/type/"
+    } else {
+        ""
+    }
+    if !bg_type_prefix.is_empty() {
+        let slug = sf_app.ascii_lower_str(uilp_after(hit_id, bg_type_prefix))
+        let next = proj.clone()
+        if slug == "gradient" {
+            next.background.kind = sf_core.BackgroundType.Gradient
+            next.background.preset = .None
+        } else if slug == "solid" || slug == "color" {
+            next.background.kind = sf_core.BackgroundType.Color
+            next.background.preset = .None
+        } else if slug == "shader" {
+            next.background.kind = sf_core.BackgroundType.Gradient
+            if next.background.preset.is_none() {
+                next.background.preset = .Some(sf_core.GradientPreset.Aurora)
+            }
+        } else {
+            return false
+        }
+        let _ = uilp_commit_click(mut app, "Background type", next, now_ms)
+        return true
+    }
+    if hit_id.starts_with("bg/grad/") {
+        let gid = uilp_after(hit_id, "bg/grad/")
+        for item in curated_gradients() {
+            if item.id == gid {
+                let next = proj.clone()
+                next.background.kind = sf_core.BackgroundType.Gradient
+                next.background.from = item.from_hex.clone()
+                next.background.to = item.to_hex.clone()
+                next.background.angle = item.angle
+                next.background.preset = .None
+                let _ = uilp_commit_click(mut app, "Background gradient", next, now_ms)
+                return true
+            }
+        }
+        return false
+    }
+    if hit_id.starts_with("bg/shader/") {
+        let sid = uilp_after(hit_id, "bg/shader/")
+        for item in curated_shaders() {
+            if item.id == sid {
+                let next = proj.clone()
+                next.background.kind = sf_core.BackgroundType.Gradient
+                next.background.from = item.from_hex.clone()
+                next.background.to = item.to_hex.clone()
+                next.background.angle = item.angle
+                next.background.preset = sf_core.GradientPreset.from_str(item.shader_preset)
+                let _ = uilp_commit_click(mut app, "Background shader", next, now_ms)
+                return true
+            }
+        }
+        return false
+    }
+
+    // -- Effects ----------------------------------------------------------------------------------
+    if hit_id.starts_with("fx/zoom_effect/") {
+        let .Some(ze) = uilp_zoom_effect_from_slug(uilp_after(hit_id, "fx/zoom_effect/")) else { return false }
+        let next = proj.clone()
+        next.extra.insert(sf_core.ZOOM_EFFECT_KEY.clone(), std.json.Value.Str { value: ze.as_str() })
+        let _ = uilp_commit_click(mut app, "Zoom effect", next, now_ms)
+        return true
+    }
+    if hit_id == "fx/auto_zoom" {
+        let paths = sf_storage.BundlePaths.new(app.bundle_path)
+        let next = proj.clone()
+        let total_added = 0u64
+        let with_tel = 0u64
+        for t in proj.tracks {
+            for c in t.clips {
+                if c.kind == sf_core.ClipKind.Screen {
+                    if sf_storage.telemetry_for_clip(proj, c.id, paths) is .Some(tel) {
+                        with_tel += 1
+                        let plan = sf_engine.autoedit.plan_auto_zoom(tel, sf_engine.autoedit.AutoZoomOptions.default())
+                        let res_opt: Option<sf_engine.autoedit.AutoZoomApplyResult> = try {
+                            .Some(sf_engine.autoedit.apply_auto_zoom_with_options(next, c.id, plan, sf_engine.autoedit.ApplyAutoZoomOptions.default())?)
+                        } catch {
+                            err => {
+                                let _ = err
+                                .None
+                            }
+                        }
+                        if res_opt is .Some(res) {
+                            next = res.project
+                            total_added += res.added
+                        }
+                    }
+                }
+            }
+        }
+        if with_tel == 0 {
+            app.toast_info("No recording telemetry", "Record a screen take with telemetry first to auto-zoom.", now_ms)
+        } else {
+            let _ = uilp_commit_click(mut app, "Auto-zoom", next, now_ms)
+            app.toast_info("Auto-Zoom complete", "Generated ${total_added} zoom segment(s).", now_ms)
+        }
+        return true
+    }
+    if hit_id == "fx/add_zoom" {
+        app.add_zoom_at_playhead()
+        uilp_touch(mut app)
+        return true
+    }
+    if hit_id == "fx/add_blur" {
+        app.add_blur_at_playhead()
+        uilp_touch(mut app)
+        return true
+    }
+    if hit_id == "fx/add_cam" {
+        app.add_camera_focus_at_playhead()
+        uilp_touch(mut app)
+        return true
+    }
+
+    // -- Cursor -----------------------------------------------------------------------------------
+    if hit_id == "cur/visible" || hit_id.starts_with("cur/style/") || hit_id == "cur/idle_hide" {
+        let target = uilp_cursor_clip(proj, app.store.selected_clip())
+        let .Some(clip) = target else { return true }
+        let eff = clip.effects.clone()
+        let label = "Cursor style"
+        if hit_id == "cur/visible" {
+            eff.cursor = !eff.cursor
+            label = "Cursor visibility"
+        } else if hit_id == "cur/idle_hide" {
+            if eff.cursor_idle_hide.is_some() {
+                eff.cursor_idle_hide = .None
+            } else {
+                eff.cursor_idle_hide = .Some(2.0)
+            }
+            label = "Cursor idle hide"
+        } else {
+            let slug = uilp_after(hit_id, "cur/style/")
+            let cst: sf_core.CursorStyle = match sf_app.ascii_lower_str(slug) {
+                "precise" => .Precise,
+                "soft" => .Soft,
+                "outline" => .Outline,
+                _ => return false,
+            }
+            eff.cursor_style = .Some(cst)
+            eff.cursor = true
+        }
+        let patch = sf_core.ClipPatch.default()
+        patch.effects = .Some(eff)
+        let _ = uilp_commit_click(mut app, label, sf_core.update_clip(proj, clip.id, patch), now_ms)
+        return true
+    }
+
+    // -- Audio ------------------------------------------------------------------------------------
+    if hit_id == "aud/mute" {
+        if uilp_audio_target(proj, app.store.selected_clip()) is .Some(c) {
+            let patch = sf_core.ClipPatch.default()
+            patch.muted = .Some(!c.muted)
+            let _ = uilp_commit_click(mut app, "Mute audio", sf_core.update_clip(proj, c.id, patch), now_ms)
+        }
+        return true
+    }
+    if hit_id == "aud/add_track" {
+        let next = sf_core.add_track(proj, sf_core.TrackKind.Audio, .None)
+        let _ = uilp_commit_click(mut app, "Add audio track", next, now_ms)
+        return true
+    }
+    if hit_id == "aud/gen_sfx" {
+        let paths = sf_storage.BundlePaths.new(app.bundle_path)
+        let opts = sf_engine.autoedit.SfxPlanOptions.default()
+        opts.include_typing = true
+        let next = proj.clone()
+        let clicks = 0u64
+        let bursts = 0u64
+        let found_tel = 0u64
+        for t in proj.tracks {
+            for c in t.clips {
+                if c.kind == sf_core.ClipKind.Screen || c.kind == sf_core.ClipKind.Video {
+                    if sf_storage.telemetry_for_clip(proj, c.id, paths) is .Some(tel) {
+                        found_tel += 1
+                        let res = sf_engine.autoedit.apply_sfx_from_telemetry(next, c.id, tel, opts.clone(), true)
+                        next = res.project
+                        clicks += res.clicks
+                        bursts += res.bursts
+                    }
+                }
+            }
+        }
+        if found_tel == 0 {
+            app.toast_info("No input telemetry", "SFX generation needs recorded cursor/keyboard telemetry.", now_ms)
+        } else {
+            let _ = uilp_commit_click(mut app, "Generate SFX", next, now_ms)
+            app.toast_info("Click & typing SFX", "Added ${clicks} click(s) and ${bursts} typing block(s).", now_ms)
+        }
+        return true
+    }
+
+    // -- Text & Keystrokes ------------------------------------------------------------------------
+    if hit_id == "txt/open_captions" {
+        app.captions_ui.open = true
+        app.captions_ui.status_msg = ""
+        return true
+    }
+    if hit_id == "txt/add_caption" {
+        app.add_caption_at_playhead()
+        uilp_touch(mut app)
+        return true
+    }
+    if hit_id == "txt/add_key" {
+        app.add_keystroke_at_playhead()
+        uilp_touch(mut app)
+        return true
+    }
+    if hit_id == "txt/keys_enabled" {
+        let next = proj.clone()
+        let ks = next.keystroke_style ?? sf_core.KeystrokeOverlayStyle.default()
+        ks.enabled = !ks.enabled
+        next.keystroke_style = .Some(ks)
+        let _ = uilp_commit_click(mut app, "Keystroke overlay", next, now_ms)
+        return true
+    }
+    if hit_id.starts_with("txt/caption/") {
+        let cid = uilp_after(hit_id, "txt/caption/")
+        if cid.is_empty() { return false }
+        app.select_context(.Some(.Caption(cid)))
+        return true
+    }
+    if hit_id.starts_with("txt/key/") {
+        let kid = uilp_after(hit_id, "txt/key/")
+        if kid.is_empty() { return false }
+        app.select_context(.Some(.Keystroke(kid)))
+        return true
+    }
+
+    false
+}
+
+// -- Slider handler ----------------------------------------------------------------------------
+
+pub fn handle_left_slider(mut app: EditorApp, slider_id: str, frac: f32) -> bool {
+    let f = uilp_clamp01(frac)
+    let proj = app.store.project_cloned()
+
+    if slider_id == "sl/bg/padding" {
+        let next = proj.clone()
+        next.background.padding = .Some(uilp_map(f, 0.0, 100.0))
+        let _ = uilp_commit(mut app, "Scene padding", next)
+        return true
+    }
+    if slider_id == "sl/bg/blur" {
+        let next = proj.clone()
+        next.background.blur = uilp_map(f, 0.0, 100.0)
+        let _ = uilp_commit(mut app, "Background blur", next)
+        return true
+    }
+
+    if slider_id.starts_with("sl/clip/") {
+        let cid = uilp_context_clip_id(app)
+        let .Some(clip) = proj.find_clip(cid) else { return false }
+        let next = proj.clone()
+        if slider_id == "sl/clip/scale" {
+            let p = uilp_tp()
+            p.scale = .Some(uilp_map(f, 0.25, 3.0))
+            next = sf_core.set_clip_transform(proj, cid, p)
+        } else if slider_id == "sl/clip/opacity" {
+            let p = uilp_tp()
+            p.opacity = .Some(uilp_map(f, 0.0, 1.0))
+            next = sf_core.set_clip_transform(proj, cid, p)
+        } else if slider_id == "sl/clip/radius" {
+            let p = uilp_tp()
+            p.radius = .Some(uilp_map(f, 0.0, 160.0))
+            next = sf_core.set_clip_transform(proj, cid, p)
+        } else if slider_id == "sl/clip/rotation" {
+            let p = uilp_tp()
+            p.rotation = .Some(uilp_map(f, -180.0, 180.0))
+            next = sf_core.set_clip_transform(proj, cid, p)
+        } else if slider_id == "sl/clip/shadow_op" {
+            let sh = match clip.shadow {
+                .Some(s) => s,
+                .None => sf_core.Shadow.default(),
+            }
+            sh.opacity = .Some(uilp_map(f, 0.0, 1.0))
+            if sh.blur.is_none() {
+                sh.blur = .Some(24.0)
+            }
+            let patch = sf_core.ClipPatch.default()
+            patch.shadow = .Some(.Some(sh))
+            next = sf_core.update_clip(proj, cid, patch)
+        } else if slider_id == "sl/clip/shadow_blur" {
+            let sh = match clip.shadow {
+                .Some(s) => s,
+                .None => sf_core.Shadow.default(),
+            }
+            sh.blur = .Some(uilp_map(f, 0.0, 100.0))
+            if sh.opacity.is_none() {
+                sh.opacity = .Some(0.35)
+            }
+            let patch = sf_core.ClipPatch.default()
+            patch.shadow = .Some(.Some(sh))
+            next = sf_core.update_clip(proj, cid, patch)
+        } else if slider_id == "sl/clip/matte_soft" {
+            let v = uilp_map(f, 0.0, 1.0)
+            let eff = clip.effects.clone()
+            eff.matte_softness = .Some(v)
+            eff.background_blur_strength = .Some(v)
+            let patch = sf_core.ClipPatch.default()
+            patch.effects = .Some(eff)
+            next = sf_core.update_clip(proj, cid, patch)
+        } else if slider_id == "sl/clip/volume" {
+            let patch = sf_core.ClipPatch.default()
+            patch.volume = .Some(uilp_map(f, 0.0, 1.5))
+            next = sf_core.update_clip(proj, cid, patch)
+        } else if slider_id == "sl/clip/fade_in" {
+            let patch = sf_core.ClipPatch.default()
+            patch.fade_in = .Some(uilp_map(f, 0.0, uilp_fade_max(clip.duration)))
+            next = sf_core.update_clip(proj, cid, patch)
+        } else if slider_id == "sl/clip/fade_out" {
+            let patch = sf_core.ClipPatch.default()
+            patch.fade_out = .Some(uilp_map(f, 0.0, uilp_fade_max(clip.duration)))
+            next = sf_core.update_clip(proj, cid, patch)
+        } else {
+            return false
+        }
+        let _ = uilp_commit(mut app, "Adjust clip", next)
+        return true
+    }
+
+    if slider_id.starts_with("sl/zoom/") {
+        let zid = uilp_context_zoom_id(app)
+        if zid.is_empty() { return false }
+        let list = (proj.zooms ?? []).clone()
+        let found = false
+        for i in 0..list.len() {
+            if list[i].id == zid {
+                found = true
+                let z = list[i].clone()
+                if slider_id == "sl/zoom/scale" {
+                    z.scale = uilp_map(f, 1.0, 3.0)
+                } else if slider_id == "sl/zoom/fx" {
+                    z.focus.x = uilp_map(f, 0.0, 1.0)
+                    z.focus.mode = sf_core.ZoomFocusMode.Fixed
+                } else if slider_id == "sl/zoom/fy" {
+                    z.focus.y = uilp_map(f, 0.0, 1.0)
+                    z.focus.mode = sf_core.ZoomFocusMode.Fixed
+                } else {
+                    return false
+                }
+                list[i] = z
+            }
+        }
+        if !found { return false }
+        let next = proj.clone()
+        next.zooms = .Some(list)
+        let _ = uilp_commit(mut app, "Adjust zoom", next)
+        return true
+    }
+
+    if slider_id.starts_with("sl/blur/") {
+        let bid = uilp_context_blur_id(app)
+        if bid.is_empty() { return false }
+        let list = (proj.blurs ?? []).clone()
+        let found = false
+        for i in 0..list.len() {
+            if list[i].id == bid {
+                found = true
+                let b = list[i].clone()
+                if slider_id == "sl/blur/strength" {
+                    b.strength = uilp_map(f, 0.0, 1.0)
+                } else if slider_id == "sl/blur/feather" {
+                    b.feather = uilp_map(f, 0.0, 0.5)
+                } else {
+                    return false
+                }
+                list[i] = b
+            }
+        }
+        if !found { return false }
+        let next = proj.clone()
+        next.blurs = .Some(list)
+        let _ = uilp_commit(mut app, "Adjust blur", next)
+        return true
+    }
+
+    if slider_id == "sl/cur/size" || slider_id == "sl/cur/motion_blur" {
+        let target = uilp_cursor_clip(proj, app.store.selected_clip())
+        let .Some(clip) = target else { return false }
+        let eff = clip.effects.clone()
+        let label = "Cursor size"
+        if slider_id == "sl/cur/size" {
+            eff.cursor_size = .Some(uilp_map(f, 0.2, 4.0))
+            label = "Cursor size"
+        } else {
+            eff.motion_blur = uilp_map(f, 0.0, 1.0)
+            label = "Cursor motion blur"
+        }
+        let patch = sf_core.ClipPatch.default()
+        patch.effects = .Some(eff)
+        let next = sf_core.update_clip(proj, clip.id, patch)
+        let _ = uilp_commit(mut app, label, next)
+        return true
+    }
+
+    if slider_id == "sl/aud/volume" {
+        let target = uilp_audio_target(proj, app.store.selected_clip())
+        let .Some(clip) = target else { return false }
+        let patch = sf_core.ClipPatch.default()
+        patch.volume = .Some(uilp_map(f, 0.0, 1.5))
+        let next = sf_core.update_clip(proj, clip.id, patch)
+        let _ = uilp_commit(mut app, "Volume", next)
+        return true
+    }
+
+    false
+}
+
+
+
+// -- Tests -------------------------------------------------------------------------------------
+
+priv fn uilp_test_has_hit(hits: HitList, id: str) -> bool {
+    for z in hits.zones {
+        if z.id == id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn uilp_test_write_png(name: str, c: GfxCanvas) needs { std.sys.Fs, GfxRaw } fails { std.sys.IoError } {
+    let rgba = gfx_to_rgba_vec(c)
+    let png = sf_render.png.encode_rgba_png(c.width, c.height, rgba.view_of())
+    let _ = std.sys.Fs.write(name, png)?
+}
+
+test "left panel rail tabs media grid context controls and handlers" {
+    provide { std.sys.Host, sf_media.FfRaw, sf_io.AudioRaw, sf_io.CapRaw, GfxRaw, WinExRaw } {
+        let a = EditorApp.from_project(sf_core.create_demo_project(), "/tmp/ezdit-ui-left-panel-test")
+        defer a.destroy()
+        let now_ms = 1_000.0
+
+        // Populate synthetic media bin with thumbnail + placeholders.
+        let px = Vec.filled<u8>(4u64 * 4u64 * 4u64, 200u8)
+        a.media_bin.push(MediaBinItem {
+            id: "asset-vid",
+            name: "screen-take.mp4",
+            kind: sf_core.MediaKind.Video,
+            path: "/tmp/screen-take.mp4",
+            duration: 65.0,
+            width: 1920,
+            height: 1080,
+            file_size: 1024,
+            thumb: .Some(ThumbRgba { width: 4, height: 4, pixels: px.clone() }),
+            waveform: [],
+        })
+        a.media_bin.push(MediaBinItem {
+            id: "asset-img",
+            name: "still.png",
+            kind: sf_core.MediaKind.Image,
+            path: "/tmp/still.png",
+            duration: 0.0,
+            width: 800,
+            height: 600,
+            file_size: 512,
+            thumb: .None,
+            waveform: [],
+        })
+        a.media_bin.push(MediaBinItem {
+            id: "asset-aud",
+            name: "voice.wav",
+            kind: sf_core.MediaKind.Audio,
+            path: "/tmp/voice.wav",
+            duration: 12.0,
+            width: 0,
+            height: 0,
+            file_size: 256,
+            thumb: .None,
+            waveform: [],
+        })
+
+        let c = gfx_create(1400, 1100)
+        defer gfx_destroy(mut c)
+        let hits = HitList.new()
+
+        draw_icon_rail(c, mut hits, a, 0.0, 0.0, 800.0)
+        for rid in ["rail/media", "rail/canvas", "rail/effects", "rail/cursor", "rail/audio", "rail/text"] {
+            assert uilp_test_has_hit(hits, rid)
+        }
+
+        draw_left_panel(c, mut hits, mut a, 68.0, 0.0, 360.0, 800.0)
+        for mid in ["panel/toggle-media", "panel/media-splitter", "media/import", "media/filter/all", "media/filter/video", "media/filter/image", "media/filter/audio", "media/place/asset-vid", "media/place/asset-img", "media/place/asset-aud"] {
+            assert uilp_test_has_hit(hits, mid)
+        }
+        uilp_test_write_png("/tmp/opencode/left_panel_media.png", c)?
+
+        // Filter pills filter the rendered cards.
+        assert handle_left_click(mut a, "media/filter/audio", now_ms)
+        hits.clear()
+        draw_left_panel(c, mut hits, mut a, 68.0, 0.0, 360.0, 800.0)
+        assert uilp_test_has_hit(hits, "media/place/asset-aud")
+        assert !uilp_test_has_hit(hits, "media/place/asset-vid")
+        assert handle_left_click(mut a, "media/filter/all", now_ms)
+
+        // General tabs render their required controls.
+        assert handle_left_click(mut a, "rail/canvas", now_ms)
+        assert a.left_tab == .Canvas && !a.collapse_media
+        hits.clear()
+        draw_left_panel(c, mut hits, mut a, 68.0, 0.0, 360.0, 800.0)
+        for cid in ["canvas/aspect/16:9", "canvas/aspect/9:16", "canvas/aspect/1:1", "bg/grad/sage", "bg/grad/graphite", "bg/shader/aurora", "sl/bg/padding", "sl/bg/blur", "panel/toggle-media"] {
+            assert uilp_test_has_hit(hits, cid)
+        }
+        assert a.slider_rects.lookup("sl/bg/padding").is_some()
+        uilp_test_write_png("/tmp/opencode/left_panel_canvas.png", c)?
+
+        assert handle_left_click(mut a, "canvas/aspect/9:16", now_ms)
+        assert a.store.project().canvas.width == 1080u32 && a.store.project().canvas.height == 1920u32
+        assert handle_left_click(mut a, "canvas/aspect/16:9", now_ms)
+        assert a.store.project().canvas.width == 1920u32
+        assert handle_left_click(mut a, "bg/grad/sunset-coral", now_ms)
+        assert a.store.project().background.kind == sf_core.BackgroundType.Gradient
+        assert handle_left_click(mut a, "bg/shader/mesh", now_ms)
+        assert a.store.project().background.preset == .Some(sf_core.GradientPreset.Mesh)
+        assert handle_left_slider(mut a, "sl/bg/padding", 0.5)
+        assert a.store.project().background.padding == .Some(50.0)
+        assert handle_left_slider(mut a, "sl/bg/blur", 0.2)
+        assert (a.store.project().background.blur - 20.0).abs() < 1e-6
+
+        assert handle_left_click(mut a, "rail/effects", now_ms)
+        hits.clear()
+        draw_left_panel(c, mut hits, mut a, 68.0, 0.0, 360.0, 800.0)
+        for eid in ["fx/zoom_effect/classic", "fx/zoom_effect/tilt-3d", "fx/zoom_effect/float", "fx/zoom_effect/lens", "fx/auto_zoom", "fx/add_zoom", "fx/add_blur", "fx/add_cam"] {
+            assert uilp_test_has_hit(hits, eid)
+        }
+        assert handle_left_click(mut a, "fx/zoom_effect/float", now_ms)
+        assert uilp_project_zoom_effect(a.store.project()) == sf_core.ZoomEffect.Float
+
+        assert handle_left_click(mut a, "rail/cursor", now_ms)
+        hits.clear()
+        draw_left_panel(c, mut hits, mut a, 68.0, 0.0, 360.0, 800.0)
+        for curid in ["cur/visible", "cur/style/precise", "cur/style/soft", "cur/style/outline", "sl/cur/size", "cur/idle_hide", "sl/cur/motion_blur"] {
+            assert uilp_test_has_hit(hits, curid)
+        }
+        assert handle_left_click(mut a, "cur/style/soft", now_ms)
+        assert handle_left_slider(mut a, "sl/cur/size", 1.0)
+        assert handle_left_slider(mut a, "sl/cur/motion_blur", 0.5)
+        assert handle_left_click(mut a, "cur/idle_hide", now_ms)
+
+        assert handle_left_click(mut a, "rail/audio", now_ms)
+        hits.clear()
+        draw_left_panel(c, mut hits, mut a, 68.0, 0.0, 360.0, 800.0)
+        assert uilp_test_has_hit(hits, "aud/add_track")
+        assert uilp_test_has_hit(hits, "aud/gen_sfx")
+        let tracks_before = a.store.project().tracks.len()
+        assert handle_left_click(mut a, "aud/add_track", now_ms)
+        assert a.store.project().tracks.len() == tracks_before + 1
+
+        assert handle_left_click(mut a, "rail/text", now_ms)
+        hits.clear()
+        draw_left_panel(c, mut hits, mut a, 68.0, 0.0, 360.0, 800.0)
+        for tid in ["txt/open_captions", "txt/add_caption", "txt/add_key"] {
+            assert uilp_test_has_hit(hits, tid)
+        }
+        assert handle_left_click(mut a, "txt/open_captions", now_ms)
+        assert a.captions_ui.open
+        assert handle_left_click(mut a, "txt/add_caption", now_ms)
+        assert a.context.is_some()
+        assert handle_left_click(mut a, "ctx/close", now_ms)
+        assert a.context.is_none()
+
+        // Find a screen clip for Clip context checks.
+        let screen_id = ""
+        for t in a.store.project().tracks {
+            for cl in t.clips {
+                if cl.kind == sf_core.ClipKind.Screen && screen_id.is_empty() {
+                    screen_id = cl.id.clone()
+                }
+            }
+        }
+        assert !screen_id.is_empty()
+        a.select_context(.Some(.Clip(screen_id.clone())))
+        hits.clear()
+        draw_left_panel(c, mut hits, mut a, 68.0, 0.0, 360.0, 1000.0)
+        for cid in [
+            "ctx/close", "sl/clip/scale", "sl/clip/opacity", "sl/clip/radius", "sl/clip/rotation",
+            "ctx/clip/fill", "ctx/clip/center", "sl/clip/shadow_op", "sl/clip/shadow_blur",
+            "ctx/clip/mask/rounded", "ctx/clip/mask/circle", "ctx/clip/mask/square", "ctx/clip/mask/rect", "ctx/clip/mask/full",
+            "ctx/clip/frame/none", "ctx/clip/frame/macos", "ctx/clip/frame/browser", "ctx/clip/frame/laptop", "ctx/clip/frame/phone",
+            "ctx/clip/mute", "sl/clip/volume", "sl/clip/fade_in", "sl/clip/fade_out",
+            "ctx/clip/split", "ctx/clip/duplicate", "ctx/clip/delete",
+        ] {
+            assert uilp_test_has_hit(hits, cid)
+        }
+        assert a.slider_rects.lookup("sl/clip/scale").is_some()
+        uilp_test_write_png("/tmp/opencode/left_panel_clip_ctx.png", c)?
+
+        assert handle_left_click(mut a, "ctx/clip/mask/circle", now_ms)
+        assert handle_left_click(mut a, "ctx/clip/frame/macos", now_ms)
+        assert handle_left_slider(mut a, "sl/clip/scale", 0.5)
+        if a.store.project().find_clip(screen_id) is .Some(cl) {
+            assert (cl.transform.scale - 1.625).abs() < 1e-5
+            assert cl.mask.is_some() && cl.frame.is_some()
+        } else {
+            assert false
+        }
+        assert a.dirty_preview && a.dirty_save
+        assert handle_left_click(mut a, "ctx/clip/fill", now_ms)
+        assert handle_left_click(mut a, "ctx/clip/center", now_ms)
+        assert handle_left_click(mut a, "ctx/clip/mute", now_ms)
+        assert handle_left_slider(mut a, "sl/clip/volume", 0.5)
+        assert handle_left_slider(mut a, "sl/clip/shadow_op", 0.8)
+        assert handle_left_slider(mut a, "sl/clip/shadow_blur", 0.5)
+        assert handle_left_slider(mut a, "sl/clip/fade_in", 0.2)
+        assert handle_left_slider(mut a, "sl/clip/fade_out", 0.3)
+
+        assert handle_left_click(mut a, "ctx/clip/duplicate", now_ms)
+        a.undo()
+        a.select_context(.Some(.Clip(screen_id.clone())))
+        if a.store.project().find_clip(screen_id) is .Some(sc) {
+            a.seek(sc.start + sc.duration * 0.5)
+        }
+        assert handle_left_click(mut a, "ctx/clip/split", now_ms)
+        a.undo()
+
+        // Zoom context.
+        assert handle_left_click(mut a, "rail/effects", now_ms)
+        assert handle_left_click(mut a, "fx/add_zoom", now_ms)
+        assert a.context.is_some()
+        hits.clear()
+        draw_left_panel(c, mut hits, mut a, 68.0, 0.0, 360.0, 900.0)
+        for zid in ["sl/zoom/scale", "sl/zoom/fx", "sl/zoom/fy", "ctx/zoom/effect/classic", "ctx/zoom/effect/tilt-3d", "ctx/zoom/effect/float", "ctx/zoom/effect/lens", "ctx/zoom/spotlight", "ctx/zoom/delete"] {
+            assert uilp_test_has_hit(hits, zid)
+        }
+        uilp_test_write_png("/tmp/opencode/left_panel_zoom_ctx.png", c)?
+        assert handle_left_click(mut a, "ctx/zoom/effect/tilt-3d", now_ms)
+        assert handle_left_click(mut a, "ctx/zoom/spotlight", now_ms)
+        assert handle_left_slider(mut a, "sl/zoom/scale", 0.5)
+        assert handle_left_slider(mut a, "sl/zoom/fx", 0.25)
+        assert handle_left_slider(mut a, "sl/zoom/fy", 0.75)
+        assert handle_left_click(mut a, "ctx/zoom/delete", now_ms)
+        assert (a.store.project().zooms ?? []).is_empty()
+
+        // Blur context.
+        assert handle_left_click(mut a, "fx/add_blur", now_ms)
+        hits.clear()
+        draw_left_panel(c, mut hits, mut a, 68.0, 0.0, 360.0, 900.0)
+        for bid in ["sl/blur/strength", "sl/blur/feather", "ctx/blur/follow/fixed", "ctx/blur/follow/cursor", "ctx/blur/follow/zoom", "ctx/blur/delete"] {
+            assert uilp_test_has_hit(hits, bid)
+        }
+        assert handle_left_click(mut a, "ctx/blur/follow/cursor", now_ms)
+        assert handle_left_slider(mut a, "sl/blur/strength", 0.4)
+        assert handle_left_slider(mut a, "sl/blur/feather", 0.5)
+        assert handle_left_click(mut a, "ctx/blur/delete", now_ms)
+        assert (a.store.project().blurs ?? []).is_empty()
+
+        // CameraFocus / Caption / Keystroke contexts use ctx/delete.
+        assert handle_left_click(mut a, "fx/add_cam", now_ms)
+        hits.clear()
+        draw_left_panel(c, mut hits, mut a, 68.0, 0.0, 360.0, 900.0)
+        assert uilp_test_has_hit(hits, "ctx/delete")
+        let cam_n = a.store.project().camera_focus.len()
+        assert handle_left_click(mut a, "ctx/delete", now_ms)
+        assert a.store.project().camera_focus.len() == cam_n - 1
+
+        a.add_caption_at_playhead()
+        hits.clear()
+        draw_left_panel(c, mut hits, mut a, 68.0, 0.0, 360.0, 900.0)
+        assert uilp_test_has_hit(hits, "ctx/delete")
+        assert handle_left_click(mut a, "ctx/delete", now_ms)
+        assert a.context.is_none()
+
+        a.add_keystroke_at_playhead()
+        hits.clear()
+        draw_left_panel(c, mut hits, mut a, 68.0, 0.0, 360.0, 900.0)
+        assert uilp_test_has_hit(hits, "ctx/delete")
+        assert handle_left_click(mut a, "ctx/delete", now_ms)
+        assert a.context.is_none()
+
+        let _ = a.undo()
+    }
+}
+
+test "left panel empty media webcam context placement and undo" {
+    provide { std.sys.Host, sf_media.FfRaw, sf_io.AudioRaw, sf_io.CapRaw, GfxRaw, WinExRaw } {
+        let a = EditorApp.from_project(sf_core.create_demo_project(), "/tmp/ezdit-ui-left-panel-test2")
+        defer a.destroy()
+        let c = gfx_create(1280, 1000)
+        defer gfx_destroy(mut c)
+        let hits = HitList.new()
+
+        // Empty media bin shows prompt and Open Demo button.
+        hits.clear()
+        draw_left_panel(c, mut hits, mut a, 0.0, 0.0, 360.0, 700.0)
+        assert uilp_test_has_hit(hits, "media/open-demo")
+        assert uilp_test_has_hit(hits, "media/import")
+
+        // Place a bin asset via media/place/<id>.
+        let asset = sf_core.ProjectAsset {
+            id: "asset-place-1",
+            name: "extra.mp4",
+            rel_path: .Some("media/extra.mp4"),
+            abs_path: .None,
+            fingerprint: "",
+            metadata: sf_core.AssetMetadata {
+                kind: sf_core.MediaKind.Video,
+                duration: 8.0,
+                width: 1280,
+                height: 720,
+                has_video: true,
+                ..sf_core.AssetMetadata.default()
+            },
+            extra: Map.new(),
+        }
+        let p = a.store.project_cloned()
+        let assets = p.assets ?? []
+        assets.push(asset)
+        p.assets = .Some(assets)
+        a.store.replace("Seed asset", p)
+        a.rebuild_media_bin()
+        hits.clear()
+        draw_left_panel(c, mut hits, mut a, 0.0, 0.0, 360.0, 700.0)
+        assert uilp_test_has_hit(hits, "media/place/asset-place-1")
+        assert handle_left_click(mut a, "media/place/asset-place-1", 2_000.0)
+        let placed_id = a.store.selected_clip() ?? ""
+        assert !placed_id.is_empty()
+        assert a.context.is_some()
+
+        // Webcam context controls render and mutate.
+        let wp = a.store.project_cloned()
+        let wclip = sf_core.Clip {
+            id: "webcam-ctx-1",
+            name: "Webcam take",
+            kind: sf_core.ClipKind.Webcam,
+            start: 0.0,
+            duration: 6.0,
+            transform: sf_core.Transform { x: 40.0, y: 40.0, width: 480.0, height: 360.0, ..sf_core.Transform.default() },
+            ..sf_core.Clip.default()
+        }
+        wp.tracks[0].clips.push(wclip)
+        a.store.replace("Seed webcam", wp)
+        a.select_context(.Some(.Clip("webcam-ctx-1")))
+        hits.clear()
+        draw_left_panel(c, mut hits, mut a, 68.0, 0.0, 360.0, 1200.0)
+        assert uilp_test_has_hit(hits, "ctx/clip/matte")
+        assert uilp_test_has_hit(hits, "sl/clip/matte_soft")
+        assert handle_left_click(mut a, "ctx/clip/matte", 3_000.0)
+        assert handle_left_slider(mut a, "sl/clip/matte_soft", 0.8)
+        if a.store.project().find_clip("webcam-ctx-1") is .Some(wc) {
+            assert wc.effects.matte == .Some(true)
+            assert ((wc.effects.matte_softness ?? 0.0) - 0.8).abs() < 1e-5
+        } else {
+            assert false
+        }
+        uilp_test_write_png("/tmp/opencode/left_panel_webcam_ctx.png", c)?
+
+        // Slider edits push an undo entry and undo restores previous value.
+        assert handle_left_slider(mut a, "sl/clip/opacity", 0.5)
+        if a.store.project().find_clip("webcam-ctx-1") is .Some(wc) {
+            assert (wc.transform.opacity - 0.5).abs() < 1e-6
+        }
+        a.undo()
+        if a.store.project().find_clip("webcam-ctx-1") is .Some(wc) {
+            assert (wc.transform.opacity - 1.0).abs() < 1e-6
+        }
+
+        // Stale context falls back cleanly to LeftTab when target was deleted.
+        a.select_context(.Some(.Clip("missing-clip-id")))
+        hits.clear()
+        draw_left_panel(c, mut hits, mut a, 68.0, 0.0, 360.0, 700.0)
+        assert uilp_test_has_hit(hits, "panel/toggle-media")
+    }
+}

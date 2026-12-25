@@ -7,10 +7,10 @@
 ```sh
 blood check                                           # incremental typecheck & ownership (<10ms warm)
 blood lint                                            # soundness, capability & dead-code lints
-blood test                                            # run all 120 workspace tests (37 golden fixtures)
+blood test                                            # run all 137 workspace tests (37 golden fixtures)
 blood test packages/sf_core packages/sf_engine        # fast pure-logic test gate (~2.5s)
 blood bench                                           # statistical -O3 benchmark suite
-blood build --release sf_app.main -o build/screenfast # build release binary (~2.0 MB)
+blood build --release sf_app.main -o build/screenfast # build release binary (~2.7 MB)
 blood run sf_tools.main -- verify [--quick]           # local CI gate
 ```
 
