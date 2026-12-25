@@ -11,6 +11,15 @@
 
 <p align="center"><strong>v0.6.0 (Blood)</strong></p>
 
+<p align="center">
+  <a href="assets/launch-video.mp4">
+    <img src="assets/launch-video-poster.jpg" width="840" alt="Watch the ScreenFast 30s launch video (1080p60)" />
+  </a>
+</p>
+<p align="center">
+  <a href="assets/launch-video.mp4"><strong>▶ Watch the 30s launch video (1080p60)</strong></a>
+</p>
+
 ## Performance
 
 Measured on Linux x86-64 (Intel UHD Graphics TGL GT1 Vulkan, FFmpeg 9 LGPL):

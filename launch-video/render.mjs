@@ -82,26 +82,26 @@ const audioMasterPath = path.join(OUT_DIR, 'audio_master.wav');
 const hasAudio = !skipAudio && fs.existsSync(audioMasterPath);
 
 const STILL_TIMES = [
-  0.55,  // falling blood drop
-  1.28,  // drop impact + crown + lightning erupt
-  1.78,  // lightning frame + ScreenFast serif flash
-  2.65,  // REC frame settled
-  3.85,  // real UI morph reveal (editor-native)
-  5.45,  // UI swap to editor-04 + Record. Edit. Ship.
-  7.65,  // monoliths rising (OpenScreen & Recordly)
-  8.38,  // thunder strike shattering monoliths!
-  9.65,  // tiny 2.8 MB hero cube + readout
-  12.60, // RAM bars animating
-  13.85, // RAM slash highlight + ratio
-  16.05, // Auto-zoom click 1 + lightning cursor trail
-  17.05, // Auto-zoom click 2
-  18.65, // Keystroke HUD Ctrl+Shift+R
-  20.95, // Word-level karaoke captions "locally."
-  22.25, // Look morph (browser mockup)
-  23.85, // Vein-like export bar mid-run
-  24.64, // Export 100% complete flash
-  25.60, // Implosion tendrils into blood drop
-  27.45, // End card logo + Linux & Windows + URL
+  0.55,  // falling ruby blood drop
+  1.28,  // drop impact + crown + lightning
+  1.80,  // ScreenFast serif over obsidian ripples
+  3.85,  // UI reveal (editor-native)
+  7.45,  // 340-cell grid: OpenScreen 335.6 MB!
+  8.85,  // grid drained to Recordly 256.5 MB!
+  9.38,  // horizontal lightning slash!
+  9.95,  // grid nearly EMPTY: only 3 glowing cells (2.8 MB, 120x smaller!)
+  11.35, // accelerating PORTAL ZOOM straight into the glowing cell!
+  13.55, // clean RAM bars (zero trash labels!)
+  15.10, // Feature 1: Record
+  16.72, // Feature 2: Smooth Auto-zoom click
+  17.95, // Feature 3: Phone LAN camera (QR + wireless beam!)
+  19.05, // Feature 4: Keystrokes
+  20.28, // Feature 5: Local Hex captions
+  20.88, // Feature 6: Studio frames (browser morph)
+  22.25, // Feature 7: Export vein
+  23.45, // Progress dot detaching & swelling upward!
+  25.85, // Zero-G floating ScreenFast SVG logos + URL ONLY!
+  28.45, // Refined dark-glass crack seams fading to black (NO black stickers!)
 ];
 
 async function main() {

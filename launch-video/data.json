@@ -2,43 +2,38 @@
   "brand": {
     "name": "ScreenFast",
     "url": "screenfast.gotors.dev",
-    "repo": "github.com/diegraldev/screenfast",
-    "platforms": "Linux & Windows",
-    "tagline": "Free · Open Source · Local-first",
-    "subtitle": "Screen recorder & demo editor"
+    "repo": "github.com/diegraldev/screenfast"
   },
   "palette": {
     "black": "#000000",
-    "obsidian": "#070304",
+    "obsidian": "#050203",
     "blood": "#e0141e",
     "crimson": "#ff2332",
-    "ember": "#ff6b6b",
+    "ember": "#ff7a82",
     "bone": "#f4f1ee",
     "muted": "#8e8282"
   },
   "sizeMb": {
-    "note": "Verified Linux x64 binary vs latest GitHub AppImage releases",
-    "caption": "Linux x64 binary vs AppImage",
     "screenfast": 2.8,
-    "screenfastExactBytes": 2785608,
     "recordly": 256.5,
-    "recordlyVersion": "v2.0.0",
-    "openscreen": 335.6,
-    "openscreenVersion": "v1.5.0"
+    "openscreen": 335.6
   },
   "ramMb": {
     "isPlaceholder": true,
-    "showPlaceholderNote": true,
-    "note": "PLACEHOLDER DATA — replace these three numbers with your measured RAM tests and set showPlaceholderNote to false, then re-run render.",
-    "caption": "RAM footprint · placeholder data*",
-    "captionFinal": "RAM footprint · local Linux tests",
+    "note": "PLACEHOLDER DATA — replace these three numbers with your measured RAM tests, then re-run: cd launch-video && npm run master",
     "screenfast": 38,
     "recordly": 520,
     "openscreen": 640
   },
-  "export": {
-    "fps": 60,
-    "formats": "MP4 · WebM · GIF",
-    "preset": "1080p60"
+  "featureMedia": {
+    "note": "Swap any path below with your real recorded clip frame/PNG and re-run npm run master.",
+    "uiPrimary": "./assets/ui/editor-native.png",
+    "uiSecondary": "./assets/ui/editor-04.png",
+    "record": "./assets/ui/editor-04.png",
+    "autoZoom": "./assets/ui/editor-native.png",
+    "phoneLan": "./assets/ui/editor-04.png",
+    "keystrokes": "./assets/ui/editor-native.png",
+    "captions": "./assets/ui/editor-native.png",
+    "studioFrames": "./assets/ui/editor-native.png"
   }
 }
